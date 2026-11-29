@@ -1,3 +1,5 @@
+## v0.28.41 - 2026-11-29
+
 - 2026-11-25:
   - `ml/layers/attention/linear`:
     - Added new reusable linear-attention / SSM / DeltaNet package with a two-tier API: stateless `linear.Core(query, key, value, CoreOptions)` and fluent stateful `linear.Builder` (`New`, `GatedDeltaNet`, `DeltaNet`, `GLA`, `Simple`), plus shared building blocks (`CausalDepthwiseConv1D`, `RMSNormGated`, `L2NormLastAxis`, `RepeatInterleaveHeads`) and comprehensive package documentation (`doc.go`).
