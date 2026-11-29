@@ -8,6 +8,12 @@
     - Extended `kvcache.KVCache` with `LinearStateConfig`, `ConvStateSuffix`, `RecurrentStateSuffix`, `GetLinearState`, and `SetLinearState` to carry fixed-size `conv_state` and `recurrent_state` tensors alongside standard attention KV caches (skipped in `PadTensors` and `generate`'s `minCacheCap` checks).
     - Added end-to-end tests in `ml/zoo/transformer/gated_deltanet_test.go` verifying full-sequence vs. incremental prefill+decode parity and `generate.Generator` decoding for Qwen3.5 hybrid models.
 
+## v0.28.40 - 2026/11/24
+
+## v0.28.39 - 2026/11/21
+
+## v0.28.38 - 2026/11/19
+
 - 2026-11-18:
   - `core/graph`, `core/autodiff`, `internal/graphimpl`, `internal/graphbridge`:
     - Reworked `core/graph` to hide low-level engine internals (`Internal*`, `Backend*` ops, `NodeInputs*`, `ParamsMap`, `RunWithMap`, `NodeXlaHandle`, `CloneWithInputs`, `AttachState`/`State`, `Executable`, `MinConstValueSizeToKeep`) from the public `core/graph` API while adding `Graph.GetParam(name string) *Node`.
@@ -15,6 +21,8 @@
     - Extracted reverse-mode automatic differentiation (`Gradient`, `VJPRegistration`, `SingleOutputVJP`, all operation VJPs, and checkpoint rematerialization) into `github.com/gomlx/gomlx/core/autodiff`; updated `ml/model` (`Scope.BuildTrainableVariablesGradientsGraph`), `ml/train` (blank import), examples, and tests accordingly, while keeping a temporary deprecated `graph.Gradient` stop-gap wired via `graphimpl.GradientHook`.
   - `ml/nn`, `ml/layers/attention`:
     - Added stateless `nn.FusedScaledDotProductAttention` (`FusedSDPAConfig`) in `ml/nn/sdpa.go`, delegating fused-eligible attention in `ml/layers/attention` and external callers (such as `onnx-gomlx`) through it.
+
+## v0.28.37 - 2026/11/17
 
 - 2026-11-17:
   - `core/graph`, `ml/model`:
@@ -45,6 +53,8 @@
     - Updated `ExpandAndBroadcast` (`ops.go`), `BroadcastToShape` / `DynamicBroadcastToShape` (`ops.go`, `ops_dynamic.go`), and `internal/cmd/graph_generator` (excluding `ConstantFromBuffer`) to align with `compute`'s `1 -> 0` broadcasting, strict compile-time binary broadcasting rules, and `DynamicBroadcastInDim` static narrowing + runtime `1`-or-match broadcasting.
     - Fixed `dynamicBroadcastInDimVJP` (`rev_autodiff.go`) when a dynamic operand axis maps to a static or differently named dynamic output axis (handling both runtime `1` reduction and runtime match pass-through via `If` or closure-free `ScatterSum` fallback, including `1 -> 0` empty broadcasts).
 
+## v0.28.36 - 2026/11/15
+
 - 2026-11-15:
   - `ml/layers/norm`:
     - Added `WithDType(dtypes.DType)` and `WithNormalizationDType(dtypes.DType)` to `LayerNormBuilder` (`layernorm.go`) and `RMSNormBuilder` (`rmsnorm.go`), along with `ParamRMSNormNormalizationDType` (`"rms_norm_dtype"`). By default variables require the input's dtype (panicking on mismatch), while setting `WithDType(d)` explicitly enforces variables of dtype `d` (e.g., `Float32` parameters in `Float16`/`BFloat16` models) and casts them to `normalizationDType` inside the graph.
@@ -53,6 +63,8 @@
     - Added `Model.NormDType` / `Model.WithNormDType(dtypes.DType)` and `ParamNormDType` (`"transformer_norm_dtype"`) (`transformer.go`). Normalization parameters (`LayerNorm` and `RMSNorm`) continue to require `m.DType` by default (catching unexpected store dtype mismatches), unless `WithNormDType` explicitly requests another dtype (e.g., `Float32`).
   - `ml/layers`:
     - Documented on `NewDense` and `Embedding` (`layers.go`) why preloaded floating-point variables with differing dtypes are currently auto-converted (compatibility with existing checkpoints/GGUFs containing heterogeneous dtypes).
+
+## v0.28.35 - 2026/11/14
 
 - 2026-11-14:
   - `core/graph`, `core/tensors`, `ml/model`:
@@ -82,6 +94,8 @@
     - Added `ggml.Quantize`, `ggml.ActivationQuantTypeFor`, and `compute.GGMLQ8_K` support in `ml/ggml` so GGML activations can be quantized once in the graph (`Q8_0` or `Q8_K`) and shared across sibling `nn.QuantizedDense` projections (e.g., Q/K/V or Gate/Up).
     - Updated `peft.NF4` to `QuantizedDenseConfig`.
 
+## v0.28.34, v0.28.33 - 2026/11/11
+
 - 2026-11-11:
   - `ml/model`, `ml/model/checkpoint`:
     - Updated `model.Exec.buildGraphFn` to delete unused variables from a donated `Store` via `Store.DeleteVariable` (cascading to `Loader.DeleteVariable`) while still marking any detached `*Variable` handle as donated, preventing `Store.InitializeVariables` from panicking or re-initializing unused imported variables when new layers are constructed on top of a donated `Store`.
@@ -90,19 +104,41 @@
     - Added `pos.DynamicSequentialPositions` and updated `attention.Core`, `attention.MultiHeadAttention`, mask builders, and `transformer.Model.PrePositionalEncoder` to support dynamic batch and sequence dimensions (`DynamicIota`, `DynamicReshape`, `DynamicBroadcastInDim`).
     - Fixed `MultiHeadAttention.WithSlidingWindow` when used without KV cache, and folded `WithSeqLens` padding masks into internal sliding-window masks before calling `attention.Core`.
 
+## v0.28.32, v0.28.31, v0.28.30 - 2026/11/10
+
+## v0.28.29 - 2026/11/08
+
 - 2026-11-08:
   - Added `FusedLayerNormVJP` (`BackendFusedLayerNormVJP`, `fusedLayerNormVJP`, and `rsqrtVJP`) in `core/graph` and `ml/nn/layernorm.go`, eliminating dual forward execution of `layerNormDecomposed` and replacing `Div(..., Sqrt(...))` with `Mul(..., Rsqrt(...))`.
 
+## v0.28.28 - 2026/11/06
+
+## v0.28.27 - 2026/11/05
+
 - 2026-11-05:
   - Automatically registered the Apple Silicon MPSGraph (`"mps"`) backend (`github.com/gomlx/go-darwinml/compute/mps`) in `backends/default` on `darwin` (can be excluded with the `nomps` build tag).
+
+## v0.28.26 - 2026/11/04
+
+## v0.28.25, v0.28.24 - 2026/11/02
+
+## v0.28.23 - 2026/11/01
 
 - 2026-11-01:
   - Optimized memory usage for inference by allowing variables to be embedded and shared as backend constants:
     - Added `model.Exec.DonateStore()` to donate a `Store` to an `Exec` for inference: variables used by the computation graph are converted into backend constants (when supported by `Capabilities.SharedConstants`) and their host/device `Tensor` values in the `Store` (as well as unused variables) are immediately finalized to minimize memory usage.
     - Added support for backend `Capabilities.SharedConstants` (`graph.SharedConstant`, `Node.BackendValue`, `graph.FinalizeConstantValue`), allowing cached backend constants (and any derived packed weight caches) in `model.Variable` to be shared and reused across dynamic graph recompilations (e.g., for different input shapes) within the same backend.
 
+## v0.28.22, v0.28.21 - 2026/10/31
+
 - 2026-10-31:
   - Added `CumMax` in `core/graph` (reusing `CumSumOptions` for `Exclusive` and `Reverse`), with `MaxPool`-based fallback (`cumMaxDecomposed`) for backends without native `OpTypeCumMax` support and reverse-mode autodiff support (`cumMaxVJP`).
+
+## v0.28.20 - 2026/10/30
+
+## v0.28.19 - 2026/10/29
+
+## v0.28.18 - 2026/10/25
 
 - 2026-10-23:
   - Added hyperbolic trigonometric functions `Sinh`, `Cosh`, `Atanh`, `Asinh`, and `Acosh` in `core/graph` (complementing `Tanh`), with automatic `Float32` intermediate promotion for half-precision types (`Float16`, `BFloat16`).
@@ -117,12 +153,34 @@
     - Synchronized `Finalize()` to wait for active executions and compilations to finish before releasing cached graphs, while causing new calls/compilations to fail fast with `ErrExecFinalized`.
     - Added comprehensive unit tests in `core/graph` and `ml/model` for graceful draining, rejection of new calls, and race conditions.
 
+## v0.28.17 - 2026/10/10
+
+## v0.28.16, v0.28.15 - 2026/09/13
+
+## v0.28.14 - 2026/09/12
+
 - 2026-09-12:
   - Updated `QKVProjectionDecomposed` in `ml/layers/attention` to support dynamic shapes using `graph.MatMul` and `SliceAxisSpec` without requiring fixed static batch/sequence dimensions.
+
+## v0.28.13, v0.28.12 - 2026/09/10
+
+## v0.28.11 - 2026/09/08
 
 - 2026-09-08:
   - Improved support for `FusedDense` and added `FusedActivation`, `FusedDenseVJP` and `FusedActivationVJP` to the Go backend.
   - Incorporated major optimizations for the "go" backend.
+
+## v0.28.10 - 2026/09/06
+
+## v0.28.9 - 2026/09/03
+
+## v0.28.8 - 2026/09/01
+
+## v0.28.7 - 2026/08/31
+
+## v0.28.6 - 2026/08/30
+
+## v0.28.5 - 2026/08/29
 
 - 2026-08-28:
   - Added `DimensionSize(x, axis)` in `graph` to retrieve dimension sizes as `*Node` (returning a constant scalar if static, or extracting the dynamic dimension from the backend if dynamic).
@@ -146,10 +204,16 @@
     - Integrated automatic dynamic delegation and static fallback between `BroadcastToShape` and `DynamicBroadcastToShape`.
   - Added backend `CumSum` operator (with decomposed fallback) supporting `Exclusive` and `Reverse` options.
 
+## v0.28.4 - 2026/08/16
+
 - 2026-08-16:
   - Updated `gomlx_checkpoints -plot` to use VizB (https://github.com/goptics/vizb) to plot metrics. With the removal
     of Go dependencies, now it is no longer in its own sub-module (removed the corresponding `go.mod` file).
     (Thx @mayura-andrew!)
+
+## v0.28.3 - 2026/08/14
+
+## v0.28.2 - 2026/08/04
 
 - 2026-08-02:
   - Added graph.DynamicReshape and graph.DynamicReshapeLike -- they fallback to Reshape if the shapes (input and target) are static.
@@ -171,6 +235,8 @@
   - Removed `Exec.PreCompile` -- no longer needed.
   - Added `Store.WithVariableAsConst(enabled bool)`.
   - Added `Store.CreateVariable` (and corresponding `Scope.CreateVariable`).
+
+## v0.28.1 - 2026/07/28
 
 - 2026-07-28:
   - Updated `Backend.FusedDense` to take a `compute.DenseConfig` options parameter, which now includes layout information of the weights.
