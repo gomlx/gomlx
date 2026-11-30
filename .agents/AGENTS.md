@@ -55,6 +55,7 @@ The XLA backend only support static shapes (known in "graph building time"). Cur
   - It also includes the "go" backend: written in pure Go, portable (including WASM), optionally supporting SIMD.
 - **`github.com/gomlx/go-xla`**: Depends **only** on `github.com/gomlx/compute` (never on `github.com/gomlx/gomlx`, to avoid circular dependencies).
 - **`github.com/gomlx/compute-onnx`**: Implements a ONNX Runtime (ORT) based backend. Supports Dynamic Shapes. Depends **only** on `github.com/gomlx/compute`
+- **`github.com/gomlx/compute-cuda`**: Pure-Go (`CGO_ENABLED=0`) direct CUDA backend (`"cuda"`) using NVIDIA Driver API, cuBLAS, and embedded PTX kernels. Supports Dynamic Shapes. Depends **only** on `github.com/gomlx/compute`.
 - **`github.com/gomlx/go-darwinml`**: Implements the "mps" (Apple's MPSGraph based) and "mlx" (Apple's MLX based) backends. Depends **only** on `github.com/gomlx/compute`.
 - **`github.com/gomlx/onnx-gomlx`**: Converts `.onnx` models to GoMLX models. 
 - **`github.com/gomlx/go-huggingface`**: Hugging Face models tools: download repo files, iterate over datasets, tokenizer implementations, model implementations (using GoMLX). Currently it supports only a subset of the models ( mainly LLMs for text generation and instruction following) but is expandable.
