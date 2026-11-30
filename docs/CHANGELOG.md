@@ -1,3 +1,5 @@
+## v0.28.42 - 2026-11-30
+
 - 2026-11-30:
   - `ml/zoo/transformer/generate`:
     - Normalized integer prompt inputs (`[]int`, `[][]int`, `[]int64`, non-`Int32` integer `*tensors.Tensor`, etc.) to `dtypes.Int32` in `Generator.Decode` and `Generator.GenerateStreaming` (`normalizePromptTensor`), preventing `Concatenate`/`DynamicUpdateSlice` `Int64` vs `Int32` dtype mismatch panics on dynamic-shape backends (`go`), bucket-boundary prompts, KV-cache early-EOS, and beam search.
