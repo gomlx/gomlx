@@ -1,4 +1,4 @@
-# GoMLX Compute Backends Reference (`compute`, `go-xla`, `compute-onnx`, `go-darwinml`)
+# GoMLX Compute Backends Reference (`compute`, `go-xla`, `compute-cuda`, `compute-onnx`, `go-darwinml`)
 
 GoMLX separates graph construction from execution via the [`github.com/gomlx/compute`](https://github.com/gomlx/compute) `Backend` interface. Every backend repository depends **only** on `github.com/gomlx/compute` (never on `github.com/gomlx/gomlx`) and registers itself via Go `init()` blank imports.
 
@@ -9,6 +9,7 @@ GoMLX separates graph construction from execution via the [`github.com/gomlx/com
 | Backend (`GOMLX_BACKEND`) | Repository & Import Path | Hardware / Target | Dynamic Shapes | Included in `backends/default` |
 |---|---|---|---|---|
 | **`go`** | [`github.com/gomlx/compute`](https://github.com/gomlx/compute)<br>`_ "github.com/gomlx/compute/gobackend"` | Pure Go CPU (all OS/arch + WASM); optional SIMD/asm (AVX2, AVX-512, AVX512\_BF16, VNNI, ARM64 NEON/SME2) | `DynamicShapesNative` | Always |
+| **`cuda`** *(Experimental)* | [`github.com/gomlx/compute-cuda`](https://github.com/gomlx/compute-cuda)<br>`_ "github.com/gomlx/compute-cuda"` | Pure Go (`CGO_ENABLED=0`) direct NVIDIA CUDA (`sm_75`+ Turing–Blackwell) via Driver API, cuBLAS & embedded PTX | `DynamicShapesNative` | Linux (amd64/arm64), Windows (amd64); disable with `-tags=nocuda` |
 | **`xla`** (`stablehlo`, `hlo`, `shlo`) | [`github.com/gomlx/go-xla`](https://github.com/gomlx/go-xla)<br>`_ "github.com/gomlx/go-xla/compute/xla/autoinstall"` | OpenXLA/PJRT: CPU, NVIDIA CUDA, AMD ROCm, Google TPU | `DynamicShapesNone` | Linux (amd64/arm64), Darwin (arm64), Windows (amd64); disable with `-tags=noxla` |
 | **`onnx`** (`onnxruntime`) | [`github.com/gomlx/compute-onnx`](https://github.com/gomlx/compute-onnx)<br>`_ "github.com/gomlx/compute-onnx"` | ONNX Runtime: CPU, CUDA, AMD MIGraphX (ROCm), Browser WASM / WebGPU / WebNN / WebGL | `DynamicShapesNative` | Linux/amd64 only when built with `-tags=onnx` (or import directly on any platform) |
 | **`mps`** | [`github.com/gomlx/go-darwinml`](https://github.com/gomlx/go-darwinml)<br>`_ "github.com/gomlx/go-darwinml/compute/mps"` | Apple Silicon GPU via Metal Performance Shaders Graph (`MPSGraph`) | `DynamicShapesNone` | Darwin (macOS); disable with `-tags=nomps` |
@@ -41,6 +42,7 @@ func main() {
 
 - **Excluding default backends via build tags**:
   - `-tags=noxla`: excludes `go-xla` (useful for pure-Go builds or when PJRT plugins are not desired).
+  - `-tags=nocuda`: excludes `compute-cuda` on Linux/Windows (saves ~4.5 MiB of embedded PTX kernels when unused).
   - `-tags=nomps` / `-tags=nomlx`: excludes `"mps"` or `"mlx"` on macOS.
   - `-tags=onnx`: enables `compute-onnx` inside `backends/default` on `linux/amd64` and enables the `github.com/gomlx/gomlx/ml/model/onnx` export/load package.
 - **Direct imports**: Instead of `backends/default`, you can blank-import only the exact backend package(s) you need (e.g., `_ "github.com/gomlx/compute/gobackend"` for a 100% pure-Go binary with zero CGo, or `_ "github.com/gomlx/compute-onnx"` on macOS/Windows/WASM).
@@ -175,7 +177,27 @@ go get -u github.com/gomlx/go-darwinml
 
 ---
 
-## 7. Backend & Executor Lifecycle
+## 7. Pure-Go Direct CUDA Backend (`github.com/gomlx/compute-cuda`, `"cuda"`) *(Experimental)*
+
+Direct NVIDIA GPU backend compiled with **`CGO_ENABLED=0`** (no CGo, no build-time CUDA Toolkit / `nvcc`). Dynamically loads NVIDIA's Driver API (`libcuda.so.1` / `nvcuda.dll`) and cuBLAS (`libcublas.so.*` / `cublas64_*.dll`) at runtime and executes embedded `compute_75` PTX kernels (Turing RTX 2080 Ti through Blackwell RTX 5090, with native BF16/FP16 Tensor Cores on `cc >= 80` and transparent software BF16 adaptation on `cc < 80`). Included by default in `backends/default` on Linux (`amd64`/`arm64`) and Windows (`amd64`); exclude with `-tags=nocuda`.
+
+```bash
+go get -u github.com/gomlx/compute-cuda
+```
+
+- **Selection & options (`GOMLX_BACKEND="cuda[:<opts>]"`)**:
+  - `GOMLX_BACKEND=cuda` (default GPU ordinal `0`) or `GOMLX_BACKEND=cuda:device=<N>`.
+- **Library search & environment variables**:
+  - Searches `GOMLX_CUDA_LIB_DIR` (explicit override, checked first), OS dynamic linker (`LD_LIBRARY_PATH` / `/etc/ld.so.cache` on Linux, `PATH` / `System32` on Windows), `CUDA_PATH` / `CUDA_HOME` / `CUDA_ROOT` (plus `CONDA_PREFIX` / `VIRTUAL_ENV` for cuBLAS), and standard/versioned CUDA dirs (`/usr/local/cuda/lib64`, `/usr/local/cuda-*/lib64` newest-first, `/usr/lib/wsl/lib`, `/usr/lib/x86_64-linux-gnu`).
+  - Respects `CUDA_VISIBLE_DEVICES` and surfaces all searched variables/directories and visible devices on error.
+- **Capabilities & characteristics**:
+  - `DynamicShapesNative` (`DynamicDimDType: Int64`), full `StandardOps`, functions/closures (`Call`/`If`/`While`/`Sort`), full `FusedOps` (all 12 activations/VJP incl. `SwiGLU`, `FusedSoftmax`, `FusedLayerNorm`/VJP, `FusedDense`/VJP, `FusedAttentionQKVProjection`, FlashAttention-style online-softmax `FusedScaledDotProductAttention`, `FusedTopK`, `QuantizedGather`, and `FusedQuantizedDense`/VJP across `QuantLinear`/`QuantNF4`/all 12 `QuantGGML` formats with GPU dequant + cuBLAS Tensor Core prefill for `M >= 16`).
+  - Uses CUDA 11.2+ stream-ordered VRAM pools (`cuMemAllocAsync`/`cuMemFreeAsync`), ref-counted zero-copy views (`Reshape`, `Bitcast`, `Identity`, contiguous `Transpose`/`BroadcastInDim`/`Slice`), and in-place donated-buffer reuse.
+- **Limitations**: `FFT` returns `compute.ErrNotImplemented`; `HasSharedBuffers()` is `false`; native sub-byte dtypes (`Int2`/`Uint2`/`Int4`/`Uint4`) are supported via `Quantization.PackedDType` on `Uint8` tensors rather than standalone `DTypes`.
+
+---
+
+## 8. Backend & Executor Lifecycle
 
 - **Safe finalization**: `backend.Finalize()` is goroutine-safe and idempotent. It waits for in-flight operations to finish, releases tracked executables/builders, and causes any subsequent operations on the `Backend` or its derived `Builder`, `Executable`, or `Buffer` objects to return an error wrapping `compute.ErrBackendFinalized` (check via `compute.IsBackendFinalized(err)`).
 - **Executor draining**: `graph.Exec.Finalize()` and `model.Exec.Finalize()` wait for active calls/compilations to finish before freeing cached graphs, while rejecting new calls immediately with `graph.ErrExecFinalized` / `model.ErrExecFinalized`.

@@ -1,6 +1,9 @@
 ## v0.28.42 - 2026-11-30
 
 - 2026-11-30:
+  - `backends/default`:
+    - Linked the experimental Pure-Go (`CGO_ENABLED=0`) direct CUDA backend (`github.com/gomlx/compute-cuda`, registered as `"cuda"`) by default on Linux (`amd64`/`arm64`) and Windows (`amd64`), with `-tags=nocuda` to exclude it at build time.
+    - Updated `README.md`, `.agents/AGENTS.md`, and `.agents/skills/golang-gomlx/references/backends.md` to document `"cuda"`.
   - `ml/zoo/transformer/generate`:
     - Normalized integer prompt inputs (`[]int`, `[][]int`, `[]int64`, non-`Int32` integer `*tensors.Tensor`, etc.) to `dtypes.Int32` in `Generator.Decode` and `Generator.GenerateStreaming` (`normalizePromptTensor`), preventing `Concatenate`/`DynamicUpdateSlice` `Int64` vs `Int32` dtype mismatch panics on dynamic-shape backends (`go`), bucket-boundary prompts, KV-cache early-EOS, and beam search.
   - `ml/layers/lstm`:

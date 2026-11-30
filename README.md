@@ -37,7 +37,7 @@ It's the same engine that powers Google's [Jax](https://github.com/google/jax),
 [TensorFlow](https://tensorflow.org/) and [Pytorch/XLA](https://docs.pytorch.org/xla/master/learn/xla-overview.html),
 and it has the same speed in many cases (*). 
 
-More recently, it added the _"onnx"_ backend, which uses [ONNX Runtime](https://onnxruntime.ai/) to run GoMLX computations. It can also save models to `.onnx` file format.
+More recently, it added the _"onnx"_ backend, which uses [ONNX Runtime](https://onnxruntime.ai/) to run GoMLX computations (and can save models to `.onnx` file format), and the experimental pure-Go (no CGo) _"cuda"_ backend ([`github.com/gomlx/compute-cuda`](https://github.com/gomlx/compute-cuda)), which runs precompiled CUDA PTX kernels and cuBLAS directly on NVIDIA GPUs with native dynamic shapes.
 
 > [!Tip]
 > * **Documentation at [gomlx.github.io](https://gomlx.github.io/)**.
@@ -61,6 +61,10 @@ and error messages are useful (always with a stack-trace) and try to make it eas
 
 ## News
 
+- **🚀 NEW 🚀** **Pure-Go (`CGO_ENABLED=0`) Direct `"cuda"` GPU Backend *(Experimental)*** ([`github.com/gomlx/compute-cuda`](https://github.com/gomlx/compute-cuda)):
+  - **Zero CGo & zero build-time CUDA Toolkit**: Dynamically loads NVIDIA's Driver API (`libcuda.so.1` / `nvcuda.dll`) and cuBLAS (`libcublas.so.*` / `cublas64_*.dll`) at runtime in Pure Go, launching embedded `compute_75` PTX kernels (Turing RTX 2080 Ti through Blackwell RTX 5090).
+  - **Native dynamic shapes (`DynamicShapesNative`) & full `FusedOps`**: Runs variable-length batches with zero JIT recompilation stalls, including FlashAttention-style online-softmax SDPA, fused LayerNorm/Softmax/Activations/Dense, and all 12 GGML/GGUF quantized formats (`Q4_0`–`Q8_0`, `IQ4_NL`, `Q2_K`–`Q8_K`, with GPU dequantization + cuBLAS Tensor Core prefill).
+  - **Included by default**: Automatically linked by `github.com/gomlx/gomlx/backends/default` on Linux (`amd64`/`arm64`) and Windows (`amd64`) — select with `GOMLX_BACKEND=cuda` (or `cuda:device=<N>`), or exclude at build time with `-tags=nocuda`.
 - **🚀 NEW 🚀** **Apple Silicon `"mps"` & `"mlx"` GPU Backends** ([`github.com/gomlx/go-darwinml`](https://github.com/gomlx/go-darwinml)):
   - **`"mps"`**: Native macOS GPU acceleration using Apple's Metal Performance Shaders Graph (`MPSGraph`), with zero-copy unified memory shared buffers (`MTLBuffer`) and mixed-scope ping-pong buffer pooling for training.
   - **`"mlx"`**: Native macOS GPU acceleration using Apple's [MLX](https://github.com/ml-explore/mlx) framework (`mlx::core`), supporting both compiled static execution (`GOMLX_BACKEND=mlx`) and native dynamic-shape execution without recompilation (`GOMLX_BACKEND=mlx:dynamic`), zero-copy unified memory `mlx::core::array` buffers, and native in-place buffer donation (requires `brew install mlx`).
@@ -130,16 +134,16 @@ on different backends to compile and execute the computation on very different
 hardware.
 
 The supporting backend package must always be included in a GoMLX program, and the
-default backends (`xla`, `go`, `mps` and `mlx` on Darwin, and optionally `onnx`, see below) are included if you import:
+default backends (`xla`, `go`, `cuda` on Linux/Windows, `mps` and `mlx` on Darwin, and optionally `onnx`, see below) are included if you import:
 
 ```
 import _ "github.com/gomlx/gomlx/backends/default"
 ```
 
-At runtime, it will pick the fastest backend available to you, but you can specify which backend to use by setting the `GOMLX_BACKEND` environment variable (e.g. `export GOMLX_BACKEND=xla:cuda`, `export GOMLX_BACKEND=xla:cpu`, `export GOMLX_BACKEND=mlx`, `export GOMLX_BACKEND=mps`, or `export GOMLX_BACKEND=go`).
+At runtime, it will pick the fastest backend available to you, but you can specify which backend to use by setting the `GOMLX_BACKEND` environment variable (e.g. `export GOMLX_BACKEND=xla:cuda`, `export GOMLX_BACKEND=cuda`, `export GOMLX_BACKEND=xla:cpu`, `export GOMLX_BACKEND=mlx`, `export GOMLX_BACKEND=mps`, or `export GOMLX_BACKEND=go`).
 
 There is a common `compute.Backend` interface defined in
-[`github.com/gomlx/compute`](https://github.com/gomlx/compute). And there are 5
+[`github.com/gomlx/compute`](https://github.com/gomlx/compute). And there are 6
 different implementations (more planned in the future):
 
    1. **`xla`**: [OpenXLA](https://github.com/openxla/xla) backend for CPUs, GPUs, and TPUs. State-of-the-art as these things go, but only static-shape.
@@ -156,6 +160,7 @@ different implementations (more planned in the future):
       * **`mps`** (`github.com/gomlx/go-darwinml/compute/mps`): Uses Apple's system Metal Performance Shaders Graph (`MPSGraph`) framework (no external libraries required).
       * **`mlx`** (`github.com/gomlx/go-darwinml/compute/mlx`): Uses Apple's [MLX](https://github.com/ml-explore/mlx) framework (`brew install mlx`), supporting both compiled static execution (`GOMLX_BACKEND=mlx`) and native dynamic shapes (`GOMLX_BACKEND=mlx:dynamic`).
       * Note that with the ARM64 `NEON` and Apple `SME` SIMD acceleration in the `"go"` backend, `"go"` is often faster than `"mps"`/`"mlx"` on Macs for small-to-medium workloads.
+   5. **🚀 NEW 🚀** **[`cuda`](https://github.com/gomlx/compute-cuda)** *(Experimental)*: A **Pure-Go (`CGO_ENABLED=0`) direct CUDA backend** in [`github.com/gomlx/compute-cuda`](https://github.com/gomlx/compute-cuda) that dynamically loads NVIDIA's Driver API (`libcuda.so.1`/`nvcuda.dll`) and cuBLAS at runtime and executes embedded `compute_75` PTX kernels directly on NVIDIA GPUs (Turing RTX 2080 Ti through Blackwell RTX 5090). Included by default in `backends/default` on Linux (`amd64`/`arm64`) and Windows (`amd64`) — select with `GOMLX_BACKEND=cuda` (or `cuda:device=<N>`), or exclude with `-tags=nocuda`. Supports native dynamic shapes (`DynamicShapesNative`), full `FusedOps` (including FlashAttention-style SDPA), and all 12 GGML quantized formats.
 
 ### Highlights
 
