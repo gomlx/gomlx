@@ -1,3 +1,7 @@
+- 2026-11-30:
+  - `ml/layers/lstm`:
+    - Fixed LSTM peephole connections (`lstm.go`) to multiply input (`p_i`) and forget (`p_f`) peephole weights by the previous cell state (`c_{t-1}`) and output (`p_o`) peephole weights by the newly computed cell state (`c_t`), instead of adding the peephole weights as constant gate offsets (#504).
+
 ## v0.28.41 - 2026-11-29
 
 - 2026-11-25:

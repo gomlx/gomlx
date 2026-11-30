@@ -256,23 +256,25 @@ func (l *LSTM) Done() (allHiddenStates, lastHiddenState, lastCellState *Node) {
 				proj = Reshape(proj, batchSize, hiddenSize)
 				recurrentProj := Squeeze(Slice(projState, AxisElem(elemIdx)), 0)
 				proj = Add(proj, recurrentProj)
-				if l.usePeephole && elemIdx <= 2 {
-					// peepholeW: [numDirections, 3, hiddenSize].
-					peepValue := Slice(peepholeW, AxisElem(dirIdx), AxisElem(elemIdx))
-					peepValue = Reshape(peepValue, 1, hiddenSize) // Leave a batch-dimension to broadcast.
-					proj = Add(proj, peepValue)
-				}
 				return proj
 			}
 
+			gateProjection := func(gate int, cell *Node) *Node {
+				proj := sliceFn(gate)
+				if l.usePeephole {
+					p := Slice(peepholeW, AxisElem(dirIdx), AxisElem(gate))
+					proj = Add(proj, Mul(cell, Reshape(p, 1, hiddenSize)))
+				}
+				return proj
+			}
 			// Calculate new states (hidden and cell) for this direction.
-			iT := l.activations[dirIdx][0](sliceFn(0)) // Shape [batchSize, hiddenSize]
-			oT := l.activations[dirIdx][0](sliceFn(1))
-			fT := l.activations[dirIdx][0](sliceFn(2))
+			iT := l.activations[dirIdx][0](gateProjection(0, prevCell[dirIdx])) // Shape [batchSize, hiddenSize]
+			fT := l.activations[dirIdx][0](gateProjection(2, prevCell[dirIdx]))
 			cT := l.activations[dirIdx][1](sliceFn(3))
 			cellState := Add(
 				Mul(prevCell[dirIdx], fT),
 				Mul(cT, iT))
+			oT := l.activations[dirIdx][0](gateProjection(1, cellState))
 			hiddenState := Mul(oT, l.activations[dirIdx][2](cellState))
 
 			// Mask results after the sentence end: if position is after the end of the sentence, just
