@@ -10,7 +10,7 @@ Check backend support at runtime via `backend.Capabilities().DynamicShapes` (`co
 
 | `compute.DynamicShapesSupport` | Meaning | Examples |
 |---|---|---|
-| `compute.DynamicShapesNone` | Backend requires static shapes; GoMLX recompiles per unique concrete input shape. | `xla` |
+| `compute.DynamicShapesNone` | Backend requires static shapes; GoMLX recompiles per unique concrete input shape. | `xla`, `mps`, `mlx` |
 | `compute.DynamicShapesNative` | Backend compiles dynamic graphs once; zero runtime recompilation overhead across variable dimensions. | `go`, `onnx`, `mlx:dynamic` |
 | `compute.DynamicShapesRecompiling` | Backend accepts dynamic graphs and shares constants/weights, but manages JIT kernel specialization internally. | — |
 
@@ -63,8 +63,8 @@ exec.WithDynamicAxes(
 - `DynamicPad(operand, fillVal, padSpecs...)`: Pads with dynamic or static padding amounts.
 - `NonZero(operand, config...)`: Returns indices of non-zero elements with a data-dependent dynamic count dimension (available only on backends supporting dynamic shapes; prefer boolean masking with `NotEqual` / `Where` on static-shape backends).
 
-### Polymorphic Structural Ops
-`ExpandAxes`, `InsertAxes`, `ExpandLeftToRank`, `Squeeze`, `Slice`, `Gather`, `ScatterUpdate`, `Convolve`, `Concatenate`, `Dot`, `Where`, `TopK`, `BottomK`, and `TopKMask` transparently handle both static and dynamic shapes.
+### Polymorphic Structural & Attention Ops
+`ExpandAxes`, `InsertAxes`, `ExpandLeftToRank`, `Squeeze`, `Slice`, `Gather`, `ScatterSum`, `ScatterMax`, `ScatterMin`, `ScatterUpdate` (indices' last indexed-rank dimension must remain static), `Convolve`, `Concatenate`, `Dot`, `Where`, `TopK`, `BottomK`, and `TopKMask` transparently handle both static and dynamic shapes. Higher-level `attention.MultiHeadAttention`, `pos.DynamicSequentialPositions`, `attention/linear`, `ml/zoo/transformer`, and `generate.Generator` (dynamic prompt prefill) also support dynamic batch/sequence axes.
 
 ---
 
@@ -72,12 +72,12 @@ exec.WithDynamicAxes(
 
 Write layers using `DimensionSpecFor`, `DimensionSize`, `DynamicReshape`, `BroadcastLike`, and `IotaLike`. These run with **zero overhead** on static graphs (falling back directly to static operations) while transparently supporting dynamic shapes when enabled.
 
-If specialized logic is required for dynamic vs. static tensors, inspect `x.Shape().IsDynamic()` or `x.Shape().Dimensions[axis] == shapes.DynamicDim`.
+If specialized logic is required for dynamic vs. static tensors, inspect `x.Shape().IsDynamic()`, `x.Shape().Dimensions[axis] == shapes.DynamicDim`, or construct shapes with `shapes.DynamicShape(...)`.
 
 ---
 
 ## 5. Strategy When Dynamic Shapes Are Not Supported
 
-On static-shape backends (such as `xla`), fluctuating input shapes cause JIT recompilation explosions. Use **bucketing and padding** to round variable dimensions to a small discrete set of bucket sizes (e.g. powers of 2, multiples of 32/64, or `github.com/gomlx/compute/support.TwoBitBucketLen`).
+On static-shape backends (such as `xla`, `mps`, or compiled `mlx`), fluctuating input shapes cause JIT recompilation explosions. Use **bucketing and padding** to round variable dimensions to a small discrete set of bucket sizes (e.g. powers of 2, multiples of 32/64, or `github.com/gomlx/compute/support.TwoBitBucketLen`).
 
 For tokenized text sequences, use `github.com/gomlx/go-huggingface/tokenizers/bucket` (see [`go-huggingface` reference](./go-huggingface.md#streaming-bucketing-tokenizersbucket)).

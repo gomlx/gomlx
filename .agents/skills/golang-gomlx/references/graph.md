@@ -12,10 +12,10 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `Mul(a, b)` | Multiplies two nodes element-wise. | `a * b` |
 | `Div(a, b)` | Divides `a` by `b` element-wise. | `a / b` |
 | `Abs(x)` | Element-wise absolute value. | `torch.abs(x)` |
-| `Exp(x)` | Element-wise exponential. | `torch.exp(x)` |
+| `Exp(x)` / `Expm1(x)` | Element-wise exponential `e^x` and `e^x - 1` (accurate near 0). | `torch.exp(x)` / `torch.expm1(x)` |
 | `Log(x)` | Element-wise natural logarithm. | `torch.log(x)` |
 | `Log1p(x)` | Element-wise `log(1 + x)`. | `torch.log1p(x)` |
-| `Sqrt(x)` | Element-wise square root. | `torch.sqrt(x)` |
+| `Sqrt(x)` / `Rsqrt(x)` | Element-wise square root and reciprocal square root `1 / sqrt(x)`. | `torch.sqrt(x)` / `torch.rsqrt(x)` |
 | `Square(x)` | Element-wise square. | `torch.square(x)` |
 | `Pow(x, y)` | Element-wise power `x^y`. | `torch.pow(x, y)` |
 | `Max(a, b)` | Element-wise maximum of two nodes. | `torch.maximum(a, b)` |
@@ -29,7 +29,8 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `Transpose(x, axes...)` | Permutes the dimensions according to the given axes. | `torch.permute(x, axes)` |
 | `ExpandAxes(x, axes...)` | Inserts dimensions of size 1 at the specified axes. | `torch.unsqueeze(x, axis)` |
 | `Squeeze(x, axes...)` | Removes dimensions of size 1 at the specified axes. | `torch.squeeze(x, axis)` |
-| `Slice(x, axisSpecs...)` | Slices a tensor. Uses `AxisElem(i)`, `AxisRange(start, end)`, or `AxisRangeFromStart()` for specs. | `x[start:end]` |
+| `Slice(x, axisSpecs...)` | Slices a tensor. Uses `AxisElem(i)`, `AxisRange(start, end)`, or `AxisRangeFromStart()` for specs. *(Does not support packed sub-byte dtypes directly; use `nn.QuantizedGather` or `Bitcast`/`ConvertDType` first.)* | `x[start:end]` |
+| `Gather(x, indices)` | Gathers slices from `x` at `indices`. *(For packed sub-byte or quantized embedding tables, use `nn.QuantizedGather`.)* | `torch.gather` / indexing |
 | `Concatenate(nodes, axis)` | Concatenates a list of nodes along the specified axis. | `torch.cat(nodes, dim=axis)` |
 | `Stack(axis, nodes...)` | Stacks a list of nodes along a new axis. | `torch.stack(nodes, dim=axis)` |
 | `BroadcastToShape(x, shape)` | Broadcasts a node to a target shape. | `x.expand(shape)` |
@@ -47,6 +48,7 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `ReduceMin(x, axes...)` | Computes the minimum along the specified axes. | `torch.amin(x, dim=axes)` |
 | `ArgMax(x, axis)` | Returns the index of the maximum value along an axis. | `torch.argmax(x, dim=axis)` |
 | `TopK(x, k, axis)` / `BottomK(x, k, axis)` | Returns `(values, indices)` of the largest / smallest `k` elements along `axis` (differentiable w.r.t. `values`). | `torch.topk(x, k, dim=axis, largest=True/False)` |
+| `CumSum(x, axis, opts...)` / `CumMax(x, axis, opts...)` | Cumulative sum / maximum along `axis` (`&CumSumOptions{Exclusive, Reverse}`). | `torch.cumsum` / `torch.cummax` |
 | `ReduceAndKeep(x, reduceFn, axes...)` | Reduces along axes but keeps the reduced dimensions (with size 1). | `torch.sum(x, dim=axes, keepdim=True)` (if reduceFn is sum) |
 | **Linear Algebra & NN Ops** | | |
 | `Dot(a, b).Product()` | Matrix multiplication (or dot product for 1D). Uses the `Dot` builder pattern. | `torch.matmul(a, b)` or `a @ b` |
@@ -57,7 +59,7 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `MeanPool(x).Done()` | Average pooling operation using a builder API. Chain methods like `Window`, `Strides`, then `Done()`. | `torch.nn.functional.avg_pool1d`, `avg_pool2d`, `avg_pool3d` |
 | `Softmax(logits, axes...)` | Computes Softmax over the specified axes (dimensions). | `torch.softmax(logits, dim=axes)` |
 | **Constants & Generation** | | |
-| `Const(g, value)` | Creates a constant node in the graph `g` from a given value (scalar, slice, tensor, etc). | `torch.tensor(value)` |
+| `Const(g, value)` / `ConstTensor(g, t)` | Creates a constant node in graph `g` from a Go value or `*tensors.Tensor` (`ConstTensor` automatically weak-caches per `Function` and invalidates on tensor mutation/finalization; `ConstCachedTensor` is deprecated). | `torch.tensor(value)` |
 | `ConstDonatedTensor(g, t)` | Creates a constant node donating `t`'s buffer (zero-copy when already on `g.Backend()` and supported) and invalidating `t`. | N/A |
 | `Scalar(g, dtype, value)` | Creates a scalar node in the graph `g`. | `torch.tensor(value, dtype=dtype)` |
 | `Zeros(g, shape)` | Creates a tensor of zeros. | `torch.zeros(shape)` |
@@ -72,6 +74,7 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `NotEqual(a, b)` | Element-wise inequality check. | `a != b` |
 | `GreaterThan(a, b)` | Element-wise greater than check. | `a > b` |
 | `LessThan(a, b)` | Element-wise less than check. | `a < b` |
+| `IsNaN(x)` / `IsFinite(x)` | Element-wise NaN / finite-value checks (returns `Bool`). | `torch.isnan(x)` / `torch.isfinite(x)` |
 | `LogicalAnd(a, b)` | Element-wise logical AND. | `torch.logical_and(a, b)` |
 | `LogicalOr(a, b)` | Element-wise logical OR. | `torch.logical_or(a, b)` |
 | `LogicalNot(x)` | Element-wise logical NOT. | `torch.logical_not(x)` |
@@ -84,6 +87,15 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `If(pred, trueBranch, falseBranch)` | Conditional execution inside the graph. `trueBranch` and `falseBranch` are `*Function` instances (e.g. from `NewClosure`). | `torch.cond(pred, trueBranch, falseBranch)` |
 | `While(cond, body, initialState...)` | Loop execution inside the graph. `cond` and `body` are `*Function` instances. | `torch.while_loop` equivalent / native Python `while` |
 | `NewClosure(g, func)` | Creates a `*Function` representing a sub-graph computation, used for `If` and `While`. | N/A (Tracing/JIT captures Python functions directly in PyTorch) |
+| **Random Number Generation (RNG)** | | |
+| `RNGState(algo)` / `RNGStateFromSeed(algo, seed)` | Creates an RNG state `*tensors.Tensor` for an explicit `RNGAlgorithm` (`RNGPhilox`, `RNGThreeFry`, `RNGSplitMix64`, `RNGPCG`, `RNGChaCha8`). Rejects `RNGDefault`. | `torch.Generator` |
+| `RNGStateForBackend(b, algo)` / `RNGStateFromSeedForBackend(b, algo, seed)` | Creates an RNG state tensor tailored to `backend` (accepts `RNGDefault`). | N/A |
+| `RNGStateForGraph(g, algo)` / `RNGStateFromSeedForGraph(g, algo, seed)` | Creates an RNG state constant `*Node` inside `g` (accepts `RNGDefault`). | N/A |
+| `RNGBitGenerator(algo, rngState, shape)` | Generates uniform unsigned integer bits (`Uint8`/`Uint16`/`Uint32`/`Uint64`) and returns `(newRNGState, bits)`. Counter-based algos fall back to decomposed graphs if unsupported natively. | N/A |
+| `RNGStateSplit(algo, rngState)` | Splits `rngState` into two independent RNG states `(state1, state2)`. | `jax.random.split` |
+| `RandomUniform(algo, rngState, shape)` | Samples float/complex values in `[0.0, 1.0)` and returns `(newRNGState, values)`. | `torch.rand(shape)` |
+| `RandomNormal(algo, rngState, shape)` | Samples standard normal `N(0, 1)` float values and returns `(newRNGState, values)`. | `torch.randn(shape)` |
+| `RandomIntN(algo, rngState, N, shape)` | Samples integers uniformly in `[0, N)` and returns `(newRNGState, values)`. | `torch.randint(0, N, shape)` |
 | **Autograd / Differentiation** (`core/autodiff`, `core/graph`) | | |
 | `autodiff.Gradient(output, gradientNodes...)` | Computes the gradients of `output` with respect to the given `gradientNodes` (`github.com/gomlx/gomlx/core/autodiff`). | `torch.autograd.grad(output, gradientNodes)` |
 | `StopGradient(x)` | Prevents gradients from flowing through `x` during backpropagation. | `x.detach()` |
@@ -102,7 +114,7 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `DynamicPad(x, fillVal, padSpecs...)` | Dynamic padding with runtime padding amounts. | `torch.nn.functional.pad(x, ...)` |
 | `NonZero(x, config...)` | Returns coordinates of non-zero elements (requires dynamic-shape backend; use boolean masking on static-shape backends). | `torch.nonzero(x)` |
 
-## Standalone graph compilation
+## Standalone Compilation & Lifecycle
 
 `graph.Exec.CompileStandalone(inputShapes...)` builds a fresh graph using the executor's configuration.
 The caller owns the graph and must call `Graph.Finalize` when finished, for example after model export.
@@ -110,3 +122,10 @@ The caller owns the graph and must call `Graph.Finalize` when finished, for exam
 `model.Exec.CompileStandalone` also uses the current Store settings. When the executor owns the
 Store through `DonateStore()`, finalize the returned graph before the executor, whose finalization
 releases the model's variable tensors.
+
+`graph.Exec.Finalize()` and `model.Exec.Finalize()` wait for in-flight calls and compilations to
+complete before releasing resources; any subsequent call returns an error wrapping
+`graph.ErrExecFinalized` / `model.ErrExecFinalized`.
+
+For stateful random number generation without threading `rngState` manually, use `model.Store` /
+`model.Scope` random helpers (`store.WithRNGAlgorithm(compute.RNGPhilox)` or `ParamRNGAlgorithm`).

@@ -6,7 +6,7 @@ license: MIT
 compatibility: Designed for Claude Code or similar AI coding agents, and for projects using Golang.
 metadata:
   author: janpfeifer
-  version: "0.28.0"
+  version: "0.28.41"
   openclaw:
     emoji: "🤖"
     homepage: https://github.com/gomlx/gomlx
@@ -30,9 +30,13 @@ allowed-tools: Read Edit Write Glob Grep Bash(go:*) Bash(golangci-lint:*) Bash(g
   - [github.com/gomlx/gomlx](https://github.com/gomlx/gomlx)
 - Compute Backend API and Go backend implementation:
   - [pkg.go.dev/github.com/gomlx/compute](https://pkg.go.dev/github.com/gomlx/compute)
-  - [github.com/gomlx/compute](https://github.com/gomlx/compute)
-- Related Projects:
-  - [github.com/gomlx/go-huggingface](https://github.com/gomlx/go-huggingface): downloading/caching HuggingFace repo files (remote, local, or `//go:embed`), pure-Go tokenizers and length bucketing, on-the-fly HuggingFace model conversion to GoMLX (SafeTensors, GGUF, transformers, SAM2, Timestral — plus ONNX via `onnx-gomlx`), and streaming Parquet dataset iteration. See [`go-huggingface` reference](./references/go-huggingface.md).
+  - [github.com/gomlx/compute](https://github.com/gomlx/compute) (core `compute.Backend` interface + pure-Go `"go"` backend with SIMD/assembly and fused ops)
+- Backend Implementations (see [`backends` reference](./references/backends.md)):
+  - [github.com/gomlx/go-xla](https://github.com/gomlx/go-xla): OpenXLA/PJRT `"xla"` backend for CPU, NVIDIA CUDA, AMD ROCm, and Google TPU (plus standalone `stablehlo`, `pjrt`, and `cmd/pjrt_installer`).
+  - [github.com/gomlx/compute-onnx](https://github.com/gomlx/compute-onnx): ONNX Runtime `"onnx"` backend for native CPU/CUDA/ROCm-MIGraphX and browser WASM/WebGPU/WebNN, plus `.onnx` model export (`ml/model/onnx`).
+  - [github.com/gomlx/go-darwinml](https://github.com/gomlx/go-darwinml): Apple Silicon GPU backends — `"mps"` (Metal Performance Shaders Graph, system frameworks only) and `"mlx"` / `"mlx:dynamic"` (Apple MLX).
+- Model & Ecosystem Tools:
+  - [github.com/gomlx/go-huggingface](https://github.com/gomlx/go-huggingface): downloading/caching HuggingFace repo files (remote, local, or `//go:embed`), pure-Go tokenizers and length bucketing, on-the-fly HuggingFace model conversion to GoMLX (SafeTensors, GGUF, transformers including Gemma 4 & Qwen3.5 hybrid Gated DeltaNet, SAM2, Timestral — plus ONNX via `onnx-gomlx`), and streaming Parquet dataset iteration. See [`go-huggingface` reference](./references/go-huggingface.md).
   - [github.com/gomlx/onnx-gomlx](https://github.com/gomlx/onnx-gomlx): converting `.onnx` models on-the-fly into GoMLX computation graphs for inference, graph composition, dynamic shapes, fused-op acceleration, and fine-tuning (including re-exporting updated weights back to `.onnx`). See [`onnx-gomlx` reference](./references/onnx-gomlx.md).
 
 This skill is not exhaustive. Refer to the linked references, library documentation, and code examples for full details.
@@ -52,8 +56,8 @@ go get -u github.com/gomlx/compute
   - Reverse-mode automatic differentiation is provided by `autodiff.Gradient(loss, targets...)`.
   - Graph building is separate from execution: `graph.Exec` / `model.Exec` JIT-compiles the built graph automatically before running it.
 - **`compute.Backend` (`github.com/gomlx/compute`)**:
-  - Abstracts execution devices (CPU/GPU/TPU). Typically import `import _ "github.com/gomlx/gomlx/backends/default"` and create with `compute.MustNew()`.
-  - Override at runtime via `GOMLX_BACKEND`: `"go"` (portable pure-Go and fast if using SIMD), `"onnx"` / `"onnx:cuda"` (ONNX Runtime), `"xla:cpu"` / `"xla:cuda"` / `"xla:tpu"`, `"mps"` / `"mlx"` / `"mlx:dynamic"` (Apple Silicon).
+  - Abstracts execution devices (CPU/GPU/TPU/Browser). Typically import `import _ "github.com/gomlx/gomlx/backends/default"` (registers `go`, `xla`, plus `mps` & `mlx` on macOS, and `onnx` on Linux/amd64 with `-tags=onnx`; exclude with `-tags=noxla`, `nomps`, `nomlx`) and create with `compute.MustNew()`.
+  - Override at runtime via `GOMLX_BACKEND`: `"go"` (portable pure-Go + SIMD), `"xla:cpu"` / `"xla:cuda"` / `"xla:rocm"` / `"xla:tpu"`, `"onnx"` / `"onnx:cuda"` / `"onnx:webgpu"` (ONNX Runtime), `"mps"` / `"mlx"` / `"mlx:dynamic"` (Apple Silicon). **See [`backends` reference](./references/backends.md)** for installation, build tags, options, and limitations.
 - **Tensors (`github.com/gomlx/gomlx/core/tensors`)**:
   - Concrete values stored locally on CPU or on-device, created with `tensors.FromValue(any)` or `tensors.FromShape(shape)`.
   - Used for inputs/outputs, saving/loading, or inspection (`tensor.Value()`, `tensor.Local().Copy()`).
@@ -84,13 +88,15 @@ func EuclideanDistance(a, b *Node) *Node {
 
 - Create with `graph.NewExec(backend, fn)` (stateless) or `model.NewExec(backend, store, fn)` (with variables), and run via `exec.Call(inputs...)` / `exec.MustCall1(...)` passing `*tensors.Tensor` or standard Go slices.
 - `Exec` caches compiled graphs per concrete input shape; compilation is orders of magnitude slower than execution, so reuse `Exec` instances and avoid unbounded shape variation on static-shape backends.
-- For one-off compilation (e.g., ONNX export via `onnx.Save()`), `exec.CompileStandalone(inputShapes...)` builds a fresh `*Graph` owned by the caller (who must call `Graph.Finalize()`).
+- For low-memory inference, call `exec.DonateStore()` on a `model.Exec` to embed used variables as shared backend constants (when `Capabilities.SharedConstants` is supported) and finalize the `Store` tensors immediately.
+- For one-off compilation (e.g., ONNX export via `ml/model/onnx.Save()`), `exec.CompileStandalone(inputShapes...)` builds a fresh `*Graph` owned by the caller (who must call `Graph.Finalize()`).
+- `Exec.Finalize()` and `Backend.Finalize()` safely drain in-flight calls and return `graph.ErrExecFinalized` / `model.ErrExecFinalized` / `compute.ErrBackendFinalized` on subsequent attempts.
 
 ### Dynamic Shapes (Input-Conditioned Shapes)
 
 - Backends with `backend.Capabilities().HasDynamicShapes()` (e.g., `go`, `onnx`, `mlx:dynamic`) execute variable dimensions (batch size, sequence length) without recompilation when configured with `exec.WithDynamicAxes([]string{"batch", "seq"}, ...)`.
 - Write polymorphic graphs using `DimensionSpecFor`, `DimensionSize`, `DynamicReshape`, `BroadcastLike`, and `IotaLike` (zero overhead on static graphs). Note that implicit broadcasting (`Add`, `Mul`, `Where`) is strictly compile-time.
-- On static-shape backends (`xla`), pad/bucket inputs to discrete sizes (e.g., `github.com/gomlx/go-huggingface/tokenizers/bucket`).
+- On static-shape backends (`xla`, `mps`, `mlx`), pad/bucket inputs to discrete sizes (e.g., `github.com/gomlx/go-huggingface/tokenizers/bucket`).
 - **See [`dynamic-shapes` reference](./references/dynamic-shapes.md)** for capabilities, dynamic ops, broadcasting rules, and bucketing guidance.
 
 ### Variables & Scopes -- `github.com/gomlx/gomlx/ml/model`
@@ -113,11 +119,13 @@ func DenseLayer(scope *model.Scope, x *Node, outputDim int) *Node {
 }
 ```
 
-### Machine Learning Layers -- `github.com/gomlx/gomlx/ml/layers`
+### Machine Learning Layers & Models -- `github.com/gomlx/gomlx/ml/layers`, `ml/nn`, `ml/zoo`
 
-- Provides standard ML building blocks using `*model.Scope` (`layers.Dense`, `layers.Convolution`, `layers.Dropout`, `activation`, `fnn`, `kan`, `norm`, `attention`, `regularizer`, `peft`), plus stateless fused primitives in `ml/nn`.
-- **PEFT / LoRA**: `import _ "github.com/gomlx/gomlx/ml/layers/peft"` injects zero-code-change LoRA adapters into `Dense`, `fnn`, and `MultiHeadAttention` via hyperparameters (`peft_adapter`, `peft_rank`, `peft_alpha`, `peft_target_modules`).
-- **See [`layers` package reference](./references/layers.md)** for layers, losses, optimizers, and PyTorch equivalents.
+- Provides standard ML building blocks using `*model.Scope`: `layers.NewDense` (unified builder supporting bias, layout, fused activation, regularizer, and automatic quantized dispatch), `layers.Embedding`, `layers.Convolution`, `layers.Dropout`, `activation`, `fnn`, `kan`, `lstm`, `norm` (`LayerNorm`, `RMSNorm`, `BatchNorm`), `attention` (`MultiHeadAttention`, `attention/linear` for Gated DeltaNet / SSM), `regularizer`, and `peft`.
+- Stateless fused primitives live in `ml/nn` (`nn.Dense`, `nn.LayerNorm`, `nn.QuantizedDense`, `nn.QuantizedGather`, `nn.FusedScaledDotProductAttention`), with automatic fallback to decomposed graph ops when a backend does not implement the fused op.
+- Prebuilt transformer architectures (`ArchitectureStandard`, `ArchitectureGemma`, `ArchitectureGemma3`, `ArchitectureGemma4`, `ArchitectureQwen35`) and autoregressive text generation (`generate.Generator` with KV-cache, streaming, sampling, beam search, and `WithDonateStore`) live in `ml/zoo/transformer`.
+- **PEFT / LoRA**: `import _ "github.com/gomlx/gomlx/ml/layers/peft"` injects zero-code-change LoRA adapters into `NewDense`/`Dense`, `fnn`, and `MultiHeadAttention` via hyperparameters (`peft_adapter`, `peft_rank`, `peft_alpha`, `peft_target_modules`).
+- **See [`layers` package reference](./references/layers.md)** for layers, `ml/nn`, losses, optimizers, and PyTorch equivalents.
 
 ### Training Loop & Checkpointing -- `github.com/gomlx/gomlx/ml/train`
 
@@ -128,6 +136,14 @@ func DenseLayer(scope *model.Scope, x *Node, outputDim int) *Node {
 ---
 
 ## Supporting Ecosystem Repositories
+
+### Compute Backends -- `compute`, `go-xla`, `compute-onnx`, `go-darwinml`
+
+- **`github.com/gomlx/compute`**: Backend interfaces, `dtypes`, `shapes`, `shapeinference`, compliance tests, and the pure-Go `"go"` backend (SIMD/assembly, native dynamic shapes, quantized/fused kernels, `MADV_HUGEPAGE` constant arena).
+- **`github.com/gomlx/go-xla`**: OpenXLA/PJRT `"xla"` backend for CPU/CUDA/ROCm/TPU with plugin auto-install (`cmd/pjrt_installer`).
+- **`github.com/gomlx/compute-onnx`**: ONNX Runtime `"onnx"` backend for native CPU/CUDA/MIGraphX and browser WASM/WebGPU/WebNN, plus exporting GoMLX models to `.onnx` (`ml/model/onnx`).
+- **`github.com/gomlx/go-darwinml`**: Apple Silicon GPU backends — `"mps"` (MPSGraph, system frameworks only) and `"mlx"` / `"mlx:dynamic"` (Apple MLX).
+- **See [`backends` reference](./references/backends.md)** for build tags, configuration options, export workflows, and backend limitations.
 
 ### Importing ONNX Models -- `github.com/gomlx/onnx-gomlx`
 
