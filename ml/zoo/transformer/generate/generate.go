@@ -10,6 +10,7 @@
 package generate
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/gomlx/compute"
@@ -545,16 +546,12 @@ func (gen *Generator) Decode(
 
 	// Prompt executors are now retrieved dynamically
 
-	promptTensor, err := tensors.FromAnyValue(prompt)
+	promptTensor, owned, err := normalizePromptTensor(prompt)
 	if err != nil {
 		return nil, err
 	}
-	if promptTensor.Rank() == 1 {
-		// Reshape is not a method on Tensor, so we need to work with the shape
-		// For now, we'll use the prompt as-is in the graph
-	}
-	if promptTensor.Rank() != 2 && promptTensor.Rank() != 1 {
-		return nil, errors.Errorf("prompt must be 1D or 2D, got rank %d", promptTensor.Rank())
+	if owned {
+		defer promptTensor.FinalizeAll()
 	}
 
 	promptShape := promptTensor.Shape()
@@ -1719,20 +1716,94 @@ func (gen *Generator) GenerateStreaming(
 		return errors.WithMessagef(err, "invalid Generator config")
 	}
 
-	promptTensor, err := tensors.FromAnyValue(prompt)
+	promptTensor, owned, err := normalizePromptTensor(prompt)
 	if err != nil {
 		return err
 	}
-	if promptTensor.Rank() != 2 && promptTensor.Rank() != 1 {
-		return errors.Errorf("prompt must be 1D or 2D, got rank %d", promptTensor.Rank())
+	if owned {
+		defer promptTensor.FinalizeAll()
 	}
 
 	if gen.Strategy == sample.StrategyBeamSearch {
 		return errors.Errorf("streaming generation is not supported with beam search")
 	}
 
-	_, err = gen.generateSampling(backend, scope, promptTensor, callback)
+	out, err := gen.generateSampling(backend, scope, promptTensor, callback)
+	if out != nil && out != promptTensor {
+		out.FinalizeAll()
+	}
 	return err
+}
+
+// normalizePromptTensor converts prompt into a 1D or 2D Int32 tensor.
+// It returns owned=true when a new tensor was allocated and should be finalized by the caller.
+func normalizePromptTensor(prompt any) (promptTensor *tensors.Tensor, owned bool, err error) {
+	_, isTensor := prompt.(*tensors.Tensor)
+	t, err := tensors.FromAnyValue(prompt)
+	if err != nil {
+		return nil, false, err
+	}
+	owned = !isTensor
+	if t.Rank() != 2 && t.Rank() != 1 {
+		if owned {
+			t.FinalizeAll()
+		}
+		return nil, false, errors.Errorf("prompt must be 1D or 2D, got rank %d", t.Rank())
+	}
+	if !t.DType().IsInt() {
+		if owned {
+			t.FinalizeAll()
+		}
+		return nil, false, errors.Errorf("prompt must have an integer dtype, got %s", t.DType())
+	}
+	if t.DType() == dtypes.Int32 {
+		return t, owned, nil
+	}
+
+	// Convert integer prompt tensor (e.g. []int -> Int64 on 64-bit) to Int32,
+	// matching the Int32 token dtype produced by sampling and used internally.
+	dims := slices.Clone(t.Shape().Dimensions)
+	origDType := t.DType()
+	int32Data := make([]int32, t.Size())
+	err = t.ConstFlatData(func(flatAny any) {
+		switch flat := flatAny.(type) {
+		case []int64:
+			for i, v := range flat {
+				int32Data[i] = int32(v)
+			}
+		case []int16:
+			for i, v := range flat {
+				int32Data[i] = int32(v)
+			}
+		case []int8:
+			for i, v := range flat {
+				int32Data[i] = int32(v)
+			}
+		case []uint64:
+			for i, v := range flat {
+				int32Data[i] = int32(v)
+			}
+		case []uint32:
+			for i, v := range flat {
+				int32Data[i] = int32(v)
+			}
+		case []uint16:
+			for i, v := range flat {
+				int32Data[i] = int32(v)
+			}
+		case []uint8:
+			for i, v := range flat {
+				int32Data[i] = int32(v)
+			}
+		}
+	})
+	if owned {
+		t.FinalizeAll()
+	}
+	if err != nil {
+		return nil, false, errors.WithMessagef(err, "failed to convert prompt tensor from %s to Int32", origDType)
+	}
+	return tensors.FromFlatDataAndDimensions(int32Data, dims...), true, nil
 }
 
 func getPromptValues(promptVal any) ([][]int32, error) {
