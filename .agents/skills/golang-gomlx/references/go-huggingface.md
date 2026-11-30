@@ -74,7 +74,7 @@ cfgBytes, err := repo.ReadFile("config.json")
 
 ### Standard Tokenizer Usage
 
-`tokenizers.New(repo)` inspects `tokenizer_config.json` / `tokenizer.json` / SentencePiece `.model` and instantiates the matching pure-Go tokenizer implementing `api.Tokenizer`:
+`tokenizers.New(repo)` inspects `tokenizer_config.json` / `tokenizer.json` / SentencePiece `.model` and instantiates the matching pure-Go tokenizer implementing `api.Tokenizer` (including Viterbi Unigram scoring, WordPiece cleanup, `BertNormalizer` Unicode control/format filtering, and `ByteLevel` offset tracking matching HuggingFace `tokenizers`):
 
 - `Encode(text string) []int`
 - `EncodeWithAnnotations(text string) api.AnnotatedEncoding` — includes byte-offset `TokenSpan`s (`text[span.Start:span.End]`) and special-token masks.
@@ -101,7 +101,7 @@ Groups streamed texts into discrete sequence-length buckets to minimize padding 
 
 - `ByTwoBitBucket(batchSize, minLen)` / `ByTwoBitBucketBudget(tokensBudget, minLen)`: buckets lengths to 2-bit-representable values (`1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64...`), capping padding overhead to ~20%.
 - `ByPower(batchSize, minLen, base)` / `ByPowerBudget(tokensBudget, minLen, base)`: power-of-`base` bucket sizes.
-- `Unpadded()`: zero-copy pass-through emitting each sentence unpadded (`BatchSize = 1`) — ideal for dynamic-shape backends (`GOMLX_BACKEND=go` or `onnx`).
+- `Unpadded()`: zero-copy pass-through emitting each sentence unpadded (`BatchSize = 1`) — ideal for dynamic-shape backends (`GOMLX_BACKEND=go`, `onnx`, or `mlx:dynamic`).
 - `WithMaxDelay(d, useBatchPadding)`: flushes partial buckets after a latency bound for online serving.
 - `WithMaxParallelization(n)`: controls parallel tokenization workers (`-1` for all CPUs).
 
@@ -127,7 +127,7 @@ wg.Go(func() { bkt.Run(inCh, outCh) })
 
 `models/transformer` reads HuggingFace model configs (`config.json`, `config_sentence_transformers.json`, `modules.json`, `1_Pooling/config.json`) — or synthesizes them from GGUF metadata — loads weights into a GoMLX `model.Store`, and constructs GoMLX computation graphs via `github.com/gomlx/gomlx/ml/zoo/transformer`.
 
-Supports both **SafeTensors** and **GGUF** repos transparently across encoder (BERT, Nomic-BERT, Jina-BERT) and decoder (Gemma / Gemma 2 / Gemma 3 / Gemma 4, LLaMA, Qwen, KaLM) architectures.
+Supports both **SafeTensors** and **GGUF** (including native `Float16`/`BFloat16` unquantized GGUF as well as GGML K-quants) transparently across encoder (BERT, Nomic-BERT, Jina-BERT) and decoder/hybrid (Gemma / Gemma 2 / Gemma 3 / Gemma 4, LLaMA, Qwen, **Qwen3.5** hybrid Gated DeltaNet + gated attention, KaLM) architectures.
 
 ```go
 repo := hub.New("tencent/KaLM-Embedding-Gemma3-12B-2511").WithAuth(os.Getenv("HF_TOKEN"))
@@ -169,10 +169,11 @@ defer embeddings.FinalizeAll()
   - `SentenceEmbeddingGraph(scope, tokens, seqLen)` / `SentenceEmbeddingFromLastHiddenState(hidden, seqLen)` / `ApplySentencePooling(hidden, seqLen)` / `Similarity(queries, docs)`: full sentence-transformer pipeline (pooling + L2 normalization).
   - `CreateGoMLXModel(scope)`: returns the underlying `*mltransformer.Model`.
 - **Configuration options**:
-  - `WithCausalMask(bool)` / `UseCausalMask()`: auto-detected from model architecture (`true` for decoders, `false` for encoders); override explicitly if needed.
+  - `WithCausalMask(bool)` / `UseCausalMask()`: auto-detected from model architecture (`true` for decoders/hybrids, `false` for encoders); override explicitly if needed.
   - `WithGGUFFile(filename)`: selects a specific `.gguf` file in multi-quant repositories.
   - `WithApproximateGelu(bool)`: defaults to `true` (matches `llama.cpp`'s `tanh`-approximate GELU); set `false` for exact `erf` GELU matching PyTorch/ONNX.
-  - `WithForceFloat32(bool)`, `WithMMap(bool)`.
+  - `WithForceFloat32(bool)` (forces `Float32` weights/execution for backends without half-precision support), `WithMMap(bool)`.
+- **Inference memory optimization**: Call `exec.DonateStore()` on `model.Exec` (or `generator.WithDonateStore(true)` when using `ml/zoo/transformer/generate`) to embed weights as shared backend constants and release `Store` tensors immediately.
 - **Weight loading**: `LoadStore(backend, store)` (skips variables already restored from a checkpoint), `LoadStoreFiltered(backend, store, filterFn)`.
 - **Self-contained fine-tuning checkpoints & offline/embedded distribution**:
   - Save config + tokenizer sidecars into `checkpointDir/hf/`: `hfModel.SaveToCheckpoint(checkpointDir)` (or `SaveConfigs(dir)`).

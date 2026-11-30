@@ -62,10 +62,11 @@ if err != nil {
 }
 ```
 
-### Checkpointing (`github.com/gomlx/gomlx/ml/model/checkpoint`)
-- Save and restore all variables and hyperparameters in a `model.Store` with `checkpoint.Build(store).Dir(dir).Done()`.
-- Also supports loading from embedded files (`FromEmbed(jsonStr, binBytes)`) for single-binary inference deployments.
-- Inspect saved checkpoints and plot metrics from the CLI using `gomlx_checkpoints` (`cmd/gomlx_checkpoints`).
+### Checkpointing, Reproducible RNG & Inference Export
+- **Checkpointing (`github.com/gomlx/gomlx/ml/model/checkpoint`)**: Save and restore all variables and hyperparameters in a `model.Store` with `checkpoint.Build(store).Dir(dir).Done()`. Also supports loading from embedded files (`FromEmbed(jsonStr, binBytes)`) for single-binary inference deployments, and CLI inspection/plotting via `cmd/gomlx_checkpoints`.
+- **Portable Reproducible RNG**: Configure a specific counter-based PRNG algorithm on `model.Store` via `store.WithRNGAlgorithm(compute.RNGPhilox)` (or hyperparameter `rng_algorithm`: `"default"`, `"philox"`, `"three_fry"`, `"split_mix64"`, `"pcg"`, `"cha_cha8"`) and `store.SetParam(model.ParamInitialSeed, int64(42))`. `Store` maintains per-algorithm state variables automatically and migrates them across backends.
+- **Low-memory Inference**: After loading a checkpoint for inference-only execution, call `exec.DonateStore()` on `model.Exec` to convert weights into shared backend constants and release store tensors immediately.
+- **Exporting to `.onnx`**: Build with `-tags=onnx` and run with `GOMLX_BACKEND=onnx` to export a trained `model.Exec` via `github.com/gomlx/gomlx/ml/model/onnx.SaveToFile` (see [`backends` reference](./backends.md#exporting--loading-onnx-models-githubcomgomlxgomlxmlmodelonnx)).
 
 ---
 
@@ -77,13 +78,14 @@ GoMLX supports zero-code-change LoRA fine-tuning via post-linear hooks:
    ```go
    import _ "github.com/gomlx/gomlx/ml/layers/peft"
    ```
-   Importing `peft` auto-registers a post-linear hook (`layers.RegisterPostLinearHook`) that intercepts linear projections in `layers.Dense`, `fnn.Done()`, and `attention.MultiHeadAttention`.
+   Importing `peft` auto-registers a post-linear hook (`layers.RegisterPostLinearHook`) that intercepts linear projections in `layers.NewDense` / `layers.Dense`, `fnn.Done()`, and `attention.MultiHeadAttention`.
 2. **Configure via `store.SetParams` or CLI `-set` hyperparameters**:
    - `peft_adapter`: adapter sub-scope name (e.g., `"my_lora"`). Automatically freezes base weights and creates trainable low-rank `A` and `B` adapter variables under `<scope>/<adapter>/`. Setting `"off"` freezes base weights without adding adapters.
    - `peft_rank`: LoRA rank $r$.
    - `peft_alpha`: scaling factor ($\alpha / r$).
    - `peft_target_modules`: comma-separated string or slice of target module substrings (e.g., `"query,value"`). Unmatched modules are frozen without adapters.
-3. **Multi-adapter support**:
+3. **Multi-adapter & QLoRA support**:
    - Multiple named adapters can coexist in the same `model.Store` and checkpoint; switching adapters only requires changing `peft_adapter`.
+   - Frozen quantized base weights (`QuantLinear`, `QuantNF4`, `QuantGGML`) backpropagate through `nn.QuantizedDense` using streaming `FusedQuantizedDenseVJP` when supported by the backend, avoiding materializing full dequantized float weight matrices.
 4. **Manual / low-level construction**:
    - Use `peft.New(scope, x, weight, bias).Done()` to wrap custom linear weights directly.

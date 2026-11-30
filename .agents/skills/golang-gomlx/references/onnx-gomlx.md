@@ -4,7 +4,7 @@
 
 > **Note**: Do not confuse `onnx-gomlx` with `compute-onnx`:
 > - **`github.com/gomlx/onnx-gomlx`**: converts `.onnx` files *into* GoMLX computation graphs (runs on any GoMLX backend, supports fine-tuning & graph composition).
-> - **`github.com/gomlx/compute-onnx`**: a `compute.Backend` implementation (`GOMLX_BACKEND=onnx` / `onnx:cuda`) that executes GoMLX graphs *using* ONNX Runtime.
+> - **`github.com/gomlx/compute-onnx`**: a `compute.Backend` implementation (`GOMLX_BACKEND=onnx` / `onnx:cuda` / `onnx:webgpu`) that executes GoMLX graphs *using* ONNX Runtime and exports `.onnx` models via `ml/model/onnx` (see [`backends` reference](./backends.md#5-onnx-runtime-backend-githubcomgomlxcompute-onnx-onnx)).
 
 ```bash
 go get -u github.com/gomlx/onnx-gomlx
@@ -96,7 +96,7 @@ func main() {
 
 ## Dynamic Shapes Support
 
-On backends supporting dynamic shapes (`GOMLX_BACKEND=go`, `GOMLX_BACKEND=onnx:cpu`), configure `exec.WithDynamicAxes(...)` so varying batch sizes or sequence lengths execute without graph recompilation:
+On backends supporting dynamic shapes (`GOMLX_BACKEND=go`, `GOMLX_BACKEND=onnx:cpu`, `GOMLX_BACKEND=mlx:dynamic`), configure `exec.WithDynamicAxes(...)` so varying batch sizes or sequence lengths execute without graph recompilation:
 
 ```go
 exec.WithDynamicAxes(
@@ -110,7 +110,7 @@ out1 := exec.MustCall1(idsBatch1, maskBatch1, typesBatch1)
 out2 := exec.MustCall1(idsBatch2, maskBatch2, typesBatch2)
 ```
 
-On static-shape backends (`xla`), pad/bucket inputs to fixed shapes (e.g., using `github.com/gomlx/go-huggingface/tokenizers/bucket`) to avoid repeated JIT compilation.
+On static-shape backends (`xla`, `mps`, `mlx`), pad/bucket inputs to fixed shapes (e.g., using `github.com/gomlx/go-huggingface/tokenizers/bucket`) to avoid repeated JIT compilation.
 
 ---
 
@@ -166,9 +166,9 @@ Because `onnxModel.CallGraph` builds a standard GoMLX computation graph over var
 ## Automatic Fused-Op Matching & Debugging
 
 Before node-by-node conversion, `onnx-gomlx` scans the ONNX graph for multi-op subgraphs and maps them to hardware-accelerated GoMLX `ml/nn` / `ml/layers` fused ops:
-- **Attention**: `FusedScaledDotProductAttention` (`sdpa`), `FusedAttentionQKVProjection` (`qkvdense`), and quantized SDPA/QKV variants.
-- **Linear & Quantized Linear**: `FusedDense` (including fused GELU/activations) and `FusedQuantizedDense` (e.g. `MatMulNBits` / `MatMulInteger` / block-quantized weights).
-- **Normalization**: `FusedLayerNorm`.
+- **Attention**: `FusedScaledDotProductAttention` (`sdpa`, including automatic sentinel-to-boolean attention mask conversion so backends can skip padded KV positions), `FusedAttentionQKVProjection` (`qkvdense`), and quantized SDPA/QKV variants.
+- **Linear, Quantized & Embedding**: `FusedDense` (including fused GELU/activations), `FusedQuantizedDense` (`MatMulNBits` 2/4/8-bit block quantization, `DynamicQuantizeLinear` + `MatMulInteger`), and `nn.QuantizedGather` (`com.microsoft::GatherBlockQuantized`).
+- **Normalization & Other Ops**: `FusedLayerNorm`, `InstanceNormalization`, `ConvTranspose`, `ConvInteger`, `GridSample`, `LSTM` (including peephole weights), runtime `NonZero`, and ONNX-ML `TreeEnsembleClassifier`.
 
 If the active backend does not support a fused op configuration, GoMLX's internal `FusedOpCaller` catches `compute.ErrNotImplemented` and falls back transparently to the decomposed graph.
 
