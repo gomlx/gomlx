@@ -92,16 +92,86 @@ func TestLSTM(t *testing.T) {
 }
 
 func TestPeepholeCellState(t *testing.T) {
-	for _, p := range [][]float32{{2, 0, 0}, {0, 2, 0}, {0, 0, 2}} {
-		cell := 0.5 * math.Tanh(1)
-		hidden := math.Tanh(cell) / (1 + math.Exp(-float64(p[1])*cell))
-		graphtest.RunTestGraphFn(t, fmt.Sprintf("peephole %v", p), func(g *Graph) (inputs, outputs []*Node) {
-			x := Const(g, [][][]float32{{{1}}})
-			w := Reshape(Const(g, []float32{0, 0, 0, 1}), 1, 4, 1, 1)
-			r := Zeros(g, shapes.Make(x.DType(), 1, 4, 1, 1))
-			b := Zeros(g, shapes.Make(x.DType(), 1, 8, 1))
-			_, h, _ := NewWithWeights(x, w, r, b, Reshape(Const(g, p), 1, 3, 1)).Done()
-			return []*Node{x}, []*Node{h}
-		}, []any{[][][]float32{{{float32(hidden)}}}}, 1e-6)
+	sigmoid := func(v float64) float64 {
+		return 1 / (1 + math.Exp(-v))
 	}
+
+	t.Run("SingleStep", func(t *testing.T) {
+		for _, c0 := range []float32{0, 1.5} {
+			for _, p := range [][]float32{{2, 0, 0}, {0, 2, 0}, {0, 0, 2}, {1.5, -0.75, 0.5}} {
+				prevCell := float64(c0)
+				iT := sigmoid(float64(p[0]) * prevCell)
+				fT := sigmoid(float64(p[2]) * prevCell)
+				cT := math.Tanh(1)
+				cell := prevCell*fT + cT*iT
+				oT := sigmoid(float64(p[1]) * cell)
+				hidden := oT * math.Tanh(cell)
+
+				graphtest.RunTestGraphFn(t, fmt.Sprintf("c0=%v peephole=%v", c0, p), func(g *Graph) (inputs, outputs []*Node) {
+					x := Const(g, [][][]float32{{{1}}})
+					w := Reshape(Const(g, []float32{0, 0, 0, 1}), 1, 4, 1, 1)
+					r := Zeros(g, shapes.Make(x.DType(), 1, 4, 1, 1))
+					b := Zeros(g, shapes.Make(x.DType(), 1, 8, 1))
+					layer := NewWithWeights(x, w, r, b, Reshape(Const(g, p), 1, 3, 1))
+					if c0 != 0 {
+						layer = layer.InitialStates(nil, Const(g, [][][]float32{{{c0}}}))
+					}
+					_, h, c := layer.Done()
+					return []*Node{x}, []*Node{h, c}
+				}, []any{
+					[][][]float32{{{float32(hidden)}}},
+					[][][]float32{{{float32(cell)}}},
+				}, 1e-6)
+			}
+		}
+	})
+
+	t.Run("MultiStepBatched", func(t *testing.T) {
+		xData := [][][]float32{
+			{{1, -0.5}, {0.5, 1.5}},
+			{{-1, 0.25}, {0.75, -0.5}},
+		}
+		// Peephole weights shaped [numDirections=1, 3 (i, o, f), hiddenSize=2].
+		peepData := [][][]float32{{
+			{1.5, -0.5},   // p_i
+			{-0.75, 1.25}, // p_o
+			{0.5, -1.0},   // p_f
+		}}
+
+		// Independent scalar recurrence per (batch, hidden) with identity cell-input weights.
+		wantH := [][][]float32{{make([]float32, 2), make([]float32, 2)}}
+		wantC := [][][]float32{{make([]float32, 2), make([]float32, 2)}}
+		for bi := range 2 {
+			for hi := range 2 {
+				c := 0.0
+				h := 0.0
+				for si := range 2 {
+					iT := sigmoid(float64(peepData[0][0][hi]) * c)
+					fT := sigmoid(float64(peepData[0][2][hi]) * c)
+					cT := math.Tanh(float64(xData[bi][si][hi]))
+					c = c*fT + cT*iT
+					oT := sigmoid(float64(peepData[0][1][hi]) * c)
+					h = oT * math.Tanh(c)
+				}
+				wantH[0][bi][hi] = float32(h)
+				wantC[0][bi][hi] = float32(c)
+			}
+		}
+
+		graphtest.RunTestGraphFn(t, "multi-step batched peephole", func(g *Graph) (inputs, outputs []*Node) {
+			x := Const(g, xData)
+			// w: [numDirections=1, 4, hiddenSize=2, featuresSize=2] with identity on gate 3 (cell).
+			w := Const(g, [][][][]float32{{
+				{{0, 0}, {0, 0}},
+				{{0, 0}, {0, 0}},
+				{{0, 0}, {0, 0}},
+				{{1, 0}, {0, 1}},
+			}})
+			r := Zeros(g, shapes.Make(x.DType(), 1, 4, 2, 2))
+			b := Zeros(g, shapes.Make(x.DType(), 1, 8, 2))
+			p := Const(g, peepData)
+			_, h, c := NewWithWeights(x, w, r, b, p).Done()
+			return []*Node{x}, []*Node{h, c}
+		}, []any{wantH, wantC}, 1e-6)
+	})
 }
