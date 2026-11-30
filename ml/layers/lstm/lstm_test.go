@@ -4,6 +4,7 @@ package lstm
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/gomlx/compute/dtypes"
@@ -87,5 +88,20 @@ func TestLSTM(t *testing.T) {
 				outputs = []*Node{lastHiddenState, lastCellState}
 				return
 			}, want[dirIdx], 1e-4)
+	}
+}
+
+func TestPeepholeCellState(t *testing.T) {
+	for _, p := range [][]float32{{2, 0, 0}, {0, 2, 0}, {0, 0, 2}} {
+		cell := 0.5 * math.Tanh(1)
+		hidden := math.Tanh(cell) / (1 + math.Exp(-float64(p[1])*cell))
+		graphtest.RunTestGraphFn(t, fmt.Sprintf("peephole %v", p), func(g *Graph) (inputs, outputs []*Node) {
+			x := Const(g, [][][]float32{{{1}}})
+			w := Reshape(Const(g, []float32{0, 0, 0, 1}), 1, 4, 1, 1)
+			r := Zeros(g, shapes.Make(x.DType(), 1, 4, 1, 1))
+			b := Zeros(g, shapes.Make(x.DType(), 1, 8, 1))
+			_, h, _ := NewWithWeights(x, w, r, b, Reshape(Const(g, p), 1, 3, 1)).Done()
+			return []*Node{x}, []*Node{h}
+		}, []any{[][][]float32{{{float32(hidden)}}}}, 1e-6)
 	}
 }
