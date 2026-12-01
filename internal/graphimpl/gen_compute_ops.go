@@ -2933,11 +2933,10 @@ func BackendFusedDense(x *NodeImpl, weight *NodeImpl, bias *NodeImpl, options co
 
 // NodeInputsFusedLayerNorm holds the inputs used for the call to compute.FusedLayerNorm.
 type NodeInputsFusedLayerNorm struct {
-	X       *NodeImpl
-	Axes    []int
-	Epsilon float64
-	Gamma   *NodeImpl
-	Beta    *NodeImpl
+	X      *NodeImpl
+	Gamma  *NodeImpl
+	Beta   *NodeImpl
+	Config compute.FusedLayerNormConfig
 }
 
 // Type implements the interface NodeInputs.
@@ -2947,13 +2946,12 @@ func (ni *NodeInputsFusedLayerNorm) Type() NodeType {
 
 // String implements the interface NodeInputs.
 func (ni *NodeInputsFusedLayerNorm) String() string {
-	return fmt.Sprintf("%s(x=[#%d], axes=%v, epsilon=%v, gamma=%s, beta=%s)",
+	return fmt.Sprintf("%s(x=[#%d], gamma=%s, beta=%s, config=%+v)",
 		ni.Type(),
 		ni.X.Id(),
-		ni.Axes,
-		ni.Epsilon,
 		strNillableNode(ni.Gamma),
 		strNillableNode(ni.Beta),
+		ni.Config,
 	)
 }
 
@@ -2973,11 +2971,11 @@ func (ni *NodeInputsFusedLayerNorm) CloneWithInputs(originalNode *NodeImpl, newI
 		new_beta = newInputs[idx]
 		idx++
 	}
-	return BackendFusedLayerNorm(new_x, ni.Axes, ni.Epsilon, new_gamma, new_beta)
+	return BackendFusedLayerNorm(new_x, new_gamma, new_beta, ni.Config)
 }
 
 // BackendFusedLayerNorm is an internal GraphImpl wrapper for the compute.Function.FusedLayerNorm method.
-func BackendFusedLayerNorm(x *NodeImpl, axes []int, epsilon float64, gamma *NodeImpl, beta *NodeImpl) (
+func BackendFusedLayerNorm(x *NodeImpl, gamma *NodeImpl, beta *NodeImpl, config compute.FusedLayerNormConfig) (
 	node *NodeImpl) {
 	inputNodes := []*NodeImpl{x}
 	if gamma != nil {
@@ -2988,11 +2986,10 @@ func BackendFusedLayerNorm(x *NodeImpl, axes []int, epsilon float64, gamma *Node
 	}
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsFusedLayerNorm{
-		X:       x,
-		Axes:    slices.Clone(axes),
-		Epsilon: epsilon,
-		Gamma:   gamma,
-		Beta:    beta,
+		X:      x,
+		Gamma:  gamma,
+		Beta:   beta,
+		Config: config.Clone(),
 	}
 	var gammaVal compute.Value
 	if gamma != nil {
@@ -3002,7 +2999,7 @@ func BackendFusedLayerNorm(x *NodeImpl, axes []int, epsilon float64, gamma *Node
 	if beta != nil {
 		betaVal = beta.outputOps[0]
 	}
-	result, err := g.currentFunc.backendFunc.FusedLayerNorm(x.outputOps[0], inputs.Axes, inputs.Epsilon, gammaVal, betaVal)
+	result, err := g.currentFunc.backendFunc.FusedLayerNorm(x.outputOps[0], gammaVal, betaVal, inputs.Config)
 	if err != nil {
 		panic(err)
 	}

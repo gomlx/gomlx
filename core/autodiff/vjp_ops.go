@@ -624,7 +624,7 @@ func fusedTopKVJP(node *graph.Node, vjps []*graph.Node, _ shapes.Shape) []*graph
 
 func fusedLayerNormVJP(node *graph.Node, vjp *graph.Node, _ shapes.Shape) []*graph.Node {
 	inputs := graphbridge.NodeImpl(node).NodeInputs().(*graphimpl.NodeInputsFusedLayerNorm)
-	dx, dGamma, dBeta := graphimpl.BackendFusedLayerNormVJP(inputs.X, graphbridge.NodeImpl(vjp), inputs.Axes, inputs.Epsilon, inputs.Gamma, inputs.Beta)
+	dx, dGamma, dBeta := graphimpl.BackendFusedLayerNormVJP(inputs.X, graphbridge.NodeImpl(vjp), inputs.Gamma, inputs.Beta, inputs.Config)
 	res := []*graph.Node{graph.ConvertDType(graphbridge.Node(dx), inputs.X.DType())}
 	if inputs.Gamma != nil {
 		res = append(res, graph.ConvertDType(graphbridge.Node(dGamma), inputs.Gamma.DType()))

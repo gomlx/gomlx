@@ -229,6 +229,10 @@ func buildMethodInfo() (methods []*MethodInfo) {
 			case "FusedTopKConfig":
 				pi.BackendType = "compute." + pi.BackendType
 				pi.Format = "%+v"
+			case "FusedLayerNormConfig":
+				pi.BackendType = "compute." + pi.BackendType
+				pi.CopyStatement = fmt.Sprintf("%s.Clone()", param.Name)
+				pi.Format = "%+v"
 			case "NonZeroConfig":
 				pi.BackendType = "compute." + pi.BackendType
 				pi.Format = "%+v"
