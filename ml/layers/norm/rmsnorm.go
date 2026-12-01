@@ -3,7 +3,6 @@
 package norm
 
 import (
-	"slices"
 	"sort"
 
 	"github.com/gomlx/compute/dtypes"
@@ -12,6 +11,7 @@ import (
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/ml/model"
 	"github.com/gomlx/gomlx/ml/model/initializer"
+	"github.com/gomlx/gomlx/ml/nn"
 	"github.com/gomlx/gomlx/support/exceptions"
 )
 
@@ -118,37 +118,19 @@ func (rms *RMSNormBuilder) WithNormalizationDType(dtype dtypes.DType) *RMSNormBu
 func (rms *RMSNormBuilder) Done() *Node {
 	scope := rms.scope.In("rms_norm")
 	origDType := rms.operand.DType()
-	x := ConvertDType(rms.operand, rms.normalizationDType)
-	g := x.Graph()
-	shape := x.Shape()
-	rank := x.Rank()
+	g := rms.operand.Graph()
+	shape := rms.operand.Shape()
 
-	x2 := Square(x)
-	rmsX := ReduceAndKeep(x2, ReduceMean, rms.normalizationAxes...)
-	if rms.epsilon != 0 {
-		rmsX = AddScalar(rmsX, rms.epsilon)
-	}
-	rmsX = Sqrt(rmsX)
-	x = Div(x, rmsX)
+	normAxes := xslices.Map(rms.normalizationAxes, func(axis int) int { return MustAdjustAxis(axis, rms.operand) })
+	sort.Ints(normAxes)
+
+	var scaleNode *Node
 	if rms.useScale {
 		// Create scale variable: shaped with the dimensions of the sorted normalized axes.
-		normAxes := xslices.Map(rms.normalizationAxes, func(axis int) int { return MustAdjustAxis(axis, x) })
-		sort.Ints(normAxes)
 		dims := xslices.Map(normAxes, func(axis int) int { return shape.Dim(axis) })
 		scaleShape := shapes.Make(resolveVariableDType(rms.varDType, origDType), dims...)
 		scaleVar := scope.WithInitializer(initializer.One).VariableWithShape("scale", scaleShape)
-		scale := ConvertDType(scaleVar.NodeValue(g), rms.normalizationDType)
-		if rms.scaleOffset != 0 {
-			scale = AddScalar(scale, rms.scaleOffset)
-		}
-
-		// Apply scale variable: broadcast to all axes not in normAxes.
-		scaleToXShape := slices.Repeat([]int{1}, rank)
-		for _, axis := range normAxes {
-			scaleToXShape[axis] = shape.Dimensions[axis]
-		}
-		scale = Reshape(scale, scaleToXShape...)
-		x = Mul(x, scale)
+		scaleNode = scaleVar.NodeValue(g)
 	}
-	return ConvertDType(x, origDType)
+	return nn.RMSNorm(rms.operand, scaleNode, normAxes, rms.epsilon, rms.scaleOffset, rms.normalizationDType)
 }

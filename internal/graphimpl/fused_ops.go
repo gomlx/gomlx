@@ -4,7 +4,6 @@ package graphimpl
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
@@ -167,23 +166,21 @@ func (ni *NodeInputsFusedQuantizedDense) CloneWithInputs(_ *NodeImpl, newInputs 
 type NodeInputsFusedLayerNormVJP struct {
 	X       *NodeImpl
 	DOutput *NodeImpl
-	Axes    []int
-	Epsilon float64
 	Gamma   *NodeImpl
 	Beta    *NodeImpl
+	Config  compute.FusedLayerNormConfig
 }
 
 func (ni *NodeInputsFusedLayerNormVJP) Type() NodeType { return NodeTypeFusedLayerNormVJP }
 
 func (ni *NodeInputsFusedLayerNormVJP) String() string {
-	return fmt.Sprintf("%s(x=[#%d], dOutput=[#%d], axes=%v, epsilon=%v, gamma=%s, beta=%s)",
+	return fmt.Sprintf("%s(x=[#%d], dOutput=[#%d], gamma=%s, beta=%s, config=%+v)",
 		ni.Type(),
 		ni.X.Id(),
 		ni.DOutput.Id(),
-		ni.Axes,
-		ni.Epsilon,
 		strNillableNode(ni.Gamma),
 		strNillableNode(ni.Beta),
+		ni.Config,
 	)
 }
 
@@ -203,7 +200,7 @@ func (ni *NodeInputsFusedLayerNormVJP) CloneWithInputs(_ *NodeImpl, newInputs ..
 		newBeta = newInputs[idx]
 		idx++
 	}
-	r0, _, _ := BackendFusedLayerNormVJP(newX, newDOutput, ni.Axes, ni.Epsilon, newGamma, newBeta)
+	r0, _, _ := BackendFusedLayerNormVJP(newX, newDOutput, newGamma, newBeta, ni.Config)
 	if r0.Type() == NodeTypeSplitNode {
 		return r0.inputNodes[0]
 	}
@@ -211,7 +208,7 @@ func (ni *NodeInputsFusedLayerNormVJP) CloneWithInputs(_ *NodeImpl, newInputs ..
 }
 
 // BackendFusedLayerNormVJP computes the VJP of FusedLayerNorm.
-func BackendFusedLayerNormVJP(x, dOutput *NodeImpl, axes []int, epsilon float64, gamma, beta *NodeImpl) (dx, dGamma, dBeta *NodeImpl) {
+func BackendFusedLayerNormVJP(x, dOutput, gamma, beta *NodeImpl, config compute.FusedLayerNormConfig) (dx, dGamma, dBeta *NodeImpl) {
 	inputNodes := []*NodeImpl{x, dOutput}
 	if gamma != nil {
 		inputNodes = append(inputNodes, gamma)
@@ -223,10 +220,9 @@ func BackendFusedLayerNormVJP(x, dOutput *NodeImpl, axes []int, epsilon float64,
 	inputs := &NodeInputsFusedLayerNormVJP{
 		X:       x,
 		DOutput: dOutput,
-		Axes:    slices.Clone(axes),
-		Epsilon: epsilon,
 		Gamma:   gamma,
 		Beta:    beta,
+		Config:  config.Clone(),
 	}
 	var gammaVal, betaVal compute.Value
 	if gamma != nil {
@@ -236,7 +232,7 @@ func BackendFusedLayerNormVJP(x, dOutput *NodeImpl, axes []int, epsilon float64,
 		betaVal = beta.outputOps[0]
 	}
 	v0, v1, v2, err := g.currentFunc.backendFunc.FusedLayerNormVJP(
-		x.outputOps[0], dOutput.outputOps[0], inputs.Axes, inputs.Epsilon, gammaVal, betaVal)
+		x.outputOps[0], dOutput.outputOps[0], gammaVal, betaVal, inputs.Config)
 	if err != nil {
 		panic(err)
 	}

@@ -230,8 +230,8 @@ func FusedActivation(x *graph.Node, cfg compute.ActivationConfig) *graph.Node {
 }
 
 // FusedLayerNorm invokes BackendFusedLayerNorm on the underlying GraphImpl.
-func FusedLayerNorm(x *graph.Node, axes []int, epsilon float64, gamma, beta *graph.Node) *graph.Node {
-	return Node(graphimpl.BackendFusedLayerNorm(NodeImpl(x), axes, epsilon, NodeImpl(gamma), NodeImpl(beta)))
+func FusedLayerNorm(x, gamma, beta *graph.Node, config compute.FusedLayerNormConfig) *graph.Node {
+	return Node(graphimpl.BackendFusedLayerNorm(NodeImpl(x), NodeImpl(gamma), NodeImpl(beta), config))
 }
 
 // FusedDense invokes BackendFusedDense on the underlying GraphImpl.

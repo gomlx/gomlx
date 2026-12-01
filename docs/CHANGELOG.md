@@ -1,3 +1,9 @@
+- 2026-12-01:
+  - `core/graph`, `core/autodiff`, `ml/nn`, `ml/layers/norm`:
+    - Updated `FusedLayerNorm` and `FusedLayerNormVJP` across `internal/cmd/graph_generator`, `internal/graphimpl`, `internal/graphbridge`, `core/autodiff`, and `ml/nn` to use `compute.FusedLayerNormConfig`.
+    - Added `nn.RMSNorm` and wired `norm.RMSNorm` (`ml/layers/norm/rmsnorm.go`) to invoke `FusedLayerNorm` with `RMSNorm: true` (via `FusedOpCaller` with automatic decomposed fallback for backends that do not yet implement RMSNorm).
+    - Updated `compute`, `compute-cuda`, `compute-onnx`, `go-xla`, and `go-darwinml` dependencies.
+
 ## v0.28.42 - 2026-11-30
 
 - 2026-11-30:
