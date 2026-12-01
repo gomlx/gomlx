@@ -72,6 +72,8 @@ github.com/gomlx/compute-cuda v0.1.0 h1:YJpld8uMxObgOV7RN8vZsfsRTnrBLvSrjDy5LMPD
 github.com/gomlx/compute-cuda v0.1.0/go.mod h1:91093Pp3rNi1uhWEs41R2f/MAsKDOJwk0TWpVvU5aaQ=
 github.com/gomlx/compute-cuda v0.1.1-0.20261201101121-60d6d86e8313 h1:uxGsl2Ezm8ExVSjcbw4Rd3UDbPg+9umM/SEMmSQmDjw=
 github.com/gomlx/compute-cuda v0.1.1-0.20261201101121-60d6d86e8313/go.mod h1:6k1oczIcMN7qqg1qILiuEIQO/Wz5syzpgNbifw66DL8=
+github.com/gomlx/compute-cuda v0.1.1-0.20261201131513-4ba3d0714d38 h1:TMqs+a1DZAV2AgdacabdQ3bjkvOLf6FdM75hKBNj1xc=
+github.com/gomlx/compute-cuda v0.1.1-0.20261201131513-4ba3d0714d38/go.mod h1:6k1oczIcMN7qqg1qILiuEIQO/Wz5syzpgNbifw66DL8=
 github.com/gomlx/compute-onnx v0.1.37 h1:kx5WRAEvAV8LYxJNUyyY5hsMt3CXLnHw/AcoJNP67Zk=
 github.com/gomlx/compute-onnx v0.1.37/go.mod h1:MVTYy6O3oYHnQ9kpORDjP4MNDSwePQj/cunEyiogfUw=
 github.com/gomlx/compute-onnx v0.1.38-0.20261201100021-5955c8e6a4e3 h1:Ieo4RhePuvMARS7PRVLj92PRb8hUNM1oHnLSw6H3f7A=
