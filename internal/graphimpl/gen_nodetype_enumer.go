@@ -8,11 +8,11 @@ import (
 	"strings"
 )
 
-const _NodeTypeName = "InvalidSplitNodeAbsAddAllReduceArgMinMaxAtan2BatchNormForInferenceBatchNormForTrainingBatchNormGradientBitCountBitcastBitwiseAndBitwiseNotBitwiseOrBitwiseXorBroadcastInDimCeilClampClzComplexConcatenateConjConstantConvGeneralConvertDTypeCosCumMaxCumSumDivDotGeneralDynamicBroadcastInDimDynamicDimensionSizeDynamicIotaDynamicPadDynamicReshapeDynamicShapeDynamicSliceDynamicUpdateSliceEqualEqualTotalOrderErfExpExpm1FFTFloorFusedActivationFusedActivationVJPFusedAttentionQKVProjectionFusedDenseFusedDenseVJPFusedLayerNormFusedLayerNormVJPFusedQuantizedDenseFusedQuantizedDenseVJPFusedScaledDotProductAttentionFusedScaledDotProductAttentionVJPFusedSoftmaxFusedTopKGatherGreaterOrEqualGreaterOrEqualTotalOrderGreaterThanGreaterThanTotalOrderIdentityImagIotaIsFiniteIsNaNLessOrEqualLessOrEqualTotalOrderLessThanLessThanTotalOrderLogLog1pLogicalAndLogicalNotLogicalOrLogicalXorLogisticMaxMinMulNegNonZeroNotEqualNotEqualTotalOrderOptimizationBarrierPadParameterPowQuantizedGatherRNGBitGeneratorRealReduceBitwiseAndReduceBitwiseOrReduceBitwiseXorReduceLogicalAndReduceLogicalOrReduceLogicalXorReduceMaxReduceMinReduceProductReduceSumReduceWindowRemReshapeReverseRoundRsqrtScatterMaxScatterMinScatterSumSchedulingBarrierSelectAndScatterMaxSelectAndScatterMinShiftLeftShiftRightArithmeticShiftRightLogicalSignSinSliceSqrtSubTanhTransposeWhere"
+const _NodeTypeName = "InvalidSplitNodeAbsAddAllReduceArgMinMaxAtan2BatchNormForInferenceBatchNormForTrainingBatchNormGradientBitCountBitcastBitwiseAndBitwiseNotBitwiseOrBitwiseXorBroadcastInDimCeilClampClzComplexConcatenateConjConstantConvGeneralConvertDTypeCosCumMaxCumSumDivDotGeneralDynamicBroadcastInDimDynamicDimensionSizeDynamicIotaDynamicPadDynamicReshapeDynamicShapeDynamicSliceDynamicUpdateSliceEqualEqualTotalOrderErfExpExpm1FFTFloorFusedActivationFusedActivationVJPFusedAttentionQKVProjectionFusedDenseFusedDenseVJPFusedLayerNormFusedLayerNormVJPFusedQuantizedDenseFusedQuantizedDenseVJPFusedRoPEFusedScaledDotProductAttentionFusedScaledDotProductAttentionVJPFusedSoftmaxFusedTopKGatherGreaterOrEqualGreaterOrEqualTotalOrderGreaterThanGreaterThanTotalOrderIdentityImagIotaIsFiniteIsNaNLessOrEqualLessOrEqualTotalOrderLessThanLessThanTotalOrderLogLog1pLogicalAndLogicalNotLogicalOrLogicalXorLogisticMaxMinMulNegNonZeroNotEqualNotEqualTotalOrderOptimizationBarrierPadParameterPowQuantizedGatherRNGBitGeneratorRealReduceBitwiseAndReduceBitwiseOrReduceBitwiseXorReduceLogicalAndReduceLogicalOrReduceLogicalXorReduceMaxReduceMinReduceProductReduceSumReduceWindowRemReshapeReverseRoundRsqrtScatterMaxScatterMinScatterSumSchedulingBarrierSelectAndScatterMaxSelectAndScatterMinShiftLeftShiftRightArithmeticShiftRightLogicalSignSinSliceSqrtSubTanhTransposeWhere"
 
-var _NodeTypeIndex = [...]uint16{0, 7, 16, 19, 22, 31, 40, 45, 66, 86, 103, 111, 118, 128, 138, 147, 157, 171, 175, 180, 183, 190, 201, 205, 213, 224, 236, 239, 245, 251, 254, 264, 285, 305, 316, 326, 340, 352, 364, 382, 387, 402, 405, 408, 413, 416, 421, 436, 454, 481, 491, 504, 518, 535, 554, 576, 606, 639, 651, 660, 666, 680, 704, 715, 736, 744, 748, 752, 760, 765, 776, 797, 805, 823, 826, 831, 841, 851, 860, 870, 878, 881, 884, 887, 890, 897, 905, 923, 942, 945, 954, 957, 972, 987, 991, 1007, 1022, 1038, 1054, 1069, 1085, 1094, 1103, 1116, 1125, 1137, 1140, 1147, 1154, 1159, 1164, 1174, 1184, 1194, 1211, 1230, 1249, 1258, 1278, 1295, 1299, 1302, 1307, 1311, 1314, 1318, 1327, 1332}
+var _NodeTypeIndex = [...]uint16{0, 7, 16, 19, 22, 31, 40, 45, 66, 86, 103, 111, 118, 128, 138, 147, 157, 171, 175, 180, 183, 190, 201, 205, 213, 224, 236, 239, 245, 251, 254, 264, 285, 305, 316, 326, 340, 352, 364, 382, 387, 402, 405, 408, 413, 416, 421, 436, 454, 481, 491, 504, 518, 535, 554, 576, 585, 615, 648, 660, 669, 675, 689, 713, 724, 745, 753, 757, 761, 769, 774, 785, 806, 814, 832, 835, 840, 850, 860, 869, 879, 887, 890, 893, 896, 899, 906, 914, 932, 951, 954, 963, 966, 981, 996, 1000, 1016, 1031, 1047, 1063, 1078, 1094, 1103, 1112, 1125, 1134, 1146, 1149, 1156, 1163, 1168, 1173, 1183, 1193, 1203, 1220, 1239, 1258, 1267, 1287, 1304, 1308, 1311, 1316, 1320, 1323, 1327, 1336, 1341}
 
-const _NodeTypeLowerName = "invalidsplitnodeabsaddallreduceargminmaxatan2batchnormforinferencebatchnormfortrainingbatchnormgradientbitcountbitcastbitwiseandbitwisenotbitwiseorbitwisexorbroadcastindimceilclampclzcomplexconcatenateconjconstantconvgeneralconvertdtypecoscummaxcumsumdivdotgeneraldynamicbroadcastindimdynamicdimensionsizedynamiciotadynamicpaddynamicreshapedynamicshapedynamicslicedynamicupdatesliceequalequaltotalordererfexpexpm1fftfloorfusedactivationfusedactivationvjpfusedattentionqkvprojectionfuseddensefuseddensevjpfusedlayernormfusedlayernormvjpfusedquantizeddensefusedquantizeddensevjpfusedscaleddotproductattentionfusedscaleddotproductattentionvjpfusedsoftmaxfusedtopkgathergreaterorequalgreaterorequaltotalordergreaterthangreaterthantotalorderidentityimagiotaisfiniteisnanlessorequallessorequaltotalorderlessthanlessthantotalorderloglog1plogicalandlogicalnotlogicalorlogicalxorlogisticmaxminmulnegnonzeronotequalnotequaltotalorderoptimizationbarrierpadparameterpowquantizedgatherrngbitgeneratorrealreducebitwiseandreducebitwiseorreducebitwisexorreducelogicalandreducelogicalorreducelogicalxorreducemaxreduceminreduceproductreducesumreducewindowremreshapereverseroundrsqrtscattermaxscatterminscattersumschedulingbarrierselectandscattermaxselectandscatterminshiftleftshiftrightarithmeticshiftrightlogicalsignsinslicesqrtsubtanhtransposewhere"
+const _NodeTypeLowerName = "invalidsplitnodeabsaddallreduceargminmaxatan2batchnormforinferencebatchnormfortrainingbatchnormgradientbitcountbitcastbitwiseandbitwisenotbitwiseorbitwisexorbroadcastindimceilclampclzcomplexconcatenateconjconstantconvgeneralconvertdtypecoscummaxcumsumdivdotgeneraldynamicbroadcastindimdynamicdimensionsizedynamiciotadynamicpaddynamicreshapedynamicshapedynamicslicedynamicupdatesliceequalequaltotalordererfexpexpm1fftfloorfusedactivationfusedactivationvjpfusedattentionqkvprojectionfuseddensefuseddensevjpfusedlayernormfusedlayernormvjpfusedquantizeddensefusedquantizeddensevjpfusedropefusedscaleddotproductattentionfusedscaleddotproductattentionvjpfusedsoftmaxfusedtopkgathergreaterorequalgreaterorequaltotalordergreaterthangreaterthantotalorderidentityimagiotaisfiniteisnanlessorequallessorequaltotalorderlessthanlessthantotalorderloglog1plogicalandlogicalnotlogicalorlogicalxorlogisticmaxminmulnegnonzeronotequalnotequaltotalorderoptimizationbarrierpadparameterpowquantizedgatherrngbitgeneratorrealreducebitwiseandreducebitwiseorreducebitwisexorreducelogicalandreducelogicalorreducelogicalxorreducemaxreduceminreduceproductreducesumreducewindowremreshapereverseroundrsqrtscattermaxscatterminscattersumschedulingbarrierselectandscattermaxselectandscatterminshiftleftshiftrightarithmeticshiftrightlogicalsignsinslicesqrtsubtanhtransposewhere"
 
 func (i NodeType) String() string {
 	if i < 0 || i >= NodeType(len(_NodeTypeIndex)-1) {
@@ -84,81 +84,82 @@ func _NodeTypeNoOp() {
 	_ = x[NodeTypeFusedLayerNormVJP-(52)]
 	_ = x[NodeTypeFusedQuantizedDense-(53)]
 	_ = x[NodeTypeFusedQuantizedDenseVJP-(54)]
-	_ = x[NodeTypeFusedScaledDotProductAttention-(55)]
-	_ = x[NodeTypeFusedScaledDotProductAttentionVJP-(56)]
-	_ = x[NodeTypeFusedSoftmax-(57)]
-	_ = x[NodeTypeFusedTopK-(58)]
-	_ = x[NodeTypeGather-(59)]
-	_ = x[NodeTypeGreaterOrEqual-(60)]
-	_ = x[NodeTypeGreaterOrEqualTotalOrder-(61)]
-	_ = x[NodeTypeGreaterThan-(62)]
-	_ = x[NodeTypeGreaterThanTotalOrder-(63)]
-	_ = x[NodeTypeIdentity-(64)]
-	_ = x[NodeTypeImag-(65)]
-	_ = x[NodeTypeIota-(66)]
-	_ = x[NodeTypeIsFinite-(67)]
-	_ = x[NodeTypeIsNaN-(68)]
-	_ = x[NodeTypeLessOrEqual-(69)]
-	_ = x[NodeTypeLessOrEqualTotalOrder-(70)]
-	_ = x[NodeTypeLessThan-(71)]
-	_ = x[NodeTypeLessThanTotalOrder-(72)]
-	_ = x[NodeTypeLog-(73)]
-	_ = x[NodeTypeLog1p-(74)]
-	_ = x[NodeTypeLogicalAnd-(75)]
-	_ = x[NodeTypeLogicalNot-(76)]
-	_ = x[NodeTypeLogicalOr-(77)]
-	_ = x[NodeTypeLogicalXor-(78)]
-	_ = x[NodeTypeLogistic-(79)]
-	_ = x[NodeTypeMax-(80)]
-	_ = x[NodeTypeMin-(81)]
-	_ = x[NodeTypeMul-(82)]
-	_ = x[NodeTypeNeg-(83)]
-	_ = x[NodeTypeNonZero-(84)]
-	_ = x[NodeTypeNotEqual-(85)]
-	_ = x[NodeTypeNotEqualTotalOrder-(86)]
-	_ = x[NodeTypeOptimizationBarrier-(87)]
-	_ = x[NodeTypePad-(88)]
-	_ = x[NodeTypeParameter-(89)]
-	_ = x[NodeTypePow-(90)]
-	_ = x[NodeTypeQuantizedGather-(91)]
-	_ = x[NodeTypeRNGBitGenerator-(92)]
-	_ = x[NodeTypeReal-(93)]
-	_ = x[NodeTypeReduceBitwiseAnd-(94)]
-	_ = x[NodeTypeReduceBitwiseOr-(95)]
-	_ = x[NodeTypeReduceBitwiseXor-(96)]
-	_ = x[NodeTypeReduceLogicalAnd-(97)]
-	_ = x[NodeTypeReduceLogicalOr-(98)]
-	_ = x[NodeTypeReduceLogicalXor-(99)]
-	_ = x[NodeTypeReduceMax-(100)]
-	_ = x[NodeTypeReduceMin-(101)]
-	_ = x[NodeTypeReduceProduct-(102)]
-	_ = x[NodeTypeReduceSum-(103)]
-	_ = x[NodeTypeReduceWindow-(104)]
-	_ = x[NodeTypeRem-(105)]
-	_ = x[NodeTypeReshape-(106)]
-	_ = x[NodeTypeReverse-(107)]
-	_ = x[NodeTypeRound-(108)]
-	_ = x[NodeTypeRsqrt-(109)]
-	_ = x[NodeTypeScatterMax-(110)]
-	_ = x[NodeTypeScatterMin-(111)]
-	_ = x[NodeTypeScatterSum-(112)]
-	_ = x[NodeTypeSchedulingBarrier-(113)]
-	_ = x[NodeTypeSelectAndScatterMax-(114)]
-	_ = x[NodeTypeSelectAndScatterMin-(115)]
-	_ = x[NodeTypeShiftLeft-(116)]
-	_ = x[NodeTypeShiftRightArithmetic-(117)]
-	_ = x[NodeTypeShiftRightLogical-(118)]
-	_ = x[NodeTypeSign-(119)]
-	_ = x[NodeTypeSin-(120)]
-	_ = x[NodeTypeSlice-(121)]
-	_ = x[NodeTypeSqrt-(122)]
-	_ = x[NodeTypeSub-(123)]
-	_ = x[NodeTypeTanh-(124)]
-	_ = x[NodeTypeTranspose-(125)]
-	_ = x[NodeTypeWhere-(126)]
+	_ = x[NodeTypeFusedRoPE-(55)]
+	_ = x[NodeTypeFusedScaledDotProductAttention-(56)]
+	_ = x[NodeTypeFusedScaledDotProductAttentionVJP-(57)]
+	_ = x[NodeTypeFusedSoftmax-(58)]
+	_ = x[NodeTypeFusedTopK-(59)]
+	_ = x[NodeTypeGather-(60)]
+	_ = x[NodeTypeGreaterOrEqual-(61)]
+	_ = x[NodeTypeGreaterOrEqualTotalOrder-(62)]
+	_ = x[NodeTypeGreaterThan-(63)]
+	_ = x[NodeTypeGreaterThanTotalOrder-(64)]
+	_ = x[NodeTypeIdentity-(65)]
+	_ = x[NodeTypeImag-(66)]
+	_ = x[NodeTypeIota-(67)]
+	_ = x[NodeTypeIsFinite-(68)]
+	_ = x[NodeTypeIsNaN-(69)]
+	_ = x[NodeTypeLessOrEqual-(70)]
+	_ = x[NodeTypeLessOrEqualTotalOrder-(71)]
+	_ = x[NodeTypeLessThan-(72)]
+	_ = x[NodeTypeLessThanTotalOrder-(73)]
+	_ = x[NodeTypeLog-(74)]
+	_ = x[NodeTypeLog1p-(75)]
+	_ = x[NodeTypeLogicalAnd-(76)]
+	_ = x[NodeTypeLogicalNot-(77)]
+	_ = x[NodeTypeLogicalOr-(78)]
+	_ = x[NodeTypeLogicalXor-(79)]
+	_ = x[NodeTypeLogistic-(80)]
+	_ = x[NodeTypeMax-(81)]
+	_ = x[NodeTypeMin-(82)]
+	_ = x[NodeTypeMul-(83)]
+	_ = x[NodeTypeNeg-(84)]
+	_ = x[NodeTypeNonZero-(85)]
+	_ = x[NodeTypeNotEqual-(86)]
+	_ = x[NodeTypeNotEqualTotalOrder-(87)]
+	_ = x[NodeTypeOptimizationBarrier-(88)]
+	_ = x[NodeTypePad-(89)]
+	_ = x[NodeTypeParameter-(90)]
+	_ = x[NodeTypePow-(91)]
+	_ = x[NodeTypeQuantizedGather-(92)]
+	_ = x[NodeTypeRNGBitGenerator-(93)]
+	_ = x[NodeTypeReal-(94)]
+	_ = x[NodeTypeReduceBitwiseAnd-(95)]
+	_ = x[NodeTypeReduceBitwiseOr-(96)]
+	_ = x[NodeTypeReduceBitwiseXor-(97)]
+	_ = x[NodeTypeReduceLogicalAnd-(98)]
+	_ = x[NodeTypeReduceLogicalOr-(99)]
+	_ = x[NodeTypeReduceLogicalXor-(100)]
+	_ = x[NodeTypeReduceMax-(101)]
+	_ = x[NodeTypeReduceMin-(102)]
+	_ = x[NodeTypeReduceProduct-(103)]
+	_ = x[NodeTypeReduceSum-(104)]
+	_ = x[NodeTypeReduceWindow-(105)]
+	_ = x[NodeTypeRem-(106)]
+	_ = x[NodeTypeReshape-(107)]
+	_ = x[NodeTypeReverse-(108)]
+	_ = x[NodeTypeRound-(109)]
+	_ = x[NodeTypeRsqrt-(110)]
+	_ = x[NodeTypeScatterMax-(111)]
+	_ = x[NodeTypeScatterMin-(112)]
+	_ = x[NodeTypeScatterSum-(113)]
+	_ = x[NodeTypeSchedulingBarrier-(114)]
+	_ = x[NodeTypeSelectAndScatterMax-(115)]
+	_ = x[NodeTypeSelectAndScatterMin-(116)]
+	_ = x[NodeTypeShiftLeft-(117)]
+	_ = x[NodeTypeShiftRightArithmetic-(118)]
+	_ = x[NodeTypeShiftRightLogical-(119)]
+	_ = x[NodeTypeSign-(120)]
+	_ = x[NodeTypeSin-(121)]
+	_ = x[NodeTypeSlice-(122)]
+	_ = x[NodeTypeSqrt-(123)]
+	_ = x[NodeTypeSub-(124)]
+	_ = x[NodeTypeTanh-(125)]
+	_ = x[NodeTypeTranspose-(126)]
+	_ = x[NodeTypeWhere-(127)]
 }
 
-var _NodeTypeValues = []NodeType{NodeTypeInvalid, NodeTypeSplitNode, NodeTypeAbs, NodeTypeAdd, NodeTypeAllReduce, NodeTypeArgMinMax, NodeTypeAtan2, NodeTypeBatchNormForInference, NodeTypeBatchNormForTraining, NodeTypeBatchNormGradient, NodeTypeBitCount, NodeTypeBitcast, NodeTypeBitwiseAnd, NodeTypeBitwiseNot, NodeTypeBitwiseOr, NodeTypeBitwiseXor, NodeTypeBroadcastInDim, NodeTypeCeil, NodeTypeClamp, NodeTypeClz, NodeTypeComplex, NodeTypeConcatenate, NodeTypeConj, NodeTypeConstant, NodeTypeConvGeneral, NodeTypeConvertDType, NodeTypeCos, NodeTypeCumMax, NodeTypeCumSum, NodeTypeDiv, NodeTypeDotGeneral, NodeTypeDynamicBroadcastInDim, NodeTypeDynamicDimensionSize, NodeTypeDynamicIota, NodeTypeDynamicPad, NodeTypeDynamicReshape, NodeTypeDynamicShape, NodeTypeDynamicSlice, NodeTypeDynamicUpdateSlice, NodeTypeEqual, NodeTypeEqualTotalOrder, NodeTypeErf, NodeTypeExp, NodeTypeExpm1, NodeTypeFFT, NodeTypeFloor, NodeTypeFusedActivation, NodeTypeFusedActivationVJP, NodeTypeFusedAttentionQKVProjection, NodeTypeFusedDense, NodeTypeFusedDenseVJP, NodeTypeFusedLayerNorm, NodeTypeFusedLayerNormVJP, NodeTypeFusedQuantizedDense, NodeTypeFusedQuantizedDenseVJP, NodeTypeFusedScaledDotProductAttention, NodeTypeFusedScaledDotProductAttentionVJP, NodeTypeFusedSoftmax, NodeTypeFusedTopK, NodeTypeGather, NodeTypeGreaterOrEqual, NodeTypeGreaterOrEqualTotalOrder, NodeTypeGreaterThan, NodeTypeGreaterThanTotalOrder, NodeTypeIdentity, NodeTypeImag, NodeTypeIota, NodeTypeIsFinite, NodeTypeIsNaN, NodeTypeLessOrEqual, NodeTypeLessOrEqualTotalOrder, NodeTypeLessThan, NodeTypeLessThanTotalOrder, NodeTypeLog, NodeTypeLog1p, NodeTypeLogicalAnd, NodeTypeLogicalNot, NodeTypeLogicalOr, NodeTypeLogicalXor, NodeTypeLogistic, NodeTypeMax, NodeTypeMin, NodeTypeMul, NodeTypeNeg, NodeTypeNonZero, NodeTypeNotEqual, NodeTypeNotEqualTotalOrder, NodeTypeOptimizationBarrier, NodeTypePad, NodeTypeParameter, NodeTypePow, NodeTypeQuantizedGather, NodeTypeRNGBitGenerator, NodeTypeReal, NodeTypeReduceBitwiseAnd, NodeTypeReduceBitwiseOr, NodeTypeReduceBitwiseXor, NodeTypeReduceLogicalAnd, NodeTypeReduceLogicalOr, NodeTypeReduceLogicalXor, NodeTypeReduceMax, NodeTypeReduceMin, NodeTypeReduceProduct, NodeTypeReduceSum, NodeTypeReduceWindow, NodeTypeRem, NodeTypeReshape, NodeTypeReverse, NodeTypeRound, NodeTypeRsqrt, NodeTypeScatterMax, NodeTypeScatterMin, NodeTypeScatterSum, NodeTypeSchedulingBarrier, NodeTypeSelectAndScatterMax, NodeTypeSelectAndScatterMin, NodeTypeShiftLeft, NodeTypeShiftRightArithmetic, NodeTypeShiftRightLogical, NodeTypeSign, NodeTypeSin, NodeTypeSlice, NodeTypeSqrt, NodeTypeSub, NodeTypeTanh, NodeTypeTranspose, NodeTypeWhere}
+var _NodeTypeValues = []NodeType{NodeTypeInvalid, NodeTypeSplitNode, NodeTypeAbs, NodeTypeAdd, NodeTypeAllReduce, NodeTypeArgMinMax, NodeTypeAtan2, NodeTypeBatchNormForInference, NodeTypeBatchNormForTraining, NodeTypeBatchNormGradient, NodeTypeBitCount, NodeTypeBitcast, NodeTypeBitwiseAnd, NodeTypeBitwiseNot, NodeTypeBitwiseOr, NodeTypeBitwiseXor, NodeTypeBroadcastInDim, NodeTypeCeil, NodeTypeClamp, NodeTypeClz, NodeTypeComplex, NodeTypeConcatenate, NodeTypeConj, NodeTypeConstant, NodeTypeConvGeneral, NodeTypeConvertDType, NodeTypeCos, NodeTypeCumMax, NodeTypeCumSum, NodeTypeDiv, NodeTypeDotGeneral, NodeTypeDynamicBroadcastInDim, NodeTypeDynamicDimensionSize, NodeTypeDynamicIota, NodeTypeDynamicPad, NodeTypeDynamicReshape, NodeTypeDynamicShape, NodeTypeDynamicSlice, NodeTypeDynamicUpdateSlice, NodeTypeEqual, NodeTypeEqualTotalOrder, NodeTypeErf, NodeTypeExp, NodeTypeExpm1, NodeTypeFFT, NodeTypeFloor, NodeTypeFusedActivation, NodeTypeFusedActivationVJP, NodeTypeFusedAttentionQKVProjection, NodeTypeFusedDense, NodeTypeFusedDenseVJP, NodeTypeFusedLayerNorm, NodeTypeFusedLayerNormVJP, NodeTypeFusedQuantizedDense, NodeTypeFusedQuantizedDenseVJP, NodeTypeFusedRoPE, NodeTypeFusedScaledDotProductAttention, NodeTypeFusedScaledDotProductAttentionVJP, NodeTypeFusedSoftmax, NodeTypeFusedTopK, NodeTypeGather, NodeTypeGreaterOrEqual, NodeTypeGreaterOrEqualTotalOrder, NodeTypeGreaterThan, NodeTypeGreaterThanTotalOrder, NodeTypeIdentity, NodeTypeImag, NodeTypeIota, NodeTypeIsFinite, NodeTypeIsNaN, NodeTypeLessOrEqual, NodeTypeLessOrEqualTotalOrder, NodeTypeLessThan, NodeTypeLessThanTotalOrder, NodeTypeLog, NodeTypeLog1p, NodeTypeLogicalAnd, NodeTypeLogicalNot, NodeTypeLogicalOr, NodeTypeLogicalXor, NodeTypeLogistic, NodeTypeMax, NodeTypeMin, NodeTypeMul, NodeTypeNeg, NodeTypeNonZero, NodeTypeNotEqual, NodeTypeNotEqualTotalOrder, NodeTypeOptimizationBarrier, NodeTypePad, NodeTypeParameter, NodeTypePow, NodeTypeQuantizedGather, NodeTypeRNGBitGenerator, NodeTypeReal, NodeTypeReduceBitwiseAnd, NodeTypeReduceBitwiseOr, NodeTypeReduceBitwiseXor, NodeTypeReduceLogicalAnd, NodeTypeReduceLogicalOr, NodeTypeReduceLogicalXor, NodeTypeReduceMax, NodeTypeReduceMin, NodeTypeReduceProduct, NodeTypeReduceSum, NodeTypeReduceWindow, NodeTypeRem, NodeTypeReshape, NodeTypeReverse, NodeTypeRound, NodeTypeRsqrt, NodeTypeScatterMax, NodeTypeScatterMin, NodeTypeScatterSum, NodeTypeSchedulingBarrier, NodeTypeSelectAndScatterMax, NodeTypeSelectAndScatterMin, NodeTypeShiftLeft, NodeTypeShiftRightArithmetic, NodeTypeShiftRightLogical, NodeTypeSign, NodeTypeSin, NodeTypeSlice, NodeTypeSqrt, NodeTypeSub, NodeTypeTanh, NodeTypeTranspose, NodeTypeWhere}
 
 var _NodeTypeNameToValueMap = map[string]NodeType{
 	_NodeTypeName[0:7]:            NodeTypeInvalid,
@@ -271,150 +272,152 @@ var _NodeTypeNameToValueMap = map[string]NodeType{
 	_NodeTypeLowerName[535:554]:   NodeTypeFusedQuantizedDense,
 	_NodeTypeName[554:576]:        NodeTypeFusedQuantizedDenseVJP,
 	_NodeTypeLowerName[554:576]:   NodeTypeFusedQuantizedDenseVJP,
-	_NodeTypeName[576:606]:        NodeTypeFusedScaledDotProductAttention,
-	_NodeTypeLowerName[576:606]:   NodeTypeFusedScaledDotProductAttention,
-	_NodeTypeName[606:639]:        NodeTypeFusedScaledDotProductAttentionVJP,
-	_NodeTypeLowerName[606:639]:   NodeTypeFusedScaledDotProductAttentionVJP,
-	_NodeTypeName[639:651]:        NodeTypeFusedSoftmax,
-	_NodeTypeLowerName[639:651]:   NodeTypeFusedSoftmax,
-	_NodeTypeName[651:660]:        NodeTypeFusedTopK,
-	_NodeTypeLowerName[651:660]:   NodeTypeFusedTopK,
-	_NodeTypeName[660:666]:        NodeTypeGather,
-	_NodeTypeLowerName[660:666]:   NodeTypeGather,
-	_NodeTypeName[666:680]:        NodeTypeGreaterOrEqual,
-	_NodeTypeLowerName[666:680]:   NodeTypeGreaterOrEqual,
-	_NodeTypeName[680:704]:        NodeTypeGreaterOrEqualTotalOrder,
-	_NodeTypeLowerName[680:704]:   NodeTypeGreaterOrEqualTotalOrder,
-	_NodeTypeName[704:715]:        NodeTypeGreaterThan,
-	_NodeTypeLowerName[704:715]:   NodeTypeGreaterThan,
-	_NodeTypeName[715:736]:        NodeTypeGreaterThanTotalOrder,
-	_NodeTypeLowerName[715:736]:   NodeTypeGreaterThanTotalOrder,
-	_NodeTypeName[736:744]:        NodeTypeIdentity,
-	_NodeTypeLowerName[736:744]:   NodeTypeIdentity,
-	_NodeTypeName[744:748]:        NodeTypeImag,
-	_NodeTypeLowerName[744:748]:   NodeTypeImag,
-	_NodeTypeName[748:752]:        NodeTypeIota,
-	_NodeTypeLowerName[748:752]:   NodeTypeIota,
-	_NodeTypeName[752:760]:        NodeTypeIsFinite,
-	_NodeTypeLowerName[752:760]:   NodeTypeIsFinite,
-	_NodeTypeName[760:765]:        NodeTypeIsNaN,
-	_NodeTypeLowerName[760:765]:   NodeTypeIsNaN,
-	_NodeTypeName[765:776]:        NodeTypeLessOrEqual,
-	_NodeTypeLowerName[765:776]:   NodeTypeLessOrEqual,
-	_NodeTypeName[776:797]:        NodeTypeLessOrEqualTotalOrder,
-	_NodeTypeLowerName[776:797]:   NodeTypeLessOrEqualTotalOrder,
-	_NodeTypeName[797:805]:        NodeTypeLessThan,
-	_NodeTypeLowerName[797:805]:   NodeTypeLessThan,
-	_NodeTypeName[805:823]:        NodeTypeLessThanTotalOrder,
-	_NodeTypeLowerName[805:823]:   NodeTypeLessThanTotalOrder,
-	_NodeTypeName[823:826]:        NodeTypeLog,
-	_NodeTypeLowerName[823:826]:   NodeTypeLog,
-	_NodeTypeName[826:831]:        NodeTypeLog1p,
-	_NodeTypeLowerName[826:831]:   NodeTypeLog1p,
-	_NodeTypeName[831:841]:        NodeTypeLogicalAnd,
-	_NodeTypeLowerName[831:841]:   NodeTypeLogicalAnd,
-	_NodeTypeName[841:851]:        NodeTypeLogicalNot,
-	_NodeTypeLowerName[841:851]:   NodeTypeLogicalNot,
-	_NodeTypeName[851:860]:        NodeTypeLogicalOr,
-	_NodeTypeLowerName[851:860]:   NodeTypeLogicalOr,
-	_NodeTypeName[860:870]:        NodeTypeLogicalXor,
-	_NodeTypeLowerName[860:870]:   NodeTypeLogicalXor,
-	_NodeTypeName[870:878]:        NodeTypeLogistic,
-	_NodeTypeLowerName[870:878]:   NodeTypeLogistic,
-	_NodeTypeName[878:881]:        NodeTypeMax,
-	_NodeTypeLowerName[878:881]:   NodeTypeMax,
-	_NodeTypeName[881:884]:        NodeTypeMin,
-	_NodeTypeLowerName[881:884]:   NodeTypeMin,
-	_NodeTypeName[884:887]:        NodeTypeMul,
-	_NodeTypeLowerName[884:887]:   NodeTypeMul,
-	_NodeTypeName[887:890]:        NodeTypeNeg,
-	_NodeTypeLowerName[887:890]:   NodeTypeNeg,
-	_NodeTypeName[890:897]:        NodeTypeNonZero,
-	_NodeTypeLowerName[890:897]:   NodeTypeNonZero,
-	_NodeTypeName[897:905]:        NodeTypeNotEqual,
-	_NodeTypeLowerName[897:905]:   NodeTypeNotEqual,
-	_NodeTypeName[905:923]:        NodeTypeNotEqualTotalOrder,
-	_NodeTypeLowerName[905:923]:   NodeTypeNotEqualTotalOrder,
-	_NodeTypeName[923:942]:        NodeTypeOptimizationBarrier,
-	_NodeTypeLowerName[923:942]:   NodeTypeOptimizationBarrier,
-	_NodeTypeName[942:945]:        NodeTypePad,
-	_NodeTypeLowerName[942:945]:   NodeTypePad,
-	_NodeTypeName[945:954]:        NodeTypeParameter,
-	_NodeTypeLowerName[945:954]:   NodeTypeParameter,
-	_NodeTypeName[954:957]:        NodeTypePow,
-	_NodeTypeLowerName[954:957]:   NodeTypePow,
-	_NodeTypeName[957:972]:        NodeTypeQuantizedGather,
-	_NodeTypeLowerName[957:972]:   NodeTypeQuantizedGather,
-	_NodeTypeName[972:987]:        NodeTypeRNGBitGenerator,
-	_NodeTypeLowerName[972:987]:   NodeTypeRNGBitGenerator,
-	_NodeTypeName[987:991]:        NodeTypeReal,
-	_NodeTypeLowerName[987:991]:   NodeTypeReal,
-	_NodeTypeName[991:1007]:       NodeTypeReduceBitwiseAnd,
-	_NodeTypeLowerName[991:1007]:  NodeTypeReduceBitwiseAnd,
-	_NodeTypeName[1007:1022]:      NodeTypeReduceBitwiseOr,
-	_NodeTypeLowerName[1007:1022]: NodeTypeReduceBitwiseOr,
-	_NodeTypeName[1022:1038]:      NodeTypeReduceBitwiseXor,
-	_NodeTypeLowerName[1022:1038]: NodeTypeReduceBitwiseXor,
-	_NodeTypeName[1038:1054]:      NodeTypeReduceLogicalAnd,
-	_NodeTypeLowerName[1038:1054]: NodeTypeReduceLogicalAnd,
-	_NodeTypeName[1054:1069]:      NodeTypeReduceLogicalOr,
-	_NodeTypeLowerName[1054:1069]: NodeTypeReduceLogicalOr,
-	_NodeTypeName[1069:1085]:      NodeTypeReduceLogicalXor,
-	_NodeTypeLowerName[1069:1085]: NodeTypeReduceLogicalXor,
-	_NodeTypeName[1085:1094]:      NodeTypeReduceMax,
-	_NodeTypeLowerName[1085:1094]: NodeTypeReduceMax,
-	_NodeTypeName[1094:1103]:      NodeTypeReduceMin,
-	_NodeTypeLowerName[1094:1103]: NodeTypeReduceMin,
-	_NodeTypeName[1103:1116]:      NodeTypeReduceProduct,
-	_NodeTypeLowerName[1103:1116]: NodeTypeReduceProduct,
-	_NodeTypeName[1116:1125]:      NodeTypeReduceSum,
-	_NodeTypeLowerName[1116:1125]: NodeTypeReduceSum,
-	_NodeTypeName[1125:1137]:      NodeTypeReduceWindow,
-	_NodeTypeLowerName[1125:1137]: NodeTypeReduceWindow,
-	_NodeTypeName[1137:1140]:      NodeTypeRem,
-	_NodeTypeLowerName[1137:1140]: NodeTypeRem,
-	_NodeTypeName[1140:1147]:      NodeTypeReshape,
-	_NodeTypeLowerName[1140:1147]: NodeTypeReshape,
-	_NodeTypeName[1147:1154]:      NodeTypeReverse,
-	_NodeTypeLowerName[1147:1154]: NodeTypeReverse,
-	_NodeTypeName[1154:1159]:      NodeTypeRound,
-	_NodeTypeLowerName[1154:1159]: NodeTypeRound,
-	_NodeTypeName[1159:1164]:      NodeTypeRsqrt,
-	_NodeTypeLowerName[1159:1164]: NodeTypeRsqrt,
-	_NodeTypeName[1164:1174]:      NodeTypeScatterMax,
-	_NodeTypeLowerName[1164:1174]: NodeTypeScatterMax,
-	_NodeTypeName[1174:1184]:      NodeTypeScatterMin,
-	_NodeTypeLowerName[1174:1184]: NodeTypeScatterMin,
-	_NodeTypeName[1184:1194]:      NodeTypeScatterSum,
-	_NodeTypeLowerName[1184:1194]: NodeTypeScatterSum,
-	_NodeTypeName[1194:1211]:      NodeTypeSchedulingBarrier,
-	_NodeTypeLowerName[1194:1211]: NodeTypeSchedulingBarrier,
-	_NodeTypeName[1211:1230]:      NodeTypeSelectAndScatterMax,
-	_NodeTypeLowerName[1211:1230]: NodeTypeSelectAndScatterMax,
-	_NodeTypeName[1230:1249]:      NodeTypeSelectAndScatterMin,
-	_NodeTypeLowerName[1230:1249]: NodeTypeSelectAndScatterMin,
-	_NodeTypeName[1249:1258]:      NodeTypeShiftLeft,
-	_NodeTypeLowerName[1249:1258]: NodeTypeShiftLeft,
-	_NodeTypeName[1258:1278]:      NodeTypeShiftRightArithmetic,
-	_NodeTypeLowerName[1258:1278]: NodeTypeShiftRightArithmetic,
-	_NodeTypeName[1278:1295]:      NodeTypeShiftRightLogical,
-	_NodeTypeLowerName[1278:1295]: NodeTypeShiftRightLogical,
-	_NodeTypeName[1295:1299]:      NodeTypeSign,
-	_NodeTypeLowerName[1295:1299]: NodeTypeSign,
-	_NodeTypeName[1299:1302]:      NodeTypeSin,
-	_NodeTypeLowerName[1299:1302]: NodeTypeSin,
-	_NodeTypeName[1302:1307]:      NodeTypeSlice,
-	_NodeTypeLowerName[1302:1307]: NodeTypeSlice,
-	_NodeTypeName[1307:1311]:      NodeTypeSqrt,
-	_NodeTypeLowerName[1307:1311]: NodeTypeSqrt,
-	_NodeTypeName[1311:1314]:      NodeTypeSub,
-	_NodeTypeLowerName[1311:1314]: NodeTypeSub,
-	_NodeTypeName[1314:1318]:      NodeTypeTanh,
-	_NodeTypeLowerName[1314:1318]: NodeTypeTanh,
-	_NodeTypeName[1318:1327]:      NodeTypeTranspose,
-	_NodeTypeLowerName[1318:1327]: NodeTypeTranspose,
-	_NodeTypeName[1327:1332]:      NodeTypeWhere,
-	_NodeTypeLowerName[1327:1332]: NodeTypeWhere,
+	_NodeTypeName[576:585]:        NodeTypeFusedRoPE,
+	_NodeTypeLowerName[576:585]:   NodeTypeFusedRoPE,
+	_NodeTypeName[585:615]:        NodeTypeFusedScaledDotProductAttention,
+	_NodeTypeLowerName[585:615]:   NodeTypeFusedScaledDotProductAttention,
+	_NodeTypeName[615:648]:        NodeTypeFusedScaledDotProductAttentionVJP,
+	_NodeTypeLowerName[615:648]:   NodeTypeFusedScaledDotProductAttentionVJP,
+	_NodeTypeName[648:660]:        NodeTypeFusedSoftmax,
+	_NodeTypeLowerName[648:660]:   NodeTypeFusedSoftmax,
+	_NodeTypeName[660:669]:        NodeTypeFusedTopK,
+	_NodeTypeLowerName[660:669]:   NodeTypeFusedTopK,
+	_NodeTypeName[669:675]:        NodeTypeGather,
+	_NodeTypeLowerName[669:675]:   NodeTypeGather,
+	_NodeTypeName[675:689]:        NodeTypeGreaterOrEqual,
+	_NodeTypeLowerName[675:689]:   NodeTypeGreaterOrEqual,
+	_NodeTypeName[689:713]:        NodeTypeGreaterOrEqualTotalOrder,
+	_NodeTypeLowerName[689:713]:   NodeTypeGreaterOrEqualTotalOrder,
+	_NodeTypeName[713:724]:        NodeTypeGreaterThan,
+	_NodeTypeLowerName[713:724]:   NodeTypeGreaterThan,
+	_NodeTypeName[724:745]:        NodeTypeGreaterThanTotalOrder,
+	_NodeTypeLowerName[724:745]:   NodeTypeGreaterThanTotalOrder,
+	_NodeTypeName[745:753]:        NodeTypeIdentity,
+	_NodeTypeLowerName[745:753]:   NodeTypeIdentity,
+	_NodeTypeName[753:757]:        NodeTypeImag,
+	_NodeTypeLowerName[753:757]:   NodeTypeImag,
+	_NodeTypeName[757:761]:        NodeTypeIota,
+	_NodeTypeLowerName[757:761]:   NodeTypeIota,
+	_NodeTypeName[761:769]:        NodeTypeIsFinite,
+	_NodeTypeLowerName[761:769]:   NodeTypeIsFinite,
+	_NodeTypeName[769:774]:        NodeTypeIsNaN,
+	_NodeTypeLowerName[769:774]:   NodeTypeIsNaN,
+	_NodeTypeName[774:785]:        NodeTypeLessOrEqual,
+	_NodeTypeLowerName[774:785]:   NodeTypeLessOrEqual,
+	_NodeTypeName[785:806]:        NodeTypeLessOrEqualTotalOrder,
+	_NodeTypeLowerName[785:806]:   NodeTypeLessOrEqualTotalOrder,
+	_NodeTypeName[806:814]:        NodeTypeLessThan,
+	_NodeTypeLowerName[806:814]:   NodeTypeLessThan,
+	_NodeTypeName[814:832]:        NodeTypeLessThanTotalOrder,
+	_NodeTypeLowerName[814:832]:   NodeTypeLessThanTotalOrder,
+	_NodeTypeName[832:835]:        NodeTypeLog,
+	_NodeTypeLowerName[832:835]:   NodeTypeLog,
+	_NodeTypeName[835:840]:        NodeTypeLog1p,
+	_NodeTypeLowerName[835:840]:   NodeTypeLog1p,
+	_NodeTypeName[840:850]:        NodeTypeLogicalAnd,
+	_NodeTypeLowerName[840:850]:   NodeTypeLogicalAnd,
+	_NodeTypeName[850:860]:        NodeTypeLogicalNot,
+	_NodeTypeLowerName[850:860]:   NodeTypeLogicalNot,
+	_NodeTypeName[860:869]:        NodeTypeLogicalOr,
+	_NodeTypeLowerName[860:869]:   NodeTypeLogicalOr,
+	_NodeTypeName[869:879]:        NodeTypeLogicalXor,
+	_NodeTypeLowerName[869:879]:   NodeTypeLogicalXor,
+	_NodeTypeName[879:887]:        NodeTypeLogistic,
+	_NodeTypeLowerName[879:887]:   NodeTypeLogistic,
+	_NodeTypeName[887:890]:        NodeTypeMax,
+	_NodeTypeLowerName[887:890]:   NodeTypeMax,
+	_NodeTypeName[890:893]:        NodeTypeMin,
+	_NodeTypeLowerName[890:893]:   NodeTypeMin,
+	_NodeTypeName[893:896]:        NodeTypeMul,
+	_NodeTypeLowerName[893:896]:   NodeTypeMul,
+	_NodeTypeName[896:899]:        NodeTypeNeg,
+	_NodeTypeLowerName[896:899]:   NodeTypeNeg,
+	_NodeTypeName[899:906]:        NodeTypeNonZero,
+	_NodeTypeLowerName[899:906]:   NodeTypeNonZero,
+	_NodeTypeName[906:914]:        NodeTypeNotEqual,
+	_NodeTypeLowerName[906:914]:   NodeTypeNotEqual,
+	_NodeTypeName[914:932]:        NodeTypeNotEqualTotalOrder,
+	_NodeTypeLowerName[914:932]:   NodeTypeNotEqualTotalOrder,
+	_NodeTypeName[932:951]:        NodeTypeOptimizationBarrier,
+	_NodeTypeLowerName[932:951]:   NodeTypeOptimizationBarrier,
+	_NodeTypeName[951:954]:        NodeTypePad,
+	_NodeTypeLowerName[951:954]:   NodeTypePad,
+	_NodeTypeName[954:963]:        NodeTypeParameter,
+	_NodeTypeLowerName[954:963]:   NodeTypeParameter,
+	_NodeTypeName[963:966]:        NodeTypePow,
+	_NodeTypeLowerName[963:966]:   NodeTypePow,
+	_NodeTypeName[966:981]:        NodeTypeQuantizedGather,
+	_NodeTypeLowerName[966:981]:   NodeTypeQuantizedGather,
+	_NodeTypeName[981:996]:        NodeTypeRNGBitGenerator,
+	_NodeTypeLowerName[981:996]:   NodeTypeRNGBitGenerator,
+	_NodeTypeName[996:1000]:       NodeTypeReal,
+	_NodeTypeLowerName[996:1000]:  NodeTypeReal,
+	_NodeTypeName[1000:1016]:      NodeTypeReduceBitwiseAnd,
+	_NodeTypeLowerName[1000:1016]: NodeTypeReduceBitwiseAnd,
+	_NodeTypeName[1016:1031]:      NodeTypeReduceBitwiseOr,
+	_NodeTypeLowerName[1016:1031]: NodeTypeReduceBitwiseOr,
+	_NodeTypeName[1031:1047]:      NodeTypeReduceBitwiseXor,
+	_NodeTypeLowerName[1031:1047]: NodeTypeReduceBitwiseXor,
+	_NodeTypeName[1047:1063]:      NodeTypeReduceLogicalAnd,
+	_NodeTypeLowerName[1047:1063]: NodeTypeReduceLogicalAnd,
+	_NodeTypeName[1063:1078]:      NodeTypeReduceLogicalOr,
+	_NodeTypeLowerName[1063:1078]: NodeTypeReduceLogicalOr,
+	_NodeTypeName[1078:1094]:      NodeTypeReduceLogicalXor,
+	_NodeTypeLowerName[1078:1094]: NodeTypeReduceLogicalXor,
+	_NodeTypeName[1094:1103]:      NodeTypeReduceMax,
+	_NodeTypeLowerName[1094:1103]: NodeTypeReduceMax,
+	_NodeTypeName[1103:1112]:      NodeTypeReduceMin,
+	_NodeTypeLowerName[1103:1112]: NodeTypeReduceMin,
+	_NodeTypeName[1112:1125]:      NodeTypeReduceProduct,
+	_NodeTypeLowerName[1112:1125]: NodeTypeReduceProduct,
+	_NodeTypeName[1125:1134]:      NodeTypeReduceSum,
+	_NodeTypeLowerName[1125:1134]: NodeTypeReduceSum,
+	_NodeTypeName[1134:1146]:      NodeTypeReduceWindow,
+	_NodeTypeLowerName[1134:1146]: NodeTypeReduceWindow,
+	_NodeTypeName[1146:1149]:      NodeTypeRem,
+	_NodeTypeLowerName[1146:1149]: NodeTypeRem,
+	_NodeTypeName[1149:1156]:      NodeTypeReshape,
+	_NodeTypeLowerName[1149:1156]: NodeTypeReshape,
+	_NodeTypeName[1156:1163]:      NodeTypeReverse,
+	_NodeTypeLowerName[1156:1163]: NodeTypeReverse,
+	_NodeTypeName[1163:1168]:      NodeTypeRound,
+	_NodeTypeLowerName[1163:1168]: NodeTypeRound,
+	_NodeTypeName[1168:1173]:      NodeTypeRsqrt,
+	_NodeTypeLowerName[1168:1173]: NodeTypeRsqrt,
+	_NodeTypeName[1173:1183]:      NodeTypeScatterMax,
+	_NodeTypeLowerName[1173:1183]: NodeTypeScatterMax,
+	_NodeTypeName[1183:1193]:      NodeTypeScatterMin,
+	_NodeTypeLowerName[1183:1193]: NodeTypeScatterMin,
+	_NodeTypeName[1193:1203]:      NodeTypeScatterSum,
+	_NodeTypeLowerName[1193:1203]: NodeTypeScatterSum,
+	_NodeTypeName[1203:1220]:      NodeTypeSchedulingBarrier,
+	_NodeTypeLowerName[1203:1220]: NodeTypeSchedulingBarrier,
+	_NodeTypeName[1220:1239]:      NodeTypeSelectAndScatterMax,
+	_NodeTypeLowerName[1220:1239]: NodeTypeSelectAndScatterMax,
+	_NodeTypeName[1239:1258]:      NodeTypeSelectAndScatterMin,
+	_NodeTypeLowerName[1239:1258]: NodeTypeSelectAndScatterMin,
+	_NodeTypeName[1258:1267]:      NodeTypeShiftLeft,
+	_NodeTypeLowerName[1258:1267]: NodeTypeShiftLeft,
+	_NodeTypeName[1267:1287]:      NodeTypeShiftRightArithmetic,
+	_NodeTypeLowerName[1267:1287]: NodeTypeShiftRightArithmetic,
+	_NodeTypeName[1287:1304]:      NodeTypeShiftRightLogical,
+	_NodeTypeLowerName[1287:1304]: NodeTypeShiftRightLogical,
+	_NodeTypeName[1304:1308]:      NodeTypeSign,
+	_NodeTypeLowerName[1304:1308]: NodeTypeSign,
+	_NodeTypeName[1308:1311]:      NodeTypeSin,
+	_NodeTypeLowerName[1308:1311]: NodeTypeSin,
+	_NodeTypeName[1311:1316]:      NodeTypeSlice,
+	_NodeTypeLowerName[1311:1316]: NodeTypeSlice,
+	_NodeTypeName[1316:1320]:      NodeTypeSqrt,
+	_NodeTypeLowerName[1316:1320]: NodeTypeSqrt,
+	_NodeTypeName[1320:1323]:      NodeTypeSub,
+	_NodeTypeLowerName[1320:1323]: NodeTypeSub,
+	_NodeTypeName[1323:1327]:      NodeTypeTanh,
+	_NodeTypeLowerName[1323:1327]: NodeTypeTanh,
+	_NodeTypeName[1327:1336]:      NodeTypeTranspose,
+	_NodeTypeLowerName[1327:1336]: NodeTypeTranspose,
+	_NodeTypeName[1336:1341]:      NodeTypeWhere,
+	_NodeTypeLowerName[1336:1341]: NodeTypeWhere,
 }
 
 var _NodeTypeNames = []string{
@@ -473,78 +476,79 @@ var _NodeTypeNames = []string{
 	_NodeTypeName[518:535],
 	_NodeTypeName[535:554],
 	_NodeTypeName[554:576],
-	_NodeTypeName[576:606],
-	_NodeTypeName[606:639],
-	_NodeTypeName[639:651],
-	_NodeTypeName[651:660],
-	_NodeTypeName[660:666],
-	_NodeTypeName[666:680],
-	_NodeTypeName[680:704],
-	_NodeTypeName[704:715],
-	_NodeTypeName[715:736],
-	_NodeTypeName[736:744],
-	_NodeTypeName[744:748],
-	_NodeTypeName[748:752],
-	_NodeTypeName[752:760],
-	_NodeTypeName[760:765],
-	_NodeTypeName[765:776],
-	_NodeTypeName[776:797],
-	_NodeTypeName[797:805],
-	_NodeTypeName[805:823],
-	_NodeTypeName[823:826],
-	_NodeTypeName[826:831],
-	_NodeTypeName[831:841],
-	_NodeTypeName[841:851],
-	_NodeTypeName[851:860],
-	_NodeTypeName[860:870],
-	_NodeTypeName[870:878],
-	_NodeTypeName[878:881],
-	_NodeTypeName[881:884],
-	_NodeTypeName[884:887],
+	_NodeTypeName[576:585],
+	_NodeTypeName[585:615],
+	_NodeTypeName[615:648],
+	_NodeTypeName[648:660],
+	_NodeTypeName[660:669],
+	_NodeTypeName[669:675],
+	_NodeTypeName[675:689],
+	_NodeTypeName[689:713],
+	_NodeTypeName[713:724],
+	_NodeTypeName[724:745],
+	_NodeTypeName[745:753],
+	_NodeTypeName[753:757],
+	_NodeTypeName[757:761],
+	_NodeTypeName[761:769],
+	_NodeTypeName[769:774],
+	_NodeTypeName[774:785],
+	_NodeTypeName[785:806],
+	_NodeTypeName[806:814],
+	_NodeTypeName[814:832],
+	_NodeTypeName[832:835],
+	_NodeTypeName[835:840],
+	_NodeTypeName[840:850],
+	_NodeTypeName[850:860],
+	_NodeTypeName[860:869],
+	_NodeTypeName[869:879],
+	_NodeTypeName[879:887],
 	_NodeTypeName[887:890],
-	_NodeTypeName[890:897],
-	_NodeTypeName[897:905],
-	_NodeTypeName[905:923],
-	_NodeTypeName[923:942],
-	_NodeTypeName[942:945],
-	_NodeTypeName[945:954],
-	_NodeTypeName[954:957],
-	_NodeTypeName[957:972],
-	_NodeTypeName[972:987],
-	_NodeTypeName[987:991],
-	_NodeTypeName[991:1007],
-	_NodeTypeName[1007:1022],
-	_NodeTypeName[1022:1038],
-	_NodeTypeName[1038:1054],
-	_NodeTypeName[1054:1069],
-	_NodeTypeName[1069:1085],
-	_NodeTypeName[1085:1094],
+	_NodeTypeName[890:893],
+	_NodeTypeName[893:896],
+	_NodeTypeName[896:899],
+	_NodeTypeName[899:906],
+	_NodeTypeName[906:914],
+	_NodeTypeName[914:932],
+	_NodeTypeName[932:951],
+	_NodeTypeName[951:954],
+	_NodeTypeName[954:963],
+	_NodeTypeName[963:966],
+	_NodeTypeName[966:981],
+	_NodeTypeName[981:996],
+	_NodeTypeName[996:1000],
+	_NodeTypeName[1000:1016],
+	_NodeTypeName[1016:1031],
+	_NodeTypeName[1031:1047],
+	_NodeTypeName[1047:1063],
+	_NodeTypeName[1063:1078],
+	_NodeTypeName[1078:1094],
 	_NodeTypeName[1094:1103],
-	_NodeTypeName[1103:1116],
-	_NodeTypeName[1116:1125],
-	_NodeTypeName[1125:1137],
-	_NodeTypeName[1137:1140],
-	_NodeTypeName[1140:1147],
-	_NodeTypeName[1147:1154],
-	_NodeTypeName[1154:1159],
-	_NodeTypeName[1159:1164],
-	_NodeTypeName[1164:1174],
-	_NodeTypeName[1174:1184],
-	_NodeTypeName[1184:1194],
-	_NodeTypeName[1194:1211],
-	_NodeTypeName[1211:1230],
-	_NodeTypeName[1230:1249],
-	_NodeTypeName[1249:1258],
-	_NodeTypeName[1258:1278],
-	_NodeTypeName[1278:1295],
-	_NodeTypeName[1295:1299],
-	_NodeTypeName[1299:1302],
-	_NodeTypeName[1302:1307],
-	_NodeTypeName[1307:1311],
-	_NodeTypeName[1311:1314],
-	_NodeTypeName[1314:1318],
-	_NodeTypeName[1318:1327],
-	_NodeTypeName[1327:1332],
+	_NodeTypeName[1103:1112],
+	_NodeTypeName[1112:1125],
+	_NodeTypeName[1125:1134],
+	_NodeTypeName[1134:1146],
+	_NodeTypeName[1146:1149],
+	_NodeTypeName[1149:1156],
+	_NodeTypeName[1156:1163],
+	_NodeTypeName[1163:1168],
+	_NodeTypeName[1168:1173],
+	_NodeTypeName[1173:1183],
+	_NodeTypeName[1183:1193],
+	_NodeTypeName[1193:1203],
+	_NodeTypeName[1203:1220],
+	_NodeTypeName[1220:1239],
+	_NodeTypeName[1239:1258],
+	_NodeTypeName[1258:1267],
+	_NodeTypeName[1267:1287],
+	_NodeTypeName[1287:1304],
+	_NodeTypeName[1304:1308],
+	_NodeTypeName[1308:1311],
+	_NodeTypeName[1311:1316],
+	_NodeTypeName[1316:1320],
+	_NodeTypeName[1320:1323],
+	_NodeTypeName[1323:1327],
+	_NodeTypeName[1327:1336],
+	_NodeTypeName[1336:1341],
 }
 
 // NodeTypeString retrieves an enum value from the enum constants string name.

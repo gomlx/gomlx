@@ -693,3 +693,113 @@ func fusedQuantizedDenseVJP(node *graph.Node, vjp *graph.Node, _ shapes.Shape) [
 	}
 	return vjps
 }
+
+func fusedRoPEVJP(node *graph.Node, vjp *graph.Node, _ shapes.Shape) []*graph.Node {
+	inputs := graphbridge.NodeImpl(node).NodeInputs().(*graphimpl.NodeInputsFusedRoPE)
+	x := graphbridge.Node(inputs.X)
+	cos := graphbridge.Node(inputs.Cos)
+	sin := graphbridge.Node(inputs.Sin)
+	cfg := inputs.Config
+
+	// dx = FusedRoPE(vjp, cos, sin, inverse(cfg)) — exact single-kernel inverse rotation
+	// (pass-through dimensions outside [DimStart : DimStart+2*rotaryHalfDim] also pass vjp through unchanged).
+	invCfg := cfg
+	invCfg.Inverse = !cfg.Inverse
+	vjpForX := graph.ConvertDType(vjp, x.DType())
+	dx := graphbridge.FusedRoPE(vjpForX, cos, sin, invCfg)
+
+	// dCos and dSin:
+	//   Forward: y1 = x1*c - x2*s, y2 = x1*s + x2*c
+	//     => dCos = sum(v1*x1 + v2*x2), dSin = sum(v2*x1 - v1*x2)
+	//   Inverse: y1 = x1*c + x2*s, y2 = -x1*s + x2*c
+	//     => dCos = sum(v1*x1 + v2*x2), dSin = sum(v1*x2 - v2*x1)
+	xRank := x.Rank()
+	seqAxis := graph.MustAdjustAxis(cfg.SeqAxis, x)
+	rotaryHalfDim := cos.Shape().Dimensions[cos.Rank()-1]
+	rotaryDim := 2 * rotaryHalfDim
+	dimStart := cfg.DimStart
+
+	xRot := graph.Slice(x, graph.AxisRange().Spacer(), graph.AxisRange(dimStart, dimStart+rotaryDim))
+	vRot := graph.Slice(vjp, graph.AxisRange().Spacer(), graph.AxisRange(dimStart, dimStart+rotaryDim))
+
+	var x1, x2, v1, v2 *graph.Node
+	if cfg.Interleaved {
+		x1 = graph.Slice(xRot, graph.AxisRange().Spacer(), graph.AxisRange(0, rotaryDim).Stride(2))
+		x2 = graph.Slice(xRot, graph.AxisRange().Spacer(), graph.AxisRange(1, rotaryDim).Stride(2))
+		v1 = graph.Slice(vRot, graph.AxisRange().Spacer(), graph.AxisRange(0, rotaryDim).Stride(2))
+		v2 = graph.Slice(vRot, graph.AxisRange().Spacer(), graph.AxisRange(1, rotaryDim).Stride(2))
+	} else {
+		x1 = graph.Slice(xRot, graph.AxisRange().Spacer(), graph.AxisRange(0, rotaryHalfDim))
+		x2 = graph.Slice(xRot, graph.AxisRange().Spacer(), graph.AxisRange(rotaryHalfDim, rotaryDim))
+		v1 = graph.Slice(vRot, graph.AxisRange().Spacer(), graph.AxisRange(0, rotaryHalfDim))
+		v2 = graph.Slice(vRot, graph.AxisRange().Spacer(), graph.AxisRange(rotaryHalfDim, rotaryDim))
+	}
+
+	cosDType := cos.DType()
+	x1 = graph.ConvertDType(x1, cosDType)
+	x2 = graph.ConvertDType(x2, cosDType)
+	v1 = graph.ConvertDType(v1, cosDType)
+	v2 = graph.ConvertDType(v2, cosDType)
+
+	dCosFull := graph.Add(graph.Mul(v1, x1), graph.Mul(v2, x2))
+	dSinFull := graph.Sub(graph.Mul(v2, x1), graph.Mul(v1, x2))
+	if cfg.Inverse {
+		dSinFull = graph.Neg(dSinFull)
+	}
+
+	dCos := reduceRoPEGradToCosShape(dCosFull, cos, xRank, seqAxis)
+	dSin := reduceRoPEGradToCosShape(dSinFull, sin, xRank, seqAxis)
+	return []*graph.Node{dx, dCos, dSin}
+}
+
+func reduceRoPEGradToCosShape(grad, target *graph.Node, xRank, seqAxis int) *graph.Node {
+	targetRank := target.Rank()
+	switch targetRank {
+	case 2:
+		var dropAxes []int
+		for i := range xRank - 1 {
+			if i != seqAxis {
+				dropAxes = append(dropAxes, i)
+			}
+		}
+		if len(dropAxes) > 0 {
+			grad = graph.ReduceSum(grad, dropAxes...)
+		}
+		if target.Shape().Dimensions[0] == 1 && grad.Shape().Dimensions[0] != 1 {
+			grad = graph.ReduceAndKeep(grad, graph.ReduceSum, 0)
+		}
+		return grad
+
+	case xRank:
+		var keepAxes []int
+		for i := range xRank - 1 {
+			if target.Shape().Dimensions[i] == 1 && grad.Shape().Dimensions[i] != 1 {
+				keepAxes = append(keepAxes, i)
+			}
+		}
+		if len(keepAxes) > 0 {
+			grad = graph.ReduceAndKeep(grad, graph.ReduceSum, keepAxes...)
+		}
+		return grad
+
+	default:
+		// (seqAxis+2)D: [b_0, ..., b_{seqAxis-1}, seqLen, rotaryHalfDim]
+		var dropAxes []int
+		for i := seqAxis + 1; i < xRank-1; i++ {
+			dropAxes = append(dropAxes, i)
+		}
+		if len(dropAxes) > 0 {
+			grad = graph.ReduceSum(grad, dropAxes...)
+		}
+		var keepAxes []int
+		for i := 0; i <= seqAxis; i++ {
+			if target.Shape().Dimensions[i] == 1 && grad.Shape().Dimensions[i] != 1 {
+				keepAxes = append(keepAxes, i)
+			}
+		}
+		if len(keepAxes) > 0 {
+			grad = graph.ReduceAndKeep(grad, graph.ReduceSum, keepAxes...)
+		}
+		return grad
+	}
+}

@@ -79,6 +79,7 @@ const (
 	NodeTypeFusedLayerNormVJP
 	NodeTypeFusedQuantizedDense
 	NodeTypeFusedQuantizedDenseVJP
+	NodeTypeFusedRoPE
 	NodeTypeFusedScaledDotProductAttention
 	NodeTypeFusedScaledDotProductAttentionVJP
 	NodeTypeFusedSoftmax
@@ -3000,6 +3001,69 @@ func BackendFusedLayerNorm(x *NodeImpl, gamma *NodeImpl, beta *NodeImpl, config 
 		betaVal = beta.outputOps[0]
 	}
 	result, err := g.currentFunc.backendFunc.FusedLayerNorm(x.outputOps[0], gammaVal, betaVal, inputs.Config)
+	if err != nil {
+		panic(err)
+	}
+	node = &NodeImpl{
+		outputOps:    []compute.Value{result},
+		outputShapes: []shapes.Shape{mustNoError(g.builder.OpShape(result))},
+		graph:        g,
+		inputs:       inputs,
+		inputNodes:   inputNodes,
+	}
+	g.registerNode(node)
+	return
+}
+
+// NodeInputsFusedRoPE holds the inputs used for the call to compute.FusedRoPE.
+type NodeInputsFusedRoPE struct {
+	X      *NodeImpl
+	Cos    *NodeImpl
+	Sin    *NodeImpl
+	Config compute.FusedRoPEConfig
+}
+
+// Type implements the interface NodeInputs.
+func (ni *NodeInputsFusedRoPE) Type() NodeType {
+	return NodeTypeFusedRoPE
+}
+
+// String implements the interface NodeInputs.
+func (ni *NodeInputsFusedRoPE) String() string {
+	return fmt.Sprintf("%s(x=[#%d], cos=[#%d], sin=[#%d], config=%+v)",
+		ni.Type(),
+		ni.X.Id(),
+		ni.Cos.Id(),
+		ni.Sin.Id(),
+		ni.Config,
+	)
+}
+
+// CloneWithInputs implements the interface NodeInputs.
+func (ni *NodeInputsFusedRoPE) CloneWithInputs(originalNode *NodeImpl, newInputs ...*NodeImpl) *NodeImpl {
+	// Reconstruct inputs from newInputs
+	idx := 0
+	new_x := newInputs[idx]
+	idx++
+	new_cos := newInputs[idx]
+	idx++
+	new_sin := newInputs[idx]
+	idx++
+	return BackendFusedRoPE(new_x, new_cos, new_sin, ni.Config)
+}
+
+// BackendFusedRoPE is an internal GraphImpl wrapper for the compute.Function.FusedRoPE method.
+func BackendFusedRoPE(x *NodeImpl, cos *NodeImpl, sin *NodeImpl, config compute.FusedRoPEConfig) (
+	node *NodeImpl) {
+	inputNodes := []*NodeImpl{x, cos, sin}
+	g := ValidateBuildingGraphFromInputs(inputNodes...)
+	inputs := &NodeInputsFusedRoPE{
+		X:      x,
+		Cos:    cos,
+		Sin:    sin,
+		Config: config,
+	}
+	result, err := g.currentFunc.backendFunc.FusedRoPE(x.outputOps[0], cos.outputOps[0], sin.outputOps[0], inputs.Config)
 	if err != nil {
 		panic(err)
 	}

@@ -1,4 +1,8 @@
 - 2026-12-01:
+  - `core/graph`, `core/autodiff`, `ml/nn`, `ml/layers/attention/pos`:
+    - Added `NodeTypeFusedRoPE` / `BackendFusedRoPE` (`internal/cmd/graph_generator`, `internal/graphimpl`, `internal/graphbridge`) and reverse-mode autodiff VJP (`fusedRoPEVJP` in `core/autodiff`, computing `dx` via a single inverse `FusedRoPE` kernel and `dCos`/`dSin` via broadcast reduction).
+    - Added stateless `nn.RoPE(x, cos, sin, nn.RoPEConfig)` (`ml/nn/rope.go`) using `graphbridge.FusedOpCaller` with automatic decomposed fallback, and wired `pos.RoPE` (`EncodeQK` sharing `cos`/`sin` tables across Q/K and handling `DimStart` ranges without slicing/concatenating) and `pos.RoPEWithCosSin` (`ml/layers/attention/pos/rope.go`) to use `nn.RoPE` (passing `Float32` `cos`/`sin` tables directly for `Float16`/`BFloat16` inputs).
+    - Added forward + VJP gradient tests across official backends in `ml/nn/rope_test.go`.
   - `core/graph`, `core/autodiff`, `ml/nn`, `ml/layers/norm`:
     - Updated `FusedLayerNorm` and `FusedLayerNormVJP` across `internal/cmd/graph_generator`, `internal/graphimpl`, `internal/graphbridge`, `core/autodiff`, and `ml/nn` to use `compute.FusedLayerNormConfig`.
     - Added `nn.RMSNorm` and wired `norm.RMSNorm` (`ml/layers/norm/rmsnorm.go`) to invoke `FusedLayerNorm` with `RMSNorm: true` (via `FusedOpCaller` with automatic decomposed fallback for backends that do not yet implement RMSNorm).
