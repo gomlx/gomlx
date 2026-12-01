@@ -23,6 +23,7 @@ import (
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/gomlx/core/graph"
 	. "github.com/gomlx/gomlx/core/graph"
+	"github.com/gomlx/gomlx/ml/nn"
 	. "github.com/gomlx/gomlx/support/exceptions"
 )
 
@@ -161,18 +162,47 @@ func (r *RoPE) EncodeQK(q, k *Node, positionIndices *Node, seqAxis int) (*Node, 
 	if r.LinearScalingFactor > 0 && r.LinearScalingFactor != 1.0 {
 		positionIndices = DivScalar(positionIndices, r.LinearScalingFactor)
 	}
-	if r.DimStart == 0 && r.DimEnd == -1 {
-		return applyRoPE(q, positionIndices, r.BaseFreq, seqAxis, r.Interleaved, r.FrequencyDivisor, r.PartialRotaryFactor),
-			applyRoPE(k, positionIndices, r.BaseFreq, seqAxis, r.Interleaved, r.FrequencyDivisor, r.PartialRotaryFactor)
-	}
-	dimEnd := r.DimEnd
-	if dimEnd == -1 {
-		dimEnd = q.Shape().Dimensions[q.Shape().Rank()-1]
-	}
-	qSeqAxis := graph.MustAdjustAxis(seqAxis, q) // Adjust negative axis values to corresponding positive.
+	qSeqAxis := graph.MustAdjustAxis(seqAxis, q)
 	kSeqAxis := graph.MustAdjustAxis(seqAxis, k)
-	return applyRoPEWithCustomDim(q, positionIndices, r.BaseFreq, r.DimStart, dimEnd, qSeqAxis, r.Interleaved, r.FrequencyDivisor),
-		applyRoPEWithCustomDim(k, positionIndices, r.BaseFreq, r.DimStart, dimEnd, kSeqAxis, r.Interleaved, r.FrequencyDivisor)
+
+	qHeadDim := q.Shape().Dimensions[q.Rank()-1]
+	kHeadDim := k.Shape().Dimensions[k.Rank()-1]
+	qDimEnd := r.DimEnd
+	kDimEnd := r.DimEnd
+	if qDimEnd == -1 {
+		qDimEnd = qHeadDim
+	}
+	if kDimEnd == -1 {
+		kDimEnd = kHeadDim
+	}
+	qRotaryDim := qDimEnd - r.DimStart
+	kRotaryDim := kDimEnd - r.DimStart
+
+	partialFactor := 0.0
+	if r.DimStart == 0 && r.DimEnd == -1 {
+		partialFactor = r.PartialRotaryFactor
+	}
+
+	qSeqLen := q.Shape().Dimensions[qSeqAxis]
+	kSeqLen := k.Shape().Dimensions[kSeqAxis]
+
+	cosQ, sinQ := computeRoPECosSin(q.Graph(), q.DType(), qRotaryDim, qSeqLen, positionIndices, r.BaseFreq, r.FrequencyDivisor, partialFactor)
+	cosK, sinK := cosQ, sinQ
+	if kRotaryDim != qRotaryDim || k.DType() != q.DType() || kSeqLen != qSeqLen {
+		cosK, sinK = computeRoPECosSin(k.Graph(), k.DType(), kRotaryDim, kSeqLen, positionIndices, r.BaseFreq, r.FrequencyDivisor, partialFactor)
+	}
+
+	qRot := nn.RoPE(q, cosQ, sinQ, nn.RoPEConfig{
+		SeqAxis:     qSeqAxis,
+		Interleaved: r.Interleaved,
+		DimStart:    r.DimStart,
+	})
+	kRot := nn.RoPE(k, cosK, sinK, nn.RoPEConfig{
+		SeqAxis:     kSeqAxis,
+		Interleaved: r.Interleaved,
+		DimStart:    r.DimStart,
+	})
+	return qRot, kRot
 }
 
 // RoPEWithCosSin implements the Encoder interface using pre-computed cos and sin tensors.
@@ -248,156 +278,60 @@ func (r *RoPEWithCosSin) Encode(x *Node, seqAxis int) *Node {
 //     If cos/sin cover fewer dimensions than x's last axis (partial rotation),
 //     the remaining dimensions are passed through unchanged.
 func applyWithCosSin(x, cos, sin *Node, seqAxis int, interleaved bool) *Node {
-	rank := x.Shape().Rank()
-	embedDim := x.Shape().Dimensions[rank-1]
-
-	// Determine rotary dimension from cos shape: last dim is rotary_dim/2
-	cosRank := cos.Shape().Rank()
-	rotaryHalfDim := cos.Shape().Dimensions[cosRank-1]
-	rotaryDim := rotaryHalfDim * 2
-
-	// Split into rotatable and pass-through portions if partial rotation
-	var xRotate, xPass *Node
-	if rotaryDim < embedDim {
-		xRotate = Slice(x, AxisRange().Spacer(), AxisRange(0, rotaryDim))
-		xPass = Slice(x, AxisRange().Spacer(), AxisRange(rotaryDim, embedDim))
-	} else {
-		xRotate = x
-		xPass = nil
+	canonicalSeqAxis := graph.MustAdjustAxis(seqAxis, x)
+	if cos.Rank() != 2 && cos.Rank() != canonicalSeqAxis+2 && cos.Rank() != x.Rank() {
+		if cos.Rank() < canonicalSeqAxis+2 {
+			cos = ExpandLeftToRank(cos, canonicalSeqAxis+2)
+			sin = ExpandLeftToRank(sin, canonicalSeqAxis+2)
+		}
+		for cos.Rank() < x.Rank() {
+			cos = ExpandAxes(cos, -2)
+			sin = ExpandAxes(sin, -2)
+		}
 	}
-
-	// Split xRotate into two halves for rotation
-	var x1, x2 *Node
-	if interleaved {
-		// Interleaved: x1 = even indices, x2 = odd indices
-		x1 = Slice(xRotate, AxisRange().Spacer(), AxisRange(0, rotaryDim).Stride(2))
-		x2 = Slice(xRotate, AxisRange().Spacer(), AxisRange(1, rotaryDim).Stride(2))
-	} else {
-		// Non-interleaved: split in half
-		halfDim := rotaryDim / 2
-		x1 = Slice(xRotate, AxisRange().Spacer(), AxisRange(0, halfDim))
-		x2 = Slice(xRotate, AxisRange().Spacer(), AxisRange(halfDim, rotaryDim))
-	}
-
-	// Broadcast cos/sin to match x1's shape.
-	// cos/sin start as [seqLen, rotary_dim/2]. We need to expand them to match x1's full shape
-	// which is [..., seqLen, ..., rotary_dim/2] where seqAxis identifies the seq dimension.
-	//
-	// Strategy: first add leading size-1 axes so that seqAxis aligns, then insert size-1 axes
-	// for any dimensions between seqAxis and the last axis, then broadcast.
-	x1Shape := x1.Shape()
-
-	// Normalise seqAxis.
-	canonicalSeqAxis := seqAxis
-	if canonicalSeqAxis < 0 {
-		canonicalSeqAxis += rank
-	}
-
-	// Step 1: add leading size-1 axes so that the seq dimension of cos/sin sits at canonicalSeqAxis.
-	// cos/sin have rank 2: [seqLen, halfDim]. After ExpandLeftToRank(canonicalSeqAxis+2) they become
-	// [1, ..., 1, seqLen, halfDim] with seqLen at canonicalSeqAxis.
-	cos = ExpandLeftToRank(cos, canonicalSeqAxis+2)
-	sin = ExpandLeftToRank(sin, canonicalSeqAxis+2)
-
-	// Step 2: insert size-1 axes for each dimension between seqAxis and the last axis
-	// (e.g. the heads axis in BSHD layout).
-	for cos.Rank() < x1Shape.Rank() {
-		cos = ExpandAxes(cos, -2)
-		sin = ExpandAxes(sin, -2)
-	}
-
-	cos = BroadcastLike(cos, x1)
-	sin = BroadcastLike(sin, x1)
-
-	// Apply rotation: rotated_x1 = x1*cos - x2*sin, rotated_x2 = x1*sin + x2*cos
-	rotatedX1 := Sub(Mul(x1, cos), Mul(x2, sin))
-	rotatedX2 := Add(Mul(x1, sin), Mul(x2, cos))
-
-	// Recombine rotated values
-	var xRotated *Node
-	if interleaved {
-		// Interleave real and imag back together
-		// Stack along new axis then reshape to interleave
-		stacked := Stack([]*Node{rotatedX1, rotatedX2}, -1)
-		specs := DimensionSpecsFor(stacked)
-		newSpecs := append(specs[:len(specs)-2], StaticDim(rotaryDim))
-		xRotated = DynamicReshape(stacked, newSpecs...)
-	} else {
-		// Non-interleaved: concatenate
-		xRotated = Concatenate([]*Node{rotatedX1, rotatedX2}, -1)
-	}
-
-	// Combine rotated and pass-through portions
-	if xPass != nil {
-		return Concatenate([]*Node{xRotated, xPass}, -1)
-	}
-	return xRotated
+	return nn.RoPE(x, cos, sin, nn.RoPEConfig{
+		SeqAxis:     canonicalSeqAxis,
+		Interleaved: interleaved,
+	})
 }
 
-// applyRoPE applies rotary position embeddings to the last dimension (even length).
-// Reference: RoFormer (https://arxiv.org/abs/2104.09864).
-//
-// Parameters:
-//   - x: Input tensor shaped [..., seqLen, ..., headDim], where seqAxis identifies the sequence axis.
-//     The last dim must be even.
-//   - positionIndices: Position indices shaped [..., seq_len]
-//   - baseFreq: Base frequency for computing rotation angles
-//   - seqAxis: The axis in x that represents the sequence dimension: it must be already normalized to positive.
-//   - interleaved: If true, rotation pairs are at even/odd indices; if false, split first-half/second-half
-//
-// Returns:
-//   - Tensor with rotary embeddings applied, same shape as x
-func applyRoPE(x *Node, positionIndices *Node, baseFreq float64, seqAxis int, interleaved bool, frequencyDivisor int, partialRotaryFactor float64) *Node {
-	g := x.Graph()
-	shape := x.Shape()
-	dtype := shape.DType
-	rank := shape.Rank()
-
-	// Extract dimensions
-	seqLen := shape.Dimensions[seqAxis]
-	embedDim := shape.Dimensions[rank-1]
-
-	// RoPE is applied to pairs of dimensions, so embedDim must be even
-	if embedDim%2 != 0 {
-		Panicf("RoPE requires even embedding dimension, got %d", embedDim)
+// computeRoPECosSin computes rotary cos and sin tables of shape [..., seqLen, rotaryDim/2].
+// For half-precision dtypes (Float16/BFloat16), tables are returned in Float32 to avoid angle
+// quantization errors; nn.RoPE consumes Float32 tables directly when fused, or converts them
+// in its decomposed fallback.
+func computeRoPECosSin(g *Graph, dtype dtypes.DType, rotaryDim, seqLen int, positionIndices *Node, baseFreq float64, frequencyDivisor int, partialRotaryFactor float64) (cosAngles, sinAngles *Node) {
+	if rotaryDim%2 != 0 {
+		Panicf("RoPE requires even embedding dimension, got %d", rotaryDim)
 	}
 
-	// Compute frequencies, angles, cos, and sin in Float32 for half-precision inputs
-	// to avoid severe angle quantization errors (especially with large baseFreq / positions).
 	calcDType := dtype
 	if calcDType.IsHalfPrecision() {
 		calcDType = dtypes.Float32
 	}
 
-	// Use provided position indices and convert to calculation dtype
-	// Position indices should be shaped [..., seq_len]
 	positions := ConvertDType(positionIndices, calcDType)
-
-	// Validate position indices shape - last dimension must match seqLen
 	posRank := positions.Rank()
 	posSeqLen := positions.Shape().Dimensions[posRank-1]
 	if posRank == 0 || (seqLen != shapes.DynamicDim && posSeqLen != shapes.DynamicDim && posSeqLen != seqLen) {
 		Panicf("RoPE positionIndices last dimension must match seq_len=%d, got shape %s", seqLen, positions.Shape())
 	}
 
-	// Compute frequency for each pair of dimensions
-	// freq_i = 1 / (baseFreq^(2i/denomDim)) for i in [0, rotaryPairs)
+	// freq_i = 1 / (baseFreq^(2i/denomDim)) for i in [0, rotaryPairs).
 	// For proportional partial RoPE (partialRotaryFactor in (0, 1)), remaining pairs [rotaryPairs, halfDim)
 	// get frequency 0 so cos=1, sin=0 (identity) while preserving full-headDim split-half pairing.
-	halfDim := embedDim / 2
+	halfDim := rotaryDim / 2
 	rotaryPairs := halfDim
 	if partialRotaryFactor > 0 && partialRotaryFactor < 1.0 {
 		rotaryPairs = max(1, int(float64(halfDim)*partialRotaryFactor))
 	}
 	dimIndices := Iota(g, shapes.Make(calcDType, rotaryPairs), 0)
 
-	denomDim := embedDim
+	denomDim := rotaryDim
 	if frequencyDivisor > 0 {
 		denomDim = frequencyDivisor
 	}
 	dimIndices = MulScalar(dimIndices, 2.0/float64(denomDim))
 
-	// Create base frequency tensor and compute freqs = 1 / (baseFreq^dimIndices)
 	baseFreqTensor := Const(g, []float64{baseFreq})
 	baseFreqTensor = ConvertDType(baseFreqTensor, calcDType)
 	freqs := Pow(baseFreqTensor, dimIndices)
@@ -406,60 +340,36 @@ func applyRoPE(x *Node, positionIndices *Node, baseFreq float64, seqAxis int, in
 		freqs = Pad(freqs, ScalarZero(g, calcDType), PadAxis{End: halfDim - rotaryPairs})
 	}
 
-	// Compute angles: outer product of positions and frequencies
-	// Shape: [seqLen, embedDim/2]
-	positions = ExpandDims(positions, -1) // [seqLen, 1]
-	freqs = ExpandDims(freqs, 0)          // [1, embedDim/2]
-	angles := Mul(positions, freqs)       // [seqLen, embedDim/2]
+	positions = ExpandDims(positions, -1) // [..., seqLen, 1]
+	freqs = ExpandDims(freqs, 0)          // [1, rotaryDim/2]
+	angles := Mul(positions, freqs)       // [..., seqLen, rotaryDim/2]
 
-	// Compute cos and sin of angles, then convert back to x's dtype if needed
-	cosAngles := Cos(angles) // [seqLen, embedDim/2]
-	sinAngles := Sin(angles) // [seqLen, embedDim/2]
-	if calcDType != dtype {
-		cosAngles = ConvertDType(cosAngles, dtype)
-		sinAngles = ConvertDType(sinAngles, dtype)
-	}
+	return Cos(angles), Sin(angles)
+}
 
-	return applyWithCosSin(x, cosAngles, sinAngles, seqAxis, interleaved)
+// applyRoPE applies rotary position embeddings to the last dimension (even length).
+// Reference: RoFormer (https://arxiv.org/abs/2104.09864).
+func applyRoPE(x *Node, positionIndices *Node, baseFreq float64, seqAxis int, interleaved bool, frequencyDivisor int, partialRotaryFactor float64) *Node {
+	canonicalSeqAxis := graph.MustAdjustAxis(seqAxis, x)
+	seqLen := x.Shape().Dimensions[canonicalSeqAxis]
+	embedDim := x.Shape().Dimensions[x.Rank()-1]
+	cosAngles, sinAngles := computeRoPECosSin(x.Graph(), x.DType(), embedDim, seqLen, positionIndices, baseFreq, frequencyDivisor, partialRotaryFactor)
+	return nn.RoPE(x, cosAngles, sinAngles, nn.RoPEConfig{
+		SeqAxis:     canonicalSeqAxis,
+		Interleaved: interleaved,
+	})
 }
 
 // applyRoPEWithCustomDim applies RoPE to x[..., dimStart:dimEnd] (even length).
 // Unchanged dimensions outside [dimStart:dimEnd] are preserved.
-//
-// Parameters:
-//   - x: Input tensor shaped [..., seqLen, ..., embed_dim], where seqAxis identifies the sequence axis.
-//   - positionIndices: Position indices shaped [..., seq_len]
-//   - baseFreq: Base frequency for computing rotation angles
-//   - dimStart: Start index of the dimension range (inclusive)
-//   - dimEnd: End index of the dimension range (exclusive)
-//   - seqAxis: The axis in x that represents the sequence dimension.
-//   - interleaved: If true, rotation pairs are at even/odd indices; if false, split first-half/second-half
-//   - frequencyDivisor: Optional divisor size used for the base frequency calculations
-//
-// Returns:
-//   - Tensor with rotary embeddings applied to the specified range, same shape as x
 func applyRoPEWithCustomDim(x *Node, positionIndices *Node, baseFreq float64, dimStart, dimEnd, seqAxis int, interleaved bool, frequencyDivisor int) *Node {
-	rank := x.Shape().Rank()
-	// Extract the part to apply RoPE (slice the last axis)
-	part := Slice(x, AxisRange().Spacer(), AxisRange(dimStart, dimEnd))
-
-	// Apply RoPE
-	rotatedPart := applyRoPE(part, positionIndices, baseFreq, seqAxis, interleaved, frequencyDivisor, 0)
-
-	// Concatenate with unchanged parts
-	if dimStart == 0 && dimEnd == x.Shape().Dimensions[rank-1] {
-		// RoPE applied to entire embedding
-		return rotatedPart
-	}
-
-	parts := make([]*Node, 0, 3)
-	if dimStart > 0 {
-		parts = append(parts, Slice(x, AxisRange().Spacer(), AxisRange(0, dimStart)))
-	}
-	parts = append(parts, rotatedPart)
-	if dimEnd < x.Shape().Dimensions[rank-1] {
-		parts = append(parts, Slice(x, AxisRange().Spacer(), AxisRange(dimEnd, x.Shape().Dimensions[rank-1])))
-	}
-
-	return Concatenate(parts, -1)
+	canonicalSeqAxis := graph.MustAdjustAxis(seqAxis, x)
+	seqLen := x.Shape().Dimensions[canonicalSeqAxis]
+	rotaryDim := dimEnd - dimStart
+	cosAngles, sinAngles := computeRoPECosSin(x.Graph(), x.DType(), rotaryDim, seqLen, positionIndices, baseFreq, frequencyDivisor, 0)
+	return nn.RoPE(x, cosAngles, sinAngles, nn.RoPEConfig{
+		SeqAxis:     canonicalSeqAxis,
+		Interleaved: interleaved,
+		DimStart:    dimStart,
+	})
 }

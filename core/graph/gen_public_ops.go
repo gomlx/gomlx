@@ -67,6 +67,7 @@ const (
 	NodeTypeFusedLayerNormVJP                 NodeType = graphimpl.NodeTypeFusedLayerNormVJP
 	NodeTypeFusedQuantizedDense               NodeType = graphimpl.NodeTypeFusedQuantizedDense
 	NodeTypeFusedQuantizedDenseVJP            NodeType = graphimpl.NodeTypeFusedQuantizedDenseVJP
+	NodeTypeFusedRoPE                         NodeType = graphimpl.NodeTypeFusedRoPE
 	NodeTypeFusedScaledDotProductAttention    NodeType = graphimpl.NodeTypeFusedScaledDotProductAttention
 	NodeTypeFusedScaledDotProductAttentionVJP NodeType = graphimpl.NodeTypeFusedScaledDotProductAttentionVJP
 	NodeTypeFusedSoftmax                      NodeType = graphimpl.NodeTypeFusedSoftmax

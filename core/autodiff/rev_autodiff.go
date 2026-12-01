@@ -496,6 +496,7 @@ var VJPRegistration = map[graphimpl.NodeType]VJP{
 	graphimpl.NodeTypeFusedDense:                     vjpForSingleOutput(fusedDenseVJP),
 	graphimpl.NodeTypeFusedQuantizedDense:            vjpForSingleOutput(fusedQuantizedDenseVJP),
 	graphimpl.NodeTypeFusedLayerNorm:                 vjpForSingleOutput(fusedLayerNormVJP),
+	graphimpl.NodeTypeFusedRoPE:                      vjpForSingleOutput(fusedRoPEVJP),
 	graphimpl.NodeTypeFusedActivation:                vjpForSingleOutput(fusedActivationVJP),
 	graphimpl.NodeTypeFusedScaledDotProductAttention: fusedScaledDotProductAttentionVJP,
 	graphimpl.NodeTypeFusedTopK:                      fusedTopKVJP,

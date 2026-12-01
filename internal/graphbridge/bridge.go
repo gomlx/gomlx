@@ -234,6 +234,11 @@ func FusedLayerNorm(x, gamma, beta *graph.Node, config compute.FusedLayerNormCon
 	return Node(graphimpl.BackendFusedLayerNorm(NodeImpl(x), NodeImpl(gamma), NodeImpl(beta), config))
 }
 
+// FusedRoPE invokes BackendFusedRoPE on the underlying GraphImpl.
+func FusedRoPE(x, cos, sin *graph.Node, config compute.FusedRoPEConfig) *graph.Node {
+	return Node(graphimpl.BackendFusedRoPE(NodeImpl(x), NodeImpl(cos), NodeImpl(sin), config))
+}
+
 // FusedDense invokes BackendFusedDense on the underlying GraphImpl.
 func FusedDense(x, weight, bias *graph.Node, options compute.DenseConfig) *graph.Node {
 	return Node(graphimpl.BackendFusedDense(NodeImpl(x), NodeImpl(weight), NodeImpl(bias), options))

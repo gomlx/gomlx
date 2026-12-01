@@ -36,6 +36,8 @@ This table maps common machine learning layers and functions from `ml/layers` an
 | **Stateless Fused Primitives** (`ml/nn`) | | |
 | `nn.Dense(x, weight, bias, layout, act...)` | Stateless linear projection with optional fused activation, auto-falling back to decomposed graph ops. | `torch.nn.functional.linear` |
 | `nn.LayerNorm(x, axes, eps, gamma, beta, mask)` | Stateless LayerNorm using `FusedLayerNorm` / `FusedLayerNormVJP` when unmasked and supported. | `torch.nn.functional.layer_norm` |
+| `nn.RMSNorm(x, gamma, axes, eps, gammaOffset, normDType)` | Stateless RMSNorm using `FusedLayerNorm` with `RMSNorm: true` when supported. | `torch.nn.functional.rms_norm` |
+| `nn.RoPE(x, cos, sin, config)` | Stateless Rotary Position Embedding using `FusedRoPE` (with single-kernel inverse VJP) when supported. | — |
 | `nn.QuantizedDense(x, weight, bias, cfg, act...)` | Quantized linear projection (`QuantLinear`, `QuantNF4`, `QuantGGML`, optional pre-quantized `XQuantization` & `OutputQuantization`), with streaming `FusedQuantizedDenseVJP` for QLoRA fine-tuning and decomposed GGML K-quant fallback. | `bitsandbytes` / `ggml` quantized linear |
 | `nn.QuantizedGather(table, indices, quant)` | Quantized/sub-byte row lookup (`QuantNone`/nil, `QuantLinear`, `QuantNF4`, `QuantGGML`, `PackedDType` for `Int2`/`Uint2`/`Int4`/`Uint4` packed in `Uint8`). | `ggml_get_rows` |
 | `nn.FusedScaledDotProductAttention(q, k, v, layout, configs...)` | Stateless scaled dot-product attention (`FusedSDPAConfig`) using fused backend SDPA when available, with decomposed fallback. | `torch.nn.functional.scaled_dot_product_attention` |

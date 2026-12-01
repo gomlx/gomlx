@@ -60,7 +60,7 @@ var (
 		"FusedActivation", "FusedActivationVJP", "FusedDense", "FusedDenseVJP",
 		"FusedLayerNorm", "FusedLayerNormVJP", "FusedSoftmax",
 		"FusedScaledDotProductAttention", "FusedScaledDotProductAttentionVJP",
-		"FusedAttentionQKVProjection", "FusedTopK",
+		"FusedAttentionQKVProjection", "FusedRoPE", "FusedTopK",
 		"FusedQuantizedDense", "FusedQuantizedDenseVJP", "QuantizedGather",
 
 		// Dynamic shape methods (see ops_dynamic.go):
@@ -232,6 +232,9 @@ func buildMethodInfo() (methods []*MethodInfo) {
 			case "FusedLayerNormConfig":
 				pi.BackendType = "compute." + pi.BackendType
 				pi.CopyStatement = fmt.Sprintf("%s.Clone()", param.Name)
+				pi.Format = "%+v"
+			case "FusedRoPEConfig":
+				pi.BackendType = "compute." + pi.BackendType
 				pi.Format = "%+v"
 			case "NonZeroConfig":
 				pi.BackendType = "compute." + pi.BackendType
