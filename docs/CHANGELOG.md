@@ -1,3 +1,5 @@
+## v0.28.43 - 2026-12-01
+
 - 2026-12-01:
   - `core/graph`, `core/autodiff`, `ml/nn`, `ml/layers/attention/pos`:
     - Added `NodeTypeFusedRoPE` / `BackendFusedRoPE` (`internal/cmd/graph_generator`, `internal/graphimpl`, `internal/graphbridge`) and reverse-mode autodiff VJP (`fusedRoPEVJP` in `core/autodiff`, computing `dx` via a single inverse `FusedRoPE` kernel and `dCos`/`dSin` via broadcast reduction).
