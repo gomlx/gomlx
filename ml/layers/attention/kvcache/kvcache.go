@@ -77,6 +77,13 @@ type KVCache struct {
 	LayerTypes map[string]attention.LayerType
 	// GlobalHeadDim specifies a custom key/value head dimension for global layers if different.
 	GlobalHeadDim int
+	// Layout specifies the memory layout for cached key/value tensors:
+	//   - attention.LayoutBHSD (default): [batchSize, numKVHeads, cacheSeqLen, headDim]
+	//   - attention.LayoutBSHD:           [batchSize, cacheSeqLen, numKVHeads, headDim]
+	//
+	// LayoutBSHD matches MultiHeadAttention's native layout and avoids transposing the full
+	// KV cache on every layer and decode step when numKVHeads > 1.
+	Layout attention.AxesLayout
 	// LinearState specifies fixed-size state shapes for attention.LinearLayer scopes (optional).
 	LinearState *LinearStateConfig
 }
@@ -85,6 +92,7 @@ type KVCache struct {
 //   - SinkPositions: 4
 //   - MaxSeqLenPerLayerType: [64k, 1k] (Global/Local)
 //   - MinSeqLenPerLayerType: [32, 32]
+//   - Layout: attention.LayoutBHSD
 func NewKVCache() *KVCache {
 	return &KVCache{
 		SinkPositions:         4,
@@ -92,6 +100,21 @@ func NewKVCache() *KVCache {
 		MinSeqLenPerLayerType: []int{32, 32},
 		LayerTypes:            make(map[string]attention.LayerType),
 	}
+}
+
+// WithLayout configures the tensor axis layout used to store key/value cache tensors
+// (attention.LayoutBHSD or attention.LayoutBSHD).
+func (k *KVCache) WithLayout(layout attention.AxesLayout) *KVCache {
+	k.Layout = layout
+	return k
+}
+
+// seqAxis returns the sequence axis index in 4D KV cache tensors (1 for BSHD, 2 for BHSD).
+func (k *KVCache) seqAxis() int {
+	if k.Layout == attention.LayoutBSHD {
+		return 1
+	}
+	return 2
 }
 
 // WithGlobalHeadDim configures the key/value head dimension for global layers if different from the default.
@@ -147,9 +170,13 @@ func (k *KVCache) WithLayerTypes(layerTypes map[string]attention.LayerType) *KVC
 	return k
 }
 
-// GetLayerType returns the layer type for the given scope path by finding the longest matching prefix
-// in the configured LayerTypes map. Defaults to attention.GlobalLayer if no prefix matches.
+// GetLayerType returns the layer type for the given scope path by finding an exact match or
+// the longest matching prefix in the configured LayerTypes map. Defaults to attention.GlobalLayer
+// if no prefix matches.
 func (k *KVCache) GetLayerType(scopePath string) attention.LayerType {
+	if lt, ok := k.LayerTypes[scopePath]; ok {
+		return lt
+	}
 	var bestPrefix string
 	var bestType attention.LayerType = attention.GlobalLayer
 	for prefix, lt := range k.LayerTypes {
@@ -274,11 +301,12 @@ func (k *KVCache) SerializeNodes(kv KVCacheNodes) ([]*Node, error) {
 
 // InitializeTensors allocates and returns a new zero-initialized KVCacheTensors map
 // based on the configuration and current sequence length.
-// For attention layers, tensors are allocated with shape [batchSize, numKVHeads, cacheSeqLen, headDim].
+// For attention layers, tensors are allocated with shape [batchSize, numKVHeads, cacheSeqLen, headDim]
+// (LayoutBHSD) or [batchSize, cacheSeqLen, numKVHeads, headDim] (LayoutBSHD).
 // For linear attention layers, conv_state has shape [batchSize, convKernelSize-1, convDim] and
 // recurrent_state has shape [batchSize, numVHeads, keyHeadDim, valueHeadDim].
 func (k *KVCache) InitializeTensors(batchSize, numKVHeads, headDim int, dtype dtypes.DType, currentSeqLen int) KVCacheTensors {
-	kv := make(KVCacheTensors)
+	kv := make(KVCacheTensors, 2*len(k.OrderedScopes))
 	for _, scope := range k.OrderedScopes {
 		lt := k.GetLayerType(scope)
 		if lt == attention.LinearLayer {
@@ -301,7 +329,12 @@ func (k *KVCache) InitializeTensors(batchSize, numKVHeads, headDim int, dtype dt
 			layerHeadDim = k.GlobalHeadDim
 		}
 		seqLen := k.CacheSeqLen(lt, currentSeqLen)
-		shape := shapes.Make(dtype, batchSize, numKVHeads, seqLen, layerHeadDim)
+		var shape shapes.Shape
+		if k.Layout == attention.LayoutBSHD {
+			shape = shapes.Make(dtype, batchSize, seqLen, numKVHeads, layerHeadDim)
+		} else {
+			shape = shapes.Make(dtype, batchSize, numKVHeads, seqLen, layerHeadDim)
+		}
 
 		kv[scope+KeySuffix] = tensors.FromShape(shape)
 		kv[scope+ValueSuffix] = tensors.FromShape(shape)
@@ -314,11 +347,43 @@ func (k *KVCache) InitializeTensors(batchSize, numKVHeads, headDim int, dtype dt
 // past the current bucket size during generation.
 // Linear attention layer states have fixed size and are passed through unchanged.
 func (k *KVCache) PadTensors(kv KVCacheTensors, currentSeqLen int) (KVCacheTensors, error) {
-	padded := make(KVCacheTensors)
+	seqAxis := k.seqAxis()
+
+	// Fast path: check whether any tensor actually needs padding before allocating a new map.
+	needsPad := false
 	for _, scope := range k.OrderedScopes {
 		lt := k.GetLayerType(scope)
 		if lt == attention.LinearLayer {
-			for _, suffix := range []string{ConvStateSuffix, RecurrentStateSuffix} {
+			continue
+		}
+		targetSeqLen := k.CacheSeqLen(lt, currentSeqLen)
+		for _, suffix := range [2]string{KeySuffix, ValueSuffix} {
+			tensor, ok := kv[scope+suffix]
+			if !ok {
+				continue
+			}
+			shape := tensor.Shape()
+			if shape.Rank() != 4 {
+				return nil, errors.Errorf("invalid KV cache tensor rank: %d (expected 4)", shape.Rank())
+			}
+			if shape.Dimensions[seqAxis] < targetSeqLen {
+				needsPad = true
+				break
+			}
+		}
+		if needsPad {
+			break
+		}
+	}
+	if !needsPad {
+		return kv, nil
+	}
+
+	padded := make(KVCacheTensors, len(kv))
+	for _, scope := range k.OrderedScopes {
+		lt := k.GetLayerType(scope)
+		if lt == attention.LinearLayer {
+			for _, suffix := range [2]string{ConvStateSuffix, RecurrentStateSuffix} {
 				path := scope + suffix
 				if tensor, ok := kv[path]; ok {
 					padded[path] = tensor
@@ -328,7 +393,7 @@ func (k *KVCache) PadTensors(kv KVCacheTensors, currentSeqLen int) (KVCacheTenso
 		}
 		targetSeqLen := k.CacheSeqLen(lt, currentSeqLen)
 
-		for _, suffix := range []string{KeySuffix, ValueSuffix} {
+		for _, suffix := range [2]string{KeySuffix, ValueSuffix} {
 			path := scope + suffix
 			tensor, ok := kv[path]
 			if !ok {
@@ -340,13 +405,19 @@ func (k *KVCache) PadTensors(kv KVCacheTensors, currentSeqLen int) (KVCacheTenso
 				return nil, errors.Errorf("invalid KV cache tensor rank: %d (expected 4)", shape.Rank())
 			}
 
-			currentLen := shape.Dimensions[2]
+			currentLen := shape.Dimensions[seqAxis]
 			if currentLen >= targetSeqLen {
 				padded[path] = tensor
 				continue
 			}
 
-			paddedTensor, err := padTensor4D(tensor, targetSeqLen)
+			var paddedTensor *tensors.Tensor
+			var err error
+			if k.Layout == attention.LayoutBSHD {
+				paddedTensor, err = padTensor4DBSHD(tensor, targetSeqLen)
+			} else {
+				paddedTensor, err = padTensor4D(tensor, targetSeqLen)
+			}
 			if err != nil {
 				return nil, errors.Wrapf(err, "failed to pad KV cache tensor %q", path)
 			}
@@ -354,6 +425,44 @@ func (k *KVCache) PadTensors(kv KVCacheTensors, currentSeqLen int) (KVCacheTenso
 		}
 	}
 	return padded, nil
+}
+
+// padTensor4DBSHD pads a 4D BSHD tensor [B, S, H, D] along the sequence dimension (axis 1).
+func padTensor4DBSHD(tensor *tensors.Tensor, targetSeqLen int) (*tensors.Tensor, error) {
+	shape := tensor.Shape()
+	B := shape.Dimensions[0]
+	S := shape.Dimensions[1]
+	H := shape.Dimensions[2]
+	D := shape.Dimensions[3]
+
+	if S == targetSeqLen {
+		return tensor, nil
+	}
+
+	newShape := shapes.Make(shape.DType, B, targetSeqLen, H, D)
+	paddedTensor := tensors.FromShape(newShape)
+
+	elemSize := int(shape.ByteSize() / int64(shape.Size()))
+	chunkSizeBytes := S * H * D * elemSize
+	dstChunkSizeBytes := targetSeqLen * H * D * elemSize
+
+	var copyErr error
+	err := tensor.ConstBytes(func(srcBytes []byte) {
+		copyErr = paddedTensor.MutableBytes(func(dstBytes []byte) {
+			for b := range B {
+				srcStart := b * chunkSizeBytes
+				dstStart := b * dstChunkSizeBytes
+				copy(dstBytes[dstStart:dstStart+chunkSizeBytes], srcBytes[srcStart:srcStart+chunkSizeBytes])
+			}
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if copyErr != nil {
+		return nil, copyErr
+	}
+	return paddedTensor, nil
 }
 
 // padTensor4D is a helper that performs 4D tensor padding along the sequence dimension (axis 2).
@@ -418,24 +527,49 @@ func (k *KVCache) Update(scope *model.Scope, cache KVCacheNodes, nextK, nextV *N
 	lt := k.GetLayerType(path)
 	maxSeqLen := k.MaxSeqLenPerLayerType[int(lt)]
 
-	if nextK.Shape().Dimensions[1] != prevK.Shape().Dimensions[1] {
-		if prevK.Shape().Dimensions[1] == 1 {
-			batchSpec := DimensionSpecFor(nextK, 0)
-			seqSpec := DimensionSpecFor(nextK, 1)
-			dimSpec := DimensionSpecFor(nextK, 3)
-			nextK = DynamicReshape(nextK, batchSpec, StaticDim(1), seqSpec, dimSpec)
-			nextV = DynamicReshape(nextV, batchSpec, StaticDim(1), seqSpec, dimSpec)
-		} else {
-			nextK = TransposeAllDims(nextK, 0, 2, 1, 3)
-			nextV = TransposeAllDims(nextV, 0, 2, 1, 3)
+	isBSHD := k.Layout == attention.LayoutBSHD
+	var updateSeqLen int
+	if isBSHD {
+		// Cache layout is [B, cacheSeqLen, kvHeads, headDim].
+		// If caller passed BHSD [B, kvHeads, updateSeqLen, headDim], convert to BSHD.
+		if nextK.Shape().Dimensions[2] != prevK.Shape().Dimensions[2] {
+			if prevK.Shape().Dimensions[2] == 1 {
+				batchSpec := DimensionSpecFor(nextK, 0)
+				seqSpec := DimensionSpecFor(nextK, 2)
+				dimSpec := DimensionSpecFor(nextK, 3)
+				nextK = DynamicReshape(nextK, batchSpec, seqSpec, StaticDim(1), dimSpec)
+				nextV = DynamicReshape(nextV, batchSpec, seqSpec, StaticDim(1), dimSpec)
+			} else {
+				nextK = TransposeAllDims(nextK, 0, 2, 1, 3)
+				nextV = TransposeAllDims(nextV, 0, 2, 1, 3)
+			}
 		}
+		updateSeqLen = nextK.Shape().Dimensions[1]
+	} else {
+		// Cache layout is [B, kvHeads, cacheSeqLen, headDim].
+		// If caller passed BSHD [B, updateSeqLen, kvHeads, headDim], convert to BHSD.
+		if nextK.Shape().Dimensions[1] != prevK.Shape().Dimensions[1] {
+			if prevK.Shape().Dimensions[1] == 1 {
+				batchSpec := DimensionSpecFor(nextK, 0)
+				seqSpec := DimensionSpecFor(nextK, 1)
+				dimSpec := DimensionSpecFor(nextK, 3)
+				nextK = DynamicReshape(nextK, batchSpec, StaticDim(1), seqSpec, dimSpec)
+				nextV = DynamicReshape(nextV, batchSpec, StaticDim(1), seqSpec, dimSpec)
+			} else {
+				nextK = TransposeAllDims(nextK, 0, 2, 1, 3)
+				nextV = TransposeAllDims(nextV, 0, 2, 1, 3)
+			}
+		}
+		updateSeqLen = nextK.Shape().Dimensions[2]
 	}
 
-	updateSeqLen := nextK.Shape().Dimensions[2]
-
-	batchIdx := Const(g, int32(0))
-	headsIdx := Const(g, int32(0))
-	dimIdx := Const(g, int32(0))
+	zeroIdx := Const(g, int32(0))
+	makeUpdateIndices := func(seqPos *Node) []*Node {
+		if isBSHD {
+			return []*Node{zeroIdx, seqPos, zeroIdx, zeroIdx}
+		}
+		return []*Node{zeroIdx, zeroIdx, seqPos, zeroIdx}
+	}
 
 	updatedK := prevK
 	updatedV := prevV
@@ -445,14 +579,18 @@ func (k *KVCache) Update(scope *model.Scope, cache KVCacheNodes, nextK, nextV *N
 	// Replaces 2*updateSeqLen per-token Slice+DynamicUpdateSlice ops with 2 ops, and also
 	// supports dynamic sequence lengths (updateSeqLen == shapes.DynamicDim).
 	if (updateSeqLen == shapes.DynamicDim || (updateSeqLen > 1 && updateSeqLen <= maxSeqLen)) && IsConstZeroInt(position) {
-		updatedK = DynamicUpdateSlice(updatedK, nextK, []*Node{batchIdx, headsIdx, position, dimIdx})
-		updatedV = DynamicUpdateSlice(updatedV, nextV, []*Node{batchIdx, headsIdx, position, dimIdx})
+		idx := makeUpdateIndices(position)
+		updatedK = DynamicUpdateSlice(updatedK, nextK, idx)
+		updatedV = DynamicUpdateSlice(updatedV, nextV, idx)
 	} else {
 		if updateSeqLen == shapes.DynamicDim {
 			panic("KVCache.Update: dynamic sequence length is only supported for contiguous prefill at constant position 0")
 		}
 		for i := 0; i < updateSeqLen; i++ {
-			pVal := AddScalar(position, i)
+			pVal := position
+			if i > 0 {
+				pVal = AddScalar(position, i)
+			}
 
 			var writeIdx *Node
 			if k.SinkPositions > 0 && maxSeqLen > k.SinkPositions {
@@ -464,11 +602,21 @@ func (k *KVCache) Update(scope *model.Scope, cache KVCacheNodes, nextK, nextV *N
 				writeIdx = ModScalar(pVal, maxSeqLen)
 			}
 
-			tokenK := Slice(nextK, AxisRange(), AxisRange(), AxisElem(i), AxisRange())
-			tokenV := Slice(nextV, AxisRange(), AxisRange(), AxisElem(i), AxisRange())
+			var tokenK, tokenV *Node
+			if updateSeqLen == 1 {
+				tokenK = nextK
+				tokenV = nextV
+			} else if isBSHD {
+				tokenK = Slice(nextK, AxisRange(), AxisElem(i), AxisRange(), AxisRange())
+				tokenV = Slice(nextV, AxisRange(), AxisElem(i), AxisRange(), AxisRange())
+			} else {
+				tokenK = Slice(nextK, AxisRange(), AxisRange(), AxisElem(i), AxisRange())
+				tokenV = Slice(nextV, AxisRange(), AxisRange(), AxisElem(i), AxisRange())
+			}
 
-			updatedK = DynamicUpdateSlice(updatedK, tokenK, []*Node{batchIdx, headsIdx, writeIdx, dimIdx})
-			updatedV = DynamicUpdateSlice(updatedV, tokenV, []*Node{batchIdx, headsIdx, writeIdx, dimIdx})
+			idx := makeUpdateIndices(writeIdx)
+			updatedK = DynamicUpdateSlice(updatedK, tokenK, idx)
+			updatedV = DynamicUpdateSlice(updatedV, tokenV, idx)
 		}
 	}
 
@@ -501,11 +649,12 @@ func (k *KVCache) BuildAttentionMask(scope *model.Scope, cache KVCacheNodes, que
 
 	g := query.Graph()
 	shape := keyCache.Shape()
-	cacheSeqLen := shape.Dimensions[2]
+	seqAxis := k.seqAxis()
+	cacheSeqLen := shape.Dimensions[seqAxis]
 
 	batchSpec := DimensionSpecFor(keyCache, 0)
 	qSeqSpec := DimensionSpecFor(query, 1)
-	cacheSeqSpec := DimensionSpecFor(keyCache, 2)
+	cacheSeqSpec := DimensionSpecFor(keyCache, seqAxis)
 
 	qSeqLenNode := ConvertDType(DimensionSize(query, 1), position.DType())
 	currentSeqLen := Add(position, qSeqLenNode)

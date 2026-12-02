@@ -208,7 +208,7 @@ func New(scope *model.Scope) *Model {
 		ApproximateGelu:              true,
 		NumKVHeads:                   0,
 		posEncoder:                   nil,
-		KVCache:                      NewKVCache(),
+		KVCache:                      NewKVCache().WithLayout(attention.LayoutBSHD),
 		PerLayerInputScale:           1,
 		PerLayerModelProjectionScale: 1,
 		RMSNormOffset:                1,
@@ -893,6 +893,7 @@ func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, a
 	}
 
 	var perLayerInputs *Node
+	perLayerInputsTransposed := false
 	if m.HiddenSizePerLayerInput > 0 {
 		// Per-layer Embedding (PLE): see explanation in [Model.WithHiddenSizePerLayerInput].
 		embeddedPLE := layers.Embedding(m.Scope.In("token_embed_per_layer"), tokens, m.DType, m.VocabSizePerLayerInput, m.NumLayers*m.HiddenSizePerLayerInput)
@@ -912,6 +913,12 @@ func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, a
 		if m.PerLayerInputScale != 1 {
 			perLayerInputs = MulScalar(perLayerInputs, m.PerLayerInputScale)
 		}
+		// For prefill (seqLen != 1), transpose [B, S, NumLayers, D] -> [NumLayers, B, S, D] once
+		// so each layer extracts a contiguous axis-0 slice instead of NumLayers strided slices.
+		if perLayerInputs.Shape().Dimensions[1] != 1 {
+			perLayerInputs = TransposeAllDims(perLayerInputs, 2, 0, 1, 3)
+			perLayerInputsTransposed = true
+		}
 	}
 
 	var sharedKVs KVCacheNodes
@@ -919,14 +926,22 @@ func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, a
 		sharedKVs = make(KVCacheNodes)
 	}
 
+	passCache := &forwardPassCache{
+		ropeTables: make(map[ropeCacheKey]*pos.RoPEWithCosSin),
+	}
+
 	// Apply all layers.
 	for layerNum := range m.NumLayers {
 		layerScope := m.Scope.In("layer_%d", layerNum)
 		var perLayerInput *Node
 		if perLayerInputs != nil {
-			perLayerInput = Squeeze(Slice(perLayerInputs, AxisRange(), AxisRange(), AxisElem(layerNum), AxisRange()), 2)
+			if perLayerInputsTransposed {
+				perLayerInput = Squeeze(Slice(perLayerInputs, AxisElem(layerNum), AxisRange(), AxisRange(), AxisRange()), 0)
+			} else {
+				perLayerInput = Squeeze(Slice(perLayerInputs, AxisRange(), AxisRange(), AxisElem(layerNum), AxisRange()), 2)
+			}
 		}
-		x = m.ForwardLayer(layerScope, layerNum, x, positionNode, updatedCache, perLayerInput, sharedKVs, options)
+		x = m.forwardLayer(layerScope, layerNum, x, positionNode, updatedCache, perLayerInput, sharedKVs, passCache, options)
 		allLayers = append(allLayers, x)
 	}
 	if m.FinalNormalization != layers.NormalizationNone {
@@ -1034,6 +1049,77 @@ func (m *Model) LogitsFromEmbeddings(embeddings *Node) *Node {
 	return logits
 }
 
+type ropeCacheKey struct {
+	enc     *pos.RoPE
+	headDim int
+	dtype   dtypes.DType
+}
+
+// forwardPassCache holds graph nodes shared across layers within a single AllLayers call
+// (such as position indices and precomputed RoPE cos/sin tables) to avoid redundant ops per layer.
+type forwardPassCache struct {
+	posIndices *Node
+	ropeTables map[ropeCacheKey]*pos.RoPEWithCosSin
+}
+
+func (m *Model) applyQKEncoder(
+	layerNum int,
+	x, queryProjected, keyProjected, position *Node,
+	isShared bool,
+	passCache *forwardPassCache,
+) (*Node, *Node) {
+	posEncoder := m.posEncoder
+	if enc := m.layerPosEncoders[layerNum]; enc != nil {
+		posEncoder = enc
+	}
+	if posEncoder == nil {
+		return queryProjected, keyProjected
+	}
+
+	var posIndices *Node
+	if passCache != nil && passCache.posIndices != nil {
+		posIndices = passCache.posIndices
+	} else {
+		g := x.Graph()
+		posIndices = DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(x, 1))
+		if position != nil {
+			posIndices = Add(posIndices, ConvertDType(position, dtypes.Int32))
+		}
+		if passCache != nil {
+			passCache.posIndices = posIndices
+		}
+	}
+
+	if ropeEnc, ok := posEncoder.(*pos.RoPE); ok {
+		headDim := queryProjected.Shape().Dimensions[queryProjected.Rank()-1]
+		var precomputed *pos.RoPEWithCosSin
+		if passCache != nil {
+			key := ropeCacheKey{enc: ropeEnc, headDim: headDim, dtype: queryProjected.DType()}
+			precomputed = passCache.ropeTables[key]
+			if precomputed == nil {
+				precomputed = ropeEnc.Precompute(x.Graph(), queryProjected.DType(), headDim, queryProjected.Shape().Dimensions[1], posIndices)
+				passCache.ropeTables[key] = precomputed
+			}
+		} else {
+			precomputed = ropeEnc.Precompute(x.Graph(), queryProjected.DType(), headDim, queryProjected.Shape().Dimensions[1], posIndices)
+		}
+		queryProjected = precomputed.Encode(queryProjected, 1)
+		if !isShared {
+			keyProjected = precomputed.Encode(keyProjected, 1)
+		}
+		return queryProjected, keyProjected
+	}
+
+	if qkEncoder, ok := posEncoder.(pos.QKEncoder); ok {
+		if isShared {
+			queryProjected, _ = qkEncoder.EncodeQK(queryProjected, queryProjected, posIndices, 1)
+		} else {
+			queryProjected, keyProjected = qkEncoder.EncodeQK(queryProjected, keyProjected, posIndices, 1)
+		}
+	}
+	return queryProjected, keyProjected
+}
+
 // ForwardLayer executes a single transformer layer block depending on the configured architecture.
 //
 // - layerScope: scope must be already scoped for the layer, e.g. scope.In("layer_0")
@@ -1044,16 +1130,20 @@ func (m *Model) LogitsFromEmbeddings(embeddings *Node) *Node {
 //
 // It returns the output of the layer, shape [batchSize, seqLen, embedDim].
 func (m *Model) ForwardLayer(layerScope *model.Scope, layerNum int, x *Node, position *Node, cache KVCacheNodes, perLayerInput *Node, sharedKVs KVCacheNodes, options CallOptions) *Node {
-	if m.Architecture == ArchitectureQwen35 {
-		return m.forwardLayerQwen35(layerScope, layerNum, x, position, cache, options)
-	}
-	if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 {
-		return m.forwardLayerGemma(layerScope, layerNum, x, position, cache, perLayerInput, sharedKVs, options)
-	}
-	return m.forwardLayerStandard(layerScope, layerNum, x, position, cache, perLayerInput, sharedKVs, options)
+	return m.forwardLayer(layerScope, layerNum, x, position, cache, perLayerInput, sharedKVs, nil, options)
 }
 
-func (m *Model) forwardLayerStandard(layerScope *model.Scope, layerNum int, x *Node, position *Node, cache KVCacheNodes, perLayerInput *Node, sharedKVs KVCacheNodes, options CallOptions) *Node {
+func (m *Model) forwardLayer(layerScope *model.Scope, layerNum int, x *Node, position *Node, cache KVCacheNodes, perLayerInput *Node, sharedKVs KVCacheNodes, passCache *forwardPassCache, options CallOptions) *Node {
+	if m.Architecture == ArchitectureQwen35 {
+		return m.forwardLayerQwen35(layerScope, layerNum, x, position, cache, passCache, options)
+	}
+	if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 {
+		return m.forwardLayerGemma(layerScope, layerNum, x, position, cache, perLayerInput, sharedKVs, passCache, options)
+	}
+	return m.forwardLayerStandard(layerScope, layerNum, x, position, cache, perLayerInput, sharedKVs, passCache, options)
+}
+
+func (m *Model) forwardLayerStandard(layerScope *model.Scope, layerNum int, x *Node, position *Node, cache KVCacheNodes, perLayerInput *Node, sharedKVs KVCacheNodes, passCache *forwardPassCache, options CallOptions) *Node {
 	residual := x
 	var attn *Node
 
@@ -1102,25 +1192,8 @@ func (m *Model) forwardLayerStandard(layerScope *model.Scope, layerNum int, x *N
 		}
 	}
 
-	// Apply RoPE positional encoding if configured
-	posEncoder := m.posEncoder
-	if enc := m.layerPosEncoders[layerNum]; enc != nil {
-		posEncoder = enc
-	}
-	if posEncoder != nil {
-		if qkEncoder, ok := posEncoder.(pos.QKEncoder); ok {
-			g := x.Graph()
-			posIndices := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(x, 1))
-			if position != nil {
-				posIndices = Add(posIndices, ConvertDType(position, dtypes.Int32))
-			}
-			if isShared {
-				queryProjected, _ = qkEncoder.EncodeQK(queryProjected, queryProjected, posIndices, 1)
-			} else {
-				queryProjected, keyProjected = qkEncoder.EncodeQK(queryProjected, keyProjected, posIndices, 1)
-			}
-		}
-	}
+	// Apply RoPE positional encoding if configured (sharing precomputed cos/sin across layers).
+	queryProjected, keyProjected = m.applyQKEncoder(layerNum, x, queryProjected, keyProjected, position, isShared, passCache)
 
 	if cache == nil && !isShared && sharedKVs != nil {
 		sharedKVs[fmt.Sprintf("%d_k", layerNum)] = keyProjected
@@ -1226,7 +1299,7 @@ func (m *Model) normalize(scope *model.Scope, operand *Node, normType string) *N
 	}
 }
 
-func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node, position *Node, cache KVCacheNodes, perLayerInput *Node, sharedKVs KVCacheNodes, options CallOptions) *Node {
+func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node, position *Node, cache KVCacheNodes, perLayerInput *Node, sharedKVs KVCacheNodes, passCache *forwardPassCache, options CallOptions) *Node {
 	residual := x
 
 	// Pre-attention normalization.
@@ -1297,25 +1370,8 @@ func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node
 		}
 	}
 
-	// Apply RoPE positional encoding if configured
-	posEncoder := m.posEncoder
-	if enc := m.layerPosEncoders[layerNum]; enc != nil {
-		posEncoder = enc
-	}
-	if posEncoder != nil {
-		if qkEncoder, ok := posEncoder.(pos.QKEncoder); ok {
-			g := x.Graph()
-			posIndices := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(x, 1))
-			if position != nil {
-				posIndices = Add(posIndices, ConvertDType(position, dtypes.Int32))
-			}
-			if isShared {
-				queryProjected, _ = qkEncoder.EncodeQK(queryProjected, queryProjected, posIndices, 1)
-			} else {
-				queryProjected, keyProjected = qkEncoder.EncodeQK(queryProjected, keyProjected, posIndices, 1)
-			}
-		}
-	}
+	// Apply RoPE positional encoding if configured (sharing precomputed cos/sin across layers).
+	queryProjected, keyProjected = m.applyQKEncoder(layerNum, x, queryProjected, keyProjected, position, isShared, passCache)
 
 	if cache == nil && !isShared && sharedKVs != nil {
 		sharedKVs[fmt.Sprintf("%d_k", layerNum)] = keyProjected
@@ -1439,11 +1495,15 @@ func (m *Model) buildCachedAttention(
 		fullKey, fullValue = m.KVCache.Get(cache, attnScope.Scope())
 	}
 
-	// KVCache stores tensors in BHSD [B, kvHeads, cacheSeqLen, headDim].
-	// When kvHeads == 1, BHSD and BSHD have identical flat memory layout, so skip TransposeAllDims.
+	// KVCache stores tensors in either BSHD [B, cacheSeqLen, kvHeads, headDim] (zero-transpose)
+	// or BHSD [B, kvHeads, cacheSeqLen, headDim]. When BHSD is used with kvHeads == 1, BHSD and
+	// BSHD have identical flat memory layout, so skip TransposeAllDims.
 	var cacheSeqSpec DimensionSpec
 	var cacheSeqLen int
-	if kvHeads == 1 {
+	if m.KVCache.Layout == attention.LayoutBSHD {
+		cacheSeqSpec = DimensionSpecFor(fullKey, 1)
+		cacheSeqLen = fullKey.Shape().Dimensions[1]
+	} else if kvHeads == 1 {
 		cacheSeqSpec = DimensionSpecFor(fullKey, 2)
 		cacheSeqLen = fullKey.Shape().Dimensions[2]
 	} else {

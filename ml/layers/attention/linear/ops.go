@@ -7,6 +7,7 @@ import (
 	"github.com/gomlx/compute/shapes"
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/ml/layers/activation"
+	"github.com/gomlx/gomlx/core/tensors/images"
 )
 
 // CausalDepthwiseConv1D computes a causal depthwise 1D convolution on channels-last input x
@@ -69,46 +70,19 @@ func CausalDepthwiseConv1D(x, convState, weightKC *Node, kernelSize int, returnS
 		return ExpandDims(ConvertDType(acc, origDType), 1), newConvState
 	}
 
-	// General path (static S > 1 or dynamic S): sum K shifted taps directly.
-	var flatPadded, transposedPadded *Node
-	var baseSeqIdx *Node
+	// General path (static S > 1 or dynamic S): execute as a single 1D depthwise ConvGeneral
+	// over padded [B, padLen+S, C] with kernel [K, 1, C] and ChannelGroupCount=C.
+	// This avoids materializing K shifted tap copies and intermediate Mul/Add buffers.
+	paddedW := ConvertDType(padded, workDType)
+	kernel := Reshape(ConvertDType(weightKC, workDType), kernelSize, 1, convDim)
+	convOut := Convolve(paddedW, kernel).
+		ChannelsAxis(images.ChannelsLast).
+		ChannelGroupCount(convDim).
+		Done()
 	if seqDim == shapes.DynamicDim {
-		baseSeqIdx = DynamicIota(g, dtypes.Int32, 0, seqSpec)
-		if batchDim == 1 {
-			flatPadded = DynamicReshape(padded, DimensionSpecFor(padded, 1), StaticDim(convDim))
-		} else {
-			transposedPadded = Transpose(padded, 0, 1) // [padLen+S, B, C]
-		}
+		convOut = DynamicReshape(convOut, batchSpec, seqSpec, StaticDim(convDim))
 	}
-
-	var acc *Node
-	for k := range kernelSize {
-		var shifted *Node
-		if k == kernelSize-1 {
-			shifted = x
-		} else if seqDim != shapes.DynamicDim {
-			shifted = Slice(padded, AxisRange(), AxisRange(k, k+seqDim), AxisRange())
-		} else {
-			idx := baseSeqIdx
-			if k > 0 {
-				idx = AddScalar(baseSeqIdx, k)
-			}
-			idx2D := ExpandDims(idx, -1) // [S, 1]
-			if batchDim == 1 {
-				shifted = ExpandDims(Gather(flatPadded, idx2D), 0)
-			} else {
-				shifted = Transpose(Gather(transposedPadded, idx2D), 0, 1)
-			}
-		}
-		wk := Reshape(Slice(weightKC, AxisElem(k), AxisRange()), 1, 1, convDim)
-		term := Mul(ConvertDType(shifted, workDType), ConvertDType(wk, workDType))
-		if acc == nil {
-			acc = term
-		} else {
-			acc = Add(acc, term)
-		}
-	}
-	return ConvertDType(acc, origDType), newConvState
+	return ConvertDType(convOut, origDType), newConvState
 }
 
 // RMSNormGated applies one-centered RMS normalization along the last axis of x followed by
