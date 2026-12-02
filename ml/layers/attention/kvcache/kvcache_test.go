@@ -272,3 +272,82 @@ func TestKVCacheUpdateAndMask(t *testing.T) {
 	expectedMask := []bool{true, true, true, false, false, true, true, true}
 	assert.Equal(t, expectedMask, maskVal2[0][0])
 }
+
+// TestKVCacheBSHD tests LayoutBSHD tensor initialization, padding, updates (prefill, single-token, and wrap),
+// and attention mask building.
+func TestKVCacheBSHD(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+	store := model.NewStore()
+
+	k := NewKVCache().
+		WithLayout(attention.LayoutBSHD).
+		WithSinkPositions(2).
+		WithMaxSeqLenPerLayerType([]int{8, 8}).
+		WithMinSeqLenPerLayerType([]int{4, 4}).
+		WithOrderedScopes([]string{"/layer_0"})
+
+	batchSize := 1
+	numKVHeads := 2
+	headDim := 2
+	dtype := dtypes.Float32
+
+	// Initialize at seqLen=2 -> min=4 -> shape [1, 4, 2, 2].
+	kv := k.InitializeTensors(batchSize, numKVHeads, headDim, dtype, 2)
+	assert.Equal(t, []int{1, 4, 2, 2}, kv["/layer_0"+KeySuffix].Shape().Dimensions)
+
+	// No-op PadTensors returns the same map without re-allocating.
+	sameKV, err := k.PadTensors(kv, 4)
+	assert.NoError(t, err)
+	assert.Equal(t, kv["/layer_0"+KeySuffix], sameKV["/layer_0"+KeySuffix])
+
+	// Pad to 8 -> shape [1, 8, 2, 2].
+	padded, err := k.PadTensors(kv, 6)
+	assert.NoError(t, err)
+	assert.Equal(t, []int{1, 8, 2, 2}, padded["/layer_0"+KeySuffix].Shape().Dimensions)
+	tK := padded["/layer_0"+KeySuffix]
+	tV := padded["/layer_0"+ValueSuffix]
+
+	exec := model.MustNewExec(backend, store, func(testScope *model.Scope, prevK, prevV, nextK, nextV, position *Node) (*Node, *Node) {
+		cache := KVCacheNodes{
+			"/layer_0" + KeySuffix:   prevK,
+			"/layer_0" + ValueSuffix: prevV,
+		}
+		k.Update(testScope.Store().Scope("/layer_0"), cache, nextK, nextV, position)
+		updatedK, updatedV := k.Get(cache, "/layer_0")
+		return updatedK, updatedV
+	})
+
+	// Step 1: Prefill 3 tokens at position 0 (BSHD [1, 3, 2, 2]).
+	nextK1 := tensors.FromValue([][][][]float32{{
+		{{1, 1}, {11, 11}},
+		{{2, 2}, {22, 22}},
+		{{3, 3}, {33, 33}},
+	}})
+	nextV1 := nextK1
+	res := exec.MustCall(tK, tV, nextK1, nextV1, tensors.FromValue(int32(0)))
+	tK, tV = res[0], res[1]
+	valK := tK.Value().([][][][]float32)
+	assert.InDelta(t, 1.0, valK[0][0][0][0], 1e-5)
+	assert.InDelta(t, 11.0, valK[0][0][1][0], 1e-5)
+	assert.InDelta(t, 3.0, valK[0][2][0][0], 1e-5)
+	assert.InDelta(t, 33.0, valK[0][2][1][0], 1e-5)
+
+	// Step 2: Single-token decode at position 8 (wraps with sink=2 -> slot 2).
+	nextK2 := tensors.FromValue([][][][]float32{{{{9, 9}, {99, 99}}}})
+	res = exec.MustCall(tK, tV, nextK2, nextK2, tensors.FromValue(int32(8)))
+	tK, tV = res[0], res[1]
+	valK = tK.Value().([][][][]float32)
+	assert.InDelta(t, 1.0, valK[0][0][0][0], 1e-5)   // sink 0 preserved
+	assert.InDelta(t, 2.0, valK[0][1][0][0], 1e-5)   // sink 1 preserved
+	assert.InDelta(t, 9.0, valK[0][2][0][0], 1e-5)   // slot 2 overwritten
+	assert.InDelta(t, 99.0, valK[0][2][1][0], 1e-5)  // head 1 at slot 2
+
+	// Step 3: BuildAttentionMask on BSHD cache.
+	execMask := model.MustNewExec(backend, store, func(testScope *model.Scope, keyCacheNode, queryNode, positionNode *Node) *Node {
+		cache := KVCacheNodes{"/layer_0" + KeySuffix: keyCacheNode}
+		return k.BuildAttentionMask(testScope.Store().Scope("/layer_0"), cache, queryNode, positionNode, true, 4)
+	})
+	query := tensors.FromShape(shapes.Make(dtypes.Float32, 1, 1, 2))
+	mask := execMask.MustCall(tK, query, tensors.FromValue(int32(8)))[0].Value().([][][]bool)
+	assert.Equal(t, []bool{true, true, true, false, false, true, true, true}, mask[0][0])
+}

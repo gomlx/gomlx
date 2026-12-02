@@ -274,10 +274,10 @@ func TestTransformerVariants(t *testing.T) {
 		updatedCacheTensors := m.KVCache.DeserializeTensors(results[1:])
 		assert.Equal(t, 2*len(m.KVCache.OrderedScopes), len(results)-1)
 
-		// Verify shapes of updated cache
+		// Verify shapes of updated cache (BSHD: [batch, cacheSeqLen, numKVHeads, headDim])
 		for _, scopePath := range m.KVCache.OrderedScopes {
 			kTensor := updatedCacheTensors[scopePath+kvcache.KeySuffix]
-			assert.Equal(t, []int{2, 4, 32, 16}, kTensor.Shape().Dimensions) // padded from 5 to 32
+			assert.Equal(t, []int{2, 32, 4, 16}, kTensor.Shape().Dimensions) // padded from 5 to 32
 		}
 	})
 

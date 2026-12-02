@@ -9,7 +9,6 @@ import (
 	"github.com/gomlx/gomlx/ml/layers/activation"
 	"github.com/gomlx/gomlx/ml/layers/attention"
 	"github.com/gomlx/gomlx/ml/layers/attention/linear"
-	"github.com/gomlx/gomlx/ml/layers/attention/pos"
 	"github.com/gomlx/gomlx/ml/layers/norm"
 	"github.com/gomlx/gomlx/ml/model"
 )
@@ -24,6 +23,7 @@ func (m *Model) forwardLayerQwen35(
 	x *Node,
 	position *Node,
 	cache KVCacheNodes,
+	passCache *forwardPassCache,
 	options CallOptions,
 ) *Node {
 	residual := x
@@ -34,7 +34,7 @@ func (m *Model) forwardLayerQwen35(
 	if layerType == LinearLayer {
 		mixed = m.forwardGatedDeltaNet(layerScope.In("linear_attn"), x, cache, options)
 	} else {
-		mixed = m.forwardQwen35SelfAttention(layerScope.In("self_attn"), layerNum, x, position, cache, layerType, options)
+		mixed = m.forwardQwen35SelfAttention(layerScope.In("self_attn"), layerNum, x, position, cache, passCache, layerType, options)
 	}
 
 	x = Add(residual, mixed)
@@ -62,6 +62,7 @@ func (m *Model) forwardQwen35SelfAttention(
 	x *Node,
 	position *Node,
 	cache KVCacheNodes,
+	passCache *forwardPassCache,
 	layerType LayerType,
 	options CallOptions,
 ) *Node {
@@ -108,21 +109,8 @@ func (m *Model) forwardQwen35SelfAttention(
 	queryProjected = qNormBuilder.Done()
 	keyProjected = kNormBuilder.Done()
 
-	// Partial/full RoPE positional encoding.
-	posEncoder := m.posEncoder
-	if enc := m.layerPosEncoders[layerNum]; enc != nil {
-		posEncoder = enc
-	}
-	if posEncoder != nil {
-		if qkEncoder, ok := posEncoder.(pos.QKEncoder); ok {
-			g := x.Graph()
-			posIndices := DynamicIota(g, dtypes.Int32, 0, seqSpec)
-			if position != nil {
-				posIndices = Add(posIndices, ConvertDType(position, dtypes.Int32))
-			}
-			queryProjected, keyProjected = qkEncoder.EncodeQK(queryProjected, keyProjected, posIndices, 1)
-		}
-	}
+	// Partial/full RoPE positional encoding (sharing precomputed cos/sin across layers).
+	queryProjected, keyProjected = m.applyQKEncoder(layerNum, x, queryProjected, keyProjected, position, false, passCache)
 
 	if cache != nil {
 		return m.buildCachedAttention(selfAttnScope, x, queryProjected, keyProjected, valueProjected, outputGate, position, cache, false, "", layerType, kvHeads, headDim, options)

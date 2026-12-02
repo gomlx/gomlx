@@ -18,6 +18,7 @@ package pos
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
@@ -205,14 +206,38 @@ func (r *RoPE) EncodeQK(q, k *Node, positionIndices *Node, seqAxis int) (*Node, 
 	return qRot, kRot
 }
 
+// Precompute computes the rotary cos and sin tables once for the given sequence of positions
+// and returns a RoPEWithCosSin encoder that can be reused across all layers sharing the same
+// RoPE configuration, dtype, and head dimension (avoiding redundant Cos/Sin graph ops per layer).
+func (r *RoPE) Precompute(g *Graph, dtype dtypes.DType, headDim, seqLen int, positionIndices *Node) *RoPEWithCosSin {
+	if r.LinearScalingFactor > 0 && r.LinearScalingFactor != 1.0 {
+		positionIndices = DivScalar(positionIndices, r.LinearScalingFactor)
+	}
+	dimEnd := r.DimEnd
+	if dimEnd == -1 {
+		dimEnd = headDim
+	}
+	rotaryDim := dimEnd - r.DimStart
+	partialFactor := 0.0
+	if r.DimStart == 0 && r.DimEnd == -1 {
+		partialFactor = r.PartialRotaryFactor
+	}
+	cosTable, sinTable := computeRoPECosSin(g, dtype, rotaryDim, seqLen, positionIndices, r.BaseFreq, r.FrequencyDivisor, partialFactor)
+	return NewRoPEWithCosSin(cosTable, sinTable).
+		WithInterleaved(r.Interleaved).
+		WithDimStart(r.DimStart)
+}
+
 // RoPEWithCosSin implements the Encoder interface using pre-computed cos and sin tensors.
 // This is useful for ONNX inference where cos/sin are provided as cached inputs rather than
-// being computed from a base frequency and position indices.
+// being computed from a base frequency and position indices, and for sharing precomputed
+// cos/sin tables across transformer layers.
 //
-// Use NewRoPEWithCosSin to create an instance.
+// Use NewRoPEWithCosSin or [RoPE.Precompute] to create an instance.
 type RoPEWithCosSin struct {
 	cos, sin    *Node
 	interleaved bool
+	dimStart    int
 }
 
 // NewRoPEWithCosSin creates a RoPE encoder using pre-computed cos and sin tensors.
@@ -242,7 +267,7 @@ func NewRoPEWithCosSin(cos, sin *Node) *RoPEWithCosSin {
 
 // Name implements the Encoder interface.
 func (r *RoPEWithCosSin) Name() string {
-	return fmt.Sprintf("RoPEWithCosSin(interleaved=%t)", r.interleaved)
+	return fmt.Sprintf("RoPEWithCosSin(interleaved=%t, dimStart=%d)", r.interleaved, r.dimStart)
 }
 
 // WithInterleaved sets whether rotation pairs are at interleaved indices.
@@ -255,11 +280,17 @@ func (r *RoPEWithCosSin) WithInterleaved(interleaved bool) *RoPEWithCosSin {
 	return r
 }
 
+// WithDimStart sets the starting feature index for partial RoPE (default 0).
+func (r *RoPEWithCosSin) WithDimStart(dimStart int) *RoPEWithCosSin {
+	r.dimStart = dimStart
+	return r
+}
+
 // Encode applies rotary position embeddings to a single tensor (as opposed to the usual EncodeQK).
 //
 // It's not part of the Encoder interface, but it's provided to direct RoPE implementation.
 func (r *RoPEWithCosSin) Encode(x *Node, seqAxis int) *Node {
-	return applyWithCosSin(x, r.cos, r.sin, seqAxis, r.interleaved)
+	return applyWithCosSin(x, r.cos, r.sin, seqAxis, r.interleaved, r.dimStart)
 }
 
 // applyWithCosSin applies rotary position embeddings using pre-computed cos and sin tensors.
@@ -277,7 +308,7 @@ func (r *RoPEWithCosSin) Encode(x *Node, seqAxis int) *Node {
 //   - Tensor with rotary embeddings applied, same shape as x.
 //     If cos/sin cover fewer dimensions than x's last axis (partial rotation),
 //     the remaining dimensions are passed through unchanged.
-func applyWithCosSin(x, cos, sin *Node, seqAxis int, interleaved bool) *Node {
+func applyWithCosSin(x, cos, sin *Node, seqAxis int, interleaved bool, dimStart int) *Node {
 	canonicalSeqAxis := graph.MustAdjustAxis(seqAxis, x)
 	if cos.Rank() != 2 && cos.Rank() != canonicalSeqAxis+2 && cos.Rank() != x.Rank() {
 		if cos.Rank() < canonicalSeqAxis+2 {
@@ -292,6 +323,7 @@ func applyWithCosSin(x, cos, sin *Node, seqAxis int, interleaved bool) *Node {
 	return nn.RoPE(x, cos, sin, nn.RoPEConfig{
 		SeqAxis:     canonicalSeqAxis,
 		Interleaved: interleaved,
+		DimStart:    dimStart,
 	})
 }
 
@@ -316,7 +348,8 @@ func computeRoPECosSin(g *Graph, dtype dtypes.DType, rotaryDim, seqLen int, posi
 		Panicf("RoPE positionIndices last dimension must match seq_len=%d, got shape %s", seqLen, positions.Shape())
 	}
 
-	// freq_i = 1 / (baseFreq^(2i/denomDim)) for i in [0, rotaryPairs).
+	// Precompute freq_i = 1 / (baseFreq^(2i/denomDim)) for i in [0, rotaryPairs) as a constant
+	// tensor [1, halfDim], avoiding per-step Iota/Pow/Reciprocal/Pad graph ops.
 	// For proportional partial RoPE (partialRotaryFactor in (0, 1)), remaining pairs [rotaryPairs, halfDim)
 	// get frequency 0 so cos=1, sin=0 (identity) while preserving full-headDim split-half pairing.
 	halfDim := rotaryDim / 2
@@ -324,24 +357,30 @@ func computeRoPECosSin(g *Graph, dtype dtypes.DType, rotaryDim, seqLen int, posi
 	if partialRotaryFactor > 0 && partialRotaryFactor < 1.0 {
 		rotaryPairs = max(1, int(float64(halfDim)*partialRotaryFactor))
 	}
-	dimIndices := Iota(g, shapes.Make(calcDType, rotaryPairs), 0)
-
 	denomDim := rotaryDim
 	if frequencyDivisor > 0 {
 		denomDim = frequencyDivisor
 	}
-	dimIndices = MulScalar(dimIndices, 2.0/float64(denomDim))
 
-	baseFreqTensor := Const(g, []float64{baseFreq})
-	baseFreqTensor = ConvertDType(baseFreqTensor, calcDType)
-	freqs := Pow(baseFreqTensor, dimIndices)
-	freqs = Reciprocal(freqs)
-	if rotaryPairs < halfDim {
-		freqs = Pad(freqs, ScalarZero(g, calcDType), PadAxis{End: halfDim - rotaryPairs})
+	var freqs *Node
+	if calcDType == dtypes.Float64 {
+		invFreq := make([]float64, halfDim)
+		for i := range rotaryPairs {
+			invFreq[i] = 1.0 / math.Pow(baseFreq, 2.0*float64(i)/float64(denomDim))
+		}
+		freqs = Const(g, [][]float64{invFreq})
+	} else {
+		invFreq := make([]float32, halfDim)
+		for i := range rotaryPairs {
+			invFreq[i] = float32(1.0 / math.Pow(baseFreq, 2.0*float64(i)/float64(denomDim)))
+		}
+		freqs = Const(g, [][]float32{invFreq})
+		if calcDType != dtypes.Float32 {
+			freqs = ConvertDType(freqs, calcDType)
+		}
 	}
 
 	positions = ExpandDims(positions, -1) // [..., seqLen, 1]
-	freqs = ExpandDims(freqs, 0)          // [1, rotaryDim/2]
 	angles := Mul(positions, freqs)       // [..., seqLen, rotaryDim/2]
 
 	return Cos(angles), Sin(angles)
