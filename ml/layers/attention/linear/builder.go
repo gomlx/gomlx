@@ -387,15 +387,19 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 		}
 	}
 
+	quantMatmuls := model.GetParamOr(b.scope, layers.ParamQuantizedMatmul, false)
 	coreOut, finalState := Core(query, key, value, CoreOptions{
-		LogDecay:     logDecay,
-		Beta:         betaNode,
-		InitialState: b.recurrentState,
-		UseQKL2Norm:  b.useQKL2Norm,
-		QueryScale:   b.queryScale,
-		ChunkSize:    b.chunkSize,
-		UnrollChunks: unroll,
-		TiledKVHeads: b.tiledKVHeads,
+		LogDecay:          logDecay,
+		Beta:              betaNode,
+		InitialState:      b.recurrentState,
+		UseQKL2Norm:       b.useQKL2Norm,
+		QueryScale:        b.queryScale,
+		ChunkSize:         b.chunkSize,
+		UnrollChunks:      unroll,
+		TiledKVHeads:      b.tiledKVHeads,
+		SkipFinalState:    !b.returnState,
+		SkipDecomposedVJP: !b.scope.IsTraining(g),
+		QuantizedMatmuls:  quantMatmuls,
 	})
 
 	if b.returnState {

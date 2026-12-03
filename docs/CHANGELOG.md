@@ -1,6 +1,10 @@
 ## Unreleased
 
 - 2026-12-03:
+  - `core/graph`, `internal/graphimpl`, `internal/graphbridge`, `ml/nn`, `ml/layers/attention/linear`:
+    - Added `NodeTypeFusedLinearAttention` / `BackendFusedLinearAttention` (`internal/cmd/graph_generator`, `internal/graphimpl/fused_ops.go`, `internal/graphbridge/bridge.go`) supporting `compute.FusedLinearAttentionConfig` (optional `LogDecay`, `Beta`, `InitialState`, `ReturnFinalState`, `QuantizedMatmuls`, GVA interleaved/tiled, and dynamic shapes).
+    - Added stateless `nn.LinearAttention(query, key, value, axesLayout, configs ...*nn.LinearAttentionConfig)` (`ml/nn/linear_attention.go`, `ml/nn/linear_attention_test.go`) supporting both `BSHD` and `BHSD` layouts, dispatching to `graphbridge.FusedLinearAttention` via `FusedOpCallerMulti` when the backend supports `OpTypeFusedLinearAttention` and falling back seamlessly to the decomposed chunkwise parallel scan otherwise.
+    - Updated `linear.Core` and `linear.Builder` (`ml/layers/attention/linear/{core,builder}.go`) to delegate to `nn.LinearAttention`, adding `CoreOptions.{SkipFinalState,SkipDecomposedVJP,QuantizedMatmuls}` (populated automatically from `!b.returnState`, `!b.scope.IsTraining(g)`, and `layers.ParamQuantizedMatmul`), while preserving automatic decomposed fallback for training/autodiff and backends without `OpTypeFusedLinearAttention`.
   - `ml/layers/attention/linear`, `ml/zoo/transformer`:
     - Added tiled Grouped Value Attention (GVA) head repetition (`linear.RepeatTileHeads`, `CoreOptions.TiledKVHeads`, `Builder.WithTiledKVHeads`, and `transformer.Model.WithLinearTiledKVHeads`) to match llama.cpp / GGUF Qwen3.5 Gated DeltaNet's `[repeat, numKHeads]` V-head layout without dequantizing compressed weights.
     - Updated `linear.Builder` to reuse preloaded float SSM parameters (`A_log`, `dt_bias`, `conv1d_weight`, `norm/weight`) across float dtypes (e.g., `Float32` parameters in `Float16`/`BFloat16` GGUF checkpoints).

@@ -675,3 +675,150 @@ func FusedOpCallerMulti(fused, decomposed func() []*NodeImpl, useDecomposedAlter
 	}
 	return outputs, true
 }
+
+// LinearAttentionConfig mirrors compute.FusedLinearAttentionConfig using *NodeImpl
+// for optional tensor inputs so graph dependencies and cloning are tracked properly.
+type LinearAttentionConfig struct {
+	LogDecay         *NodeImpl
+	Beta             *NodeImpl
+	InitialState     *NodeImpl
+	UseQKL2Norm      bool
+	QueryScale       float64
+	TiledKVHeads     bool
+	ReturnFinalState bool
+	QuantizedMatmuls bool
+}
+
+// NodeInputsFusedLinearAttention holds the inputs for compute.FusedLinearAttention.
+type NodeInputsFusedLinearAttention struct {
+	Query      *NodeImpl
+	Key        *NodeImpl
+	Value      *NodeImpl
+	AxesLayout compute.AttentionAxesLayout
+	Options    *LinearAttentionConfig
+}
+
+func (ni *NodeInputsFusedLinearAttention) Type() NodeType { return NodeTypeFusedLinearAttention }
+
+func (ni *NodeInputsFusedLinearAttention) String() string {
+	var logDecay, beta, initState *NodeImpl
+	var useNorm, tiled, retState, quantMatmuls bool
+	var qScale float64
+	if ni.Options != nil {
+		logDecay = ni.Options.LogDecay
+		beta = ni.Options.Beta
+		initState = ni.Options.InitialState
+		useNorm = ni.Options.UseQKL2Norm
+		qScale = ni.Options.QueryScale
+		tiled = ni.Options.TiledKVHeads
+		retState = ni.Options.ReturnFinalState
+		quantMatmuls = ni.Options.QuantizedMatmuls
+	}
+	return fmt.Sprintf("%s(q=[#%d], k=[#%d], v=[#%d], layout=%v, logDecay=%s, beta=%s, initState=%s, l2norm=%v, scale=%g, tiled=%v, retState=%v, quant=%v)",
+		ni.Type(), ni.Query.Id(), ni.Key.Id(), ni.Value.Id(), ni.AxesLayout,
+		strNillableNode(logDecay), strNillableNode(beta), strNillableNode(initState),
+		useNorm, qScale, tiled, retState, quantMatmuls,
+	)
+}
+
+func (ni *NodeInputsFusedLinearAttention) CloneWithInputs(_ *NodeImpl, newInputs ...*NodeImpl) *NodeImpl {
+	idx := 0
+	newQ := newInputs[idx]
+	idx++
+	newK := newInputs[idx]
+	idx++
+	newV := newInputs[idx]
+	idx++
+	var newOpts *LinearAttentionConfig
+	if ni.Options != nil {
+		cp := *ni.Options
+		if cp.LogDecay != nil {
+			cp.LogDecay = newInputs[idx]
+			idx++
+		}
+		if cp.Beta != nil {
+			cp.Beta = newInputs[idx]
+			idx++
+		}
+		if cp.InitialState != nil {
+			cp.InitialState = newInputs[idx]
+			idx++
+		}
+		newOpts = &cp
+	}
+	r0, _ := BackendFusedLinearAttention(newQ, newK, newV, ni.AxesLayout, newOpts)
+	if r0.Type() == NodeTypeSplitNode {
+		return r0.inputNodes[0]
+	}
+	return r0
+}
+
+// BackendFusedLinearAttention calls the backend's FusedLinearAttention operation.
+func BackendFusedLinearAttention(
+	query, key, value *NodeImpl,
+	axesLayout compute.AttentionAxesLayout,
+	options *LinearAttentionConfig,
+) (output, finalState *NodeImpl) {
+	inputNodes := []*NodeImpl{query, key, value}
+	var backendOpts *compute.FusedLinearAttentionConfig
+	var clonedOpts *LinearAttentionConfig
+	if options != nil {
+		cp := *options
+		clonedOpts = &cp
+		backendOpts = &compute.FusedLinearAttentionConfig{
+			UseQKL2Norm:      cp.UseQKL2Norm,
+			QueryScale:       cp.QueryScale,
+			TiledKVHeads:     cp.TiledKVHeads,
+			ReturnFinalState: cp.ReturnFinalState,
+			QuantizedMatmuls: cp.QuantizedMatmuls,
+		}
+		if cp.LogDecay != nil {
+			inputNodes = append(inputNodes, cp.LogDecay)
+			backendOpts.LogDecay = cp.LogDecay.outputOps[0]
+		}
+		if cp.Beta != nil {
+			inputNodes = append(inputNodes, cp.Beta)
+			backendOpts.Beta = cp.Beta.outputOps[0]
+		}
+		if cp.InitialState != nil {
+			inputNodes = append(inputNodes, cp.InitialState)
+			backendOpts.InitialState = cp.InitialState.outputOps[0]
+		}
+	}
+	g := ValidateBuildingGraphFromInputs(inputNodes...)
+	inputs := &NodeInputsFusedLinearAttention{
+		Query:      query,
+		Key:        key,
+		Value:      value,
+		AxesLayout: axesLayout,
+		Options:    clonedOpts,
+	}
+
+	vOut, vState, err := g.currentFunc.backendFunc.FusedLinearAttention(
+		query.outputOps[0], key.outputOps[0], value.outputOps[0], axesLayout, backendOpts)
+	if err != nil {
+		panic(err)
+	}
+
+	outputOps := []compute.Value{vOut}
+	outputShapes := []shapes.Shape{mustNoError(g.builder.OpShape(vOut))}
+	returnState := options != nil && options.ReturnFinalState && vState != nil
+	if returnState {
+		outputOps = append(outputOps, vState)
+		outputShapes = append(outputShapes, mustNoError(g.builder.OpShape(vState)))
+	}
+
+	node := &NodeImpl{
+		outputOps:    outputOps,
+		outputShapes: outputShapes,
+		graph:        g,
+		inputs:       inputs,
+		inputNodes:   inputNodes,
+	}
+	g.registerNode(node)
+	if returnState {
+		splitNodes := SplitNode(node)
+		return splitNodes[0], splitNodes[1]
+	}
+	return node, nil
+}

@@ -266,6 +266,38 @@ func FusedScaledDotProductAttention(query, key, value *graph.Node, axesLayout co
 	return Node(out), Nodes(states)
 }
 
+// LinearAttentionConfig mirrors compute.FusedLinearAttentionConfig using *graph.Node
+// for optional graph tensor inputs (LogDecay, Beta, InitialState).
+type LinearAttentionConfig struct {
+	LogDecay         *graph.Node
+	Beta             *graph.Node
+	InitialState     *graph.Node
+	UseQKL2Norm      bool
+	QueryScale       float64
+	TiledKVHeads     bool
+	ReturnFinalState bool
+	QuantizedMatmuls bool
+}
+
+// FusedLinearAttention invokes BackendFusedLinearAttention on the underlying GraphImpl.
+func FusedLinearAttention(query, key, value *graph.Node, axesLayout compute.AttentionAxesLayout, options *LinearAttentionConfig) (output, finalState *graph.Node) {
+	var implCfg *graphimpl.LinearAttentionConfig
+	if options != nil {
+		implCfg = &graphimpl.LinearAttentionConfig{
+			LogDecay:         NodeImpl(options.LogDecay),
+			Beta:             NodeImpl(options.Beta),
+			InitialState:     NodeImpl(options.InitialState),
+			UseQKL2Norm:      options.UseQKL2Norm,
+			QueryScale:       options.QueryScale,
+			TiledKVHeads:     options.TiledKVHeads,
+			ReturnFinalState: options.ReturnFinalState,
+			QuantizedMatmuls: options.QuantizedMatmuls,
+		}
+	}
+	out, st := graphimpl.BackendFusedLinearAttention(NodeImpl(query), NodeImpl(key), NodeImpl(value), axesLayout, implCfg)
+	return Node(out), Node(st)
+}
+
 // Executable returns the compiled compute.Executable of a compiled Graph.
 func Executable(g *graph.Graph) compute.Executable {
 	return GraphImpl(g).Executable()

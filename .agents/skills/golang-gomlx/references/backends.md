@@ -52,7 +52,7 @@ func main() {
 
 ## 3. Go Backend (`github.com/gomlx/compute/gobackend`, `"go"`)
 
-Pure Go implementation with zero CGo dependencies (compiles everywhere, including `GOOS=js GOARCH=wasm`). On Go 1.27+ with `GOEXPERIMENT=simd`, it uses AVX2, AVX-512 (including `AVX512_BF16` and `VNNI`), and ARM64 NEON / Apple SME2 kernels, plus fused ops (`FusedDense`, `FusedQuantizedDense` for `QuantLinear`/`QuantNF4`/`QuantGGML`, `FusedScaledDotProductAttention`, `FusedLayerNorm`, `FusedRoPE`, `QuantizedGather`, `FusedTopK`) and `SharedConstants`.
+Pure Go implementation with zero CGo dependencies (compiles everywhere, including `GOOS=js GOARCH=wasm`). On Go 1.27+ with `GOEXPERIMENT=simd`, it uses AVX2, AVX-512 (including `AVX512_BF16` and `VNNI`), and ARM64 NEON / Apple SME2 kernels, plus fused ops (`FusedDense`, `FusedQuantizedDense` for `QuantLinear`/`QuantNF4`/`QuantGGML`, `FusedScaledDotProductAttention`, `FusedLinearAttention`, `FusedLayerNorm`, `FusedRoPE`, `QuantizedGather`, `FusedTopK`) and `SharedConstants`.
 
 ### Configuration Options (`GOMLX_BACKEND="go:<opt1>,<opt2>"`)
 
@@ -191,7 +191,7 @@ go get -u github.com/gomlx/compute-cuda
   - Searches `GOMLX_CUDA_LIB_DIR` (explicit override, checked first), OS dynamic linker (`LD_LIBRARY_PATH` / `/etc/ld.so.cache` on Linux, `PATH` / `System32` on Windows), `CUDA_PATH` / `CUDA_HOME` / `CUDA_ROOT` (plus `CONDA_PREFIX` / `VIRTUAL_ENV` for cuBLAS), and standard/versioned CUDA dirs (`/usr/local/cuda/lib64`, `/usr/local/cuda-*/lib64` newest-first, `/usr/lib/wsl/lib`, `/usr/lib/x86_64-linux-gnu`).
   - Respects `CUDA_VISIBLE_DEVICES` and surfaces all searched variables/directories and visible devices on error.
 - **Capabilities & characteristics**:
-  - `DynamicShapesNative` (`DynamicDimDType: Int64`), full `StandardOps`, functions/closures (`Call`/`If`/`While`/`Sort`), full `FusedOps` (all 12 activations/VJP incl. `SwiGLU`, `FusedSoftmax`, `FusedLayerNorm`/VJP, `FusedRoPE`, `FusedDense`/VJP, `FusedAttentionQKVProjection`, FlashAttention-style online-softmax `FusedScaledDotProductAttention`, `FusedTopK`, `QuantizedGather`, and `FusedQuantizedDense`/VJP across `QuantLinear`/`QuantNF4`/all 12 `QuantGGML` formats with GPU dequant + cuBLAS Tensor Core prefill for `M >= 16`).
+  - `DynamicShapesNative` (`DynamicDimDType: Int64`), full `StandardOps`, functions/closures (`Call`/`If`/`While`/`Sort`), full `FusedOps` (all 12 activations/VJP incl. `SwiGLU`, `FusedSoftmax`, `FusedLayerNorm`/VJP, `FusedRoPE`, `FusedDense`/VJP, `FusedAttentionQKVProjection`, FlashAttention-style online-softmax `FusedScaledDotProductAttention`, register-resident `FusedLinearAttention` (all 6 variants incl. Gated DeltaNet), `FusedTopK`, `QuantizedGather`, and `FusedQuantizedDense`/VJP across `QuantLinear`/`QuantNF4`/all 12 `QuantGGML` formats with GPU dequant + cuBLAS Tensor Core prefill for `M >= 16`).
   - Uses CUDA 11.2+ stream-ordered VRAM pools (`cuMemAllocAsync`/`cuMemFreeAsync`), ref-counted zero-copy views (`Reshape`, `Bitcast`, `Identity`, contiguous `Transpose`/`BroadcastInDim`/`Slice`), and in-place donated-buffer reuse.
 - **Limitations**: `FFT` returns `compute.ErrNotImplemented`; `HasSharedBuffers()` is `false`; native sub-byte dtypes (`Int2`/`Uint2`/`Int4`/`Uint4`) are supported via `Quantization.PackedDType` on `Uint8` tensors rather than standalone `DTypes`.
 

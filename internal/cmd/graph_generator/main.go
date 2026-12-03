@@ -60,6 +60,7 @@ var (
 		"FusedActivation", "FusedActivationVJP", "FusedDense", "FusedDenseVJP",
 		"FusedLayerNorm", "FusedLayerNormVJP", "FusedSoftmax",
 		"FusedScaledDotProductAttention", "FusedScaledDotProductAttentionVJP",
+		"FusedLinearAttention",
 		"FusedAttentionQKVProjection", "FusedRoPE", "FusedTopK",
 		"FusedQuantizedDense", "FusedQuantizedDenseVJP", "QuantizedGather",
 
@@ -75,7 +76,7 @@ var (
 	// methodsNotGenerated get a NodeType but no auto-generated wrapper
 	// (hand-written implementations).
 	methodsNotGenerated = sets.MakeWith(
-		"Constant", "Parameter", "FusedQuantizedDense", "FusedQuantizedDenseVJP", "QuantizedGather", "FusedDenseVJP", "FusedLayerNormVJP")
+		"Constant", "Parameter", "FusedQuantizedDense", "FusedQuantizedDenseVJP", "QuantizedGather", "FusedDenseVJP", "FusedLayerNormVJP", "FusedLinearAttention")
 
 	// nillableParams lists Value parameters that can be nil (passed as *Node).
 	// Key format: "MethodName.paramName"
