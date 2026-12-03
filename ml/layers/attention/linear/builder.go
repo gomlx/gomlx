@@ -63,6 +63,7 @@ type Builder struct {
 	returnState     bool
 	attentionMask   *Node
 	seqLen          *Node
+	tiledKVHeads    bool
 }
 
 // New creates a Builder configured by default for Gated DeltaNet (scalar decay gate, delta rule,
@@ -271,6 +272,14 @@ func (b *Builder) WithSeqLen(seqLen *Node) *Builder {
 	return b
 }
 
+// WithTiledKVHeads configures how Q and K heads are repeated to match numVHeads when numVHeads > numKHeads.
+// False (default) uses interleaved repetition (HuggingFace / FLA: [k0, k0, k1, k1, ...]);
+// true uses tiled repetition (llama.cpp / GGUF: [k0, k1, ..., k0, k1, ...]).
+func (b *Builder) WithTiledKVHeads(tiled bool) *Builder {
+	b.tiledKVHeads = tiled
+	return b
+}
+
 // Done builds the layer graph and returns the output tensor shaped [B, S, outputDim].
 func (b *Builder) Done() *Node {
 	out, _, _ := b.DoneWithState()
@@ -319,8 +328,8 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 	switch b.decayMode {
 	case DecayScalar:
 		aProj := b.dense(b.scope.In("in_proj_a"), x, b.numVHeads) // [B, S, numVHeads]
-		aLogVar := b.scope.VariableWithShape("A_log", shapes.Make(dtypes.Float32, b.numVHeads))
-		dtBiasVar := b.scope.WithInitializer(initializer.One).VariableWithShape("dt_bias", shapes.Make(origDType, b.numVHeads))
+		aLogVar := reuseOrCreateFloatVar(b.scope, "A_log", dtypes.Float32, nil, b.numVHeads)
+		dtBiasVar := reuseOrCreateFloatVar(b.scope, "dt_bias", origDType, initializer.One, b.numVHeads)
 		aF32 := ConvertDType(aProj, dtypes.Float32)
 		dtBiasF32 := Reshape(ConvertDType(dtBiasVar.NodeValue(g), dtypes.Float32), 1, 1, b.numVHeads)
 		negExpA := Reshape(Neg(Exp(ConvertDType(aLogVar.NodeValue(g), dtypes.Float32))), 1, 1, b.numVHeads)
@@ -328,8 +337,8 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 
 	case DecayChannelWise:
 		aProj := b.dense(b.scope.In("in_proj_a"), x, b.numVHeads, b.headKDim) // [B, S, numVHeads, headKDim]
-		aLogVar := b.scope.VariableWithShape("A_log", shapes.Make(dtypes.Float32, b.numVHeads, b.headKDim))
-		dtBiasVar := b.scope.WithInitializer(initializer.One).VariableWithShape("dt_bias", shapes.Make(origDType, b.numVHeads, b.headKDim))
+		aLogVar := reuseOrCreateFloatVar(b.scope, "A_log", dtypes.Float32, nil, b.numVHeads, b.headKDim)
+		dtBiasVar := reuseOrCreateFloatVar(b.scope, "dt_bias", origDType, initializer.One, b.numVHeads, b.headKDim)
 		aF32 := ConvertDType(aProj, dtypes.Float32)
 		dtBiasF32 := Reshape(ConvertDType(dtBiasVar.NodeValue(g), dtypes.Float32), 1, 1, b.numVHeads, b.headKDim)
 		negExpA := Reshape(Neg(Exp(ConvertDType(aLogVar.NodeValue(g), dtypes.Float32))), 1, 1, b.numVHeads, b.headKDim)
@@ -338,7 +347,7 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 
 	// Optional causal depthwise Conv1d + activation.
 	if b.convKernelSize > 0 {
-		convWeightVar := b.scope.VariableWithShape("conv1d_weight", shapes.Make(origDType, convDim, 1, b.convKernelSize))
+		convWeightVar := reuseOrCreateFloatVar(b.scope, "conv1d_weight", origDType, nil, convDim, 1, b.convKernelSize)
 		convWeightKC := Transpose(Squeeze(convWeightVar.NodeValue(g), 1), 0, 1) // [K, convDim]
 		mixedQKV, newConvState = CausalDepthwiseConv1D(mixedQKV, b.convState, convWeightKC, b.convKernelSize, b.returnState)
 		if b.act != activation.TypeNone {
@@ -373,6 +382,7 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 		QueryScale:   b.queryScale,
 		ChunkSize:    b.chunkSize,
 		UnrollChunks: unroll,
+		TiledKVHeads: b.tiledKVHeads,
 	})
 
 	if b.returnState {
@@ -388,7 +398,7 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 
 	// Output normalization & optional gating.
 	if b.useOutputGate {
-		normWeightVar := b.scope.In("norm").WithInitializer(initializer.One).VariableWithShape("weight", shapes.Make(dtypes.Float32, b.headVDim))
+		normWeightVar := reuseOrCreateFloatVar(b.scope.In("norm"), "weight", dtypes.Float32, initializer.One, b.headVDim)
 		coreOut = RMSNormGated(coreOut, z, normWeightVar.NodeValue(g), b.normEpsilon)
 	} else if b.useOutputNorm {
 		coreOut = norm.RMSNorm(b.scope.In("norm"), coreOut).
@@ -412,6 +422,22 @@ func (b *Builder) dense(scope *model.Scope, x *Node, outputDims ...int) *Node {
 		WithBias(b.useBias).
 		WithLayout(layout).
 		Done()
+}
+
+// reuseOrCreateFloatVar reuses a preloaded float variable with matching dimensions even if its
+// stored float dtype differs from defaultDType (e.g., Float32 SSM parameters in BF16/F16 GGUFs),
+// since callers immediately cast it to Float32/workDType.
+func reuseOrCreateFloatVar(scope *model.Scope, name string, defaultDType dtypes.DType, initFn model.VariableInitializer, dims ...int) *model.Variable {
+	if existing := scope.GetVariable(name); existing != nil && existing.DType().IsFloat() {
+		expected := shapes.Make(existing.DType(), dims...)
+		if existing.Shape().Equal(expected) {
+			return existing
+		}
+	}
+	if initFn != nil {
+		scope = scope.WithInitializer(initFn)
+	}
+	return scope.VariableWithShape(name, shapes.Make(defaultDType, dims...))
 }
 
 func applyPaddingMask(x, attentionMask, seqLen *Node) *Node {

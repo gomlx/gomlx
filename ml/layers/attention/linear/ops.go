@@ -135,3 +135,23 @@ func RepeatInterleaveHeads(x *Node, repeats int) *Node {
 	)
 	return DynamicReshape(broadcasted, batchSpec, seqSpec, StaticDim(numKHeads*repeats), StaticDim(headDim))
 }
+
+// RepeatTileHeads tiles all heads of x [B, S, numKHeads, headDim] `repeats` times
+// along axis 2, returning [B, S, repeats*numKHeads, headDim] with head layout
+// [h_0, ..., h_{K-1}, h_0, ..., h_{K-1}, ...] (matching llama.cpp / GGUF Gated DeltaNet).
+func RepeatTileHeads(x *Node, repeats int) *Node {
+	if repeats == 1 {
+		return x
+	}
+	batchSpec := DimensionSpecFor(x, 0)
+	seqSpec := DimensionSpecFor(x, 1)
+	numKHeads := x.Shape().Dimensions[2]
+	headDim := x.Shape().Dimensions[3]
+	expanded := ExpandDims(x, 2) // [B, S, 1, numKHeads, headDim]
+	broadcasted := DynamicBroadcastInDim(
+		expanded,
+		[]int{0, 1, 2, 3, 4},
+		batchSpec, seqSpec, StaticDim(repeats), StaticDim(numKHeads), StaticDim(headDim),
+	)
+	return DynamicReshape(broadcasted, batchSpec, seqSpec, StaticDim(repeats*numKHeads), StaticDim(headDim))
+}

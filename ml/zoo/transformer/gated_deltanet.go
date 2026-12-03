@@ -177,7 +177,8 @@ func (m *Model) forwardGatedDeltaNet(
 		WithNormEpsilon(m.NormEpsilon).
 		WithStateDType(stateDType).
 		WithBias(false).
-		UseTransposedWeights(m.TransposedProjections)
+		UseTransposedWeights(m.TransposedProjections).
+		WithTiledKVHeads(m.LinearTiledKVHeads)
 
 	if options.AttentionMask != nil {
 		b.WithAttentionMask(options.AttentionMask)

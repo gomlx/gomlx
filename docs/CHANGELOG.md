@@ -1,3 +1,11 @@
+## Unreleased
+
+- 2026-12-03:
+  - `ml/layers/attention/linear`, `ml/zoo/transformer`:
+    - Added tiled Grouped Value Attention (GVA) head repetition (`linear.RepeatTileHeads`, `CoreOptions.TiledKVHeads`, `Builder.WithTiledKVHeads`, and `transformer.Model.WithLinearTiledKVHeads`) to match llama.cpp / GGUF Qwen3.5 Gated DeltaNet's `[repeat, numKHeads]` V-head layout without dequantizing compressed weights.
+    - Updated `linear.Builder` to reuse preloaded float SSM parameters (`A_log`, `dt_bias`, `conv1d_weight`, `norm/weight`) across float dtypes (e.g., `Float32` parameters in `Float16`/`BFloat16` GGUF checkpoints).
+    - Optimized `linear.Core` for short static sequences and zero initial states: automatically shrinks default `ChunkSize` to the smallest power of 2 >= `seqLen` (avoiding `O(C^2)` padding overhead) and skips materializing/multiplying the zero initial recurrent state on the first unrolled chunk (allowing dead-code elimination of unused `finalState` and avoiding large-batch VRAM OOMs).
+
 ## v0.28.43 - 2026-12-01
 
 - 2026-12-01:

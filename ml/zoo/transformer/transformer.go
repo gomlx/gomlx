@@ -179,6 +179,7 @@ type Model struct {
 	LinearNumKeyHeads   int          // Number of key/query heads for linear_attention layers (e.g., 16).
 	LinearNumValueHeads int          // Number of value heads for linear_attention layers (e.g., 32).
 	LinearStateDType    dtypes.DType // Recurrent state dtype for linear_attention layers (defaults to Float32).
+	LinearTiledKVHeads  bool         // If true, repeat Q/K heads in tiled order [k0..k_{K-1}, k0..k_{K-1}] (GGUF/llama.cpp) instead of interleaved (HuggingFace).
 }
 
 // New creates a default transformer configuration.
@@ -725,6 +726,13 @@ func (m *Model) WithLinearNumValueHeads(num int) *Model {
 // WithLinearStateDType sets the dtype used for the recurrent state matrix in LinearLayer blocks (default Float32).
 func (m *Model) WithLinearStateDType(dtype dtypes.DType) *Model {
 	m.LinearStateDType = dtype
+	return m
+}
+
+// WithLinearTiledKVHeads sets whether Q/K heads in LinearLayer blocks are tiled ([k0..k_{K-1}, k0..k_{K-1}],
+// matching llama.cpp / GGUF) rather than interleaved ([k0, k0, k1, k1, ...], matching HuggingFace).
+func (m *Model) WithLinearTiledKVHeads(tiled bool) *Model {
+	m.LinearTiledKVHeads = tiled
 	return m
 }
 

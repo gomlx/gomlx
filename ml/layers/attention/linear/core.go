@@ -59,6 +59,11 @@ type CoreOptions struct {
 	// (core/autodiff.Gradient) through Core during training.
 	// Ignored when sequence length is dynamic (which always uses graph.While).
 	UnrollChunks bool
+
+	// TiledKVHeads controls how Q and K heads are expanded when numVHeads > numKHeads:
+	//   - false (default, HuggingFace / FLA): interleaved [k0, k0, ..., k1, k1, ...] via RepeatInterleaveHeads.
+	//   - true (llama.cpp / GGUF): tiled [k0, k1, ..., k0, k1, ...] via RepeatTileHeads.
+	TiledKVHeads bool
 }
 
 // Core computes linear attention or the (gated) delta rule over pre-projected tensors.
@@ -94,8 +99,13 @@ func Core(query, key, value *Node, opts CoreOptions) (output, finalState *Node) 
 	// Grouped value attention: expand Q and K heads to match numVHeads.
 	if numKHeads != numVHeads {
 		rep := numVHeads / numKHeads
-		query = RepeatInterleaveHeads(query, rep)
-		key = RepeatInterleaveHeads(key, rep)
+		if opts.TiledKVHeads {
+			query = RepeatTileHeads(query, rep)
+			key = RepeatTileHeads(key, rep)
+		} else {
+			query = RepeatInterleaveHeads(query, rep)
+			key = RepeatInterleaveHeads(key, rep)
+		}
 	}
 
 	// Promote Q, K, V, LogDecay, Beta to Float32 for numerical stability.
@@ -132,6 +142,15 @@ func Core(query, key, value *Node, opts CoreOptions) (output, finalState *Node) 
 				chunkSize = DefaultChannelDecayChunkSize
 			} else {
 				chunkSize = DefaultChunkSize
+			}
+			// For short static sequences, shrink chunkSize to the smallest power of 2 >= seqLen
+			// (at least 2) to avoid wasting O(C^2) memory and compute on padded positions.
+			if seqDim := query.Shape().Dimensions[1]; seqDim != shapes.DynamicDim && seqDim < chunkSize {
+				c := 2
+				for c < seqDim {
+					c *= 2
+				}
+				chunkSize = c
 			}
 		}
 		if chunkSize < 2 || (chunkSize&(chunkSize-1)) != 0 {
@@ -390,17 +409,15 @@ func coreChunked(query, key, value, gDecay, beta, initialState *Node, chunkSize 
 		}
 	}
 
-	// Initial recurrent state: [B, H, Dk, Dv].
-	var initState *Node
-	if initialState == nil {
-		initState = DynamicBroadcastInDim(zeroF32, nil,
-			batchSpec, StaticDim(numHeads), StaticDim(headKDim), StaticDim(headVDim))
-	} else {
-		initState = ConvertDType(initialState, dtypes.Float32)
-	}
-
 	// chunkStep advances one chunk given per-chunk tensors [B, H, ...] and current state [B, H, Dk, Dv].
+	// A nil st represents an all-zero initial state, skipping redundant state matmuls and allocations
+	// (and allowing dead-code elimination of finalState on single-chunk passes that don't return state).
 	chunkStep := func(st, nv, kc, qc, kd, ia, cd *Node) (chunkOut, newSt *Node) {
+		if st == nil {
+			chunkOut = DotGeneral(ia, []int{3}, []int{0, 1}, nv, []int{2}, []int{0, 1})
+			newSt = DotGeneral(kd, []int{2}, []int{0, 1}, nv, []int{2}, []int{0, 1})
+			return chunkOut, newSt
+		}
 		vNew := nv
 		if kc != nil {
 			vNew = Sub(nv, DotGeneral(kc, []int{3}, []int{0, 1}, st, []int{2}, []int{0, 1}))
@@ -419,7 +436,10 @@ func coreChunked(query, key, value, gDecay, beta, initialState *Node, chunkSize 
 	var coreOutChunks *Node // [B, H, numChunks, C, Dv]
 	numChunksStatic := q.Shape().Dimensions[2]
 	if numChunksStatic != shapes.DynamicDim && (numChunksStatic == 1 || unrollChunks) {
-		st := initState
+		var st *Node
+		if initialState != nil {
+			st = ConvertDType(initialState, dtypes.Float32)
+		}
 		outChunks := make([]*Node, numChunksStatic)
 		for i := range numChunksStatic {
 			nv := Squeeze(Slice(newValues, AxisRange(), AxisRange(), AxisElem(i), AxisRange(), AxisRange()), 2)
@@ -439,6 +459,13 @@ func coreChunked(query, key, value, gDecay, beta, initialState *Node, chunkSize 
 		finalState = st
 		coreOutChunks = Stack(outChunks, 2) // [B, H, numChunks, C, Dv]
 	} else {
+		var initState *Node
+		if initialState == nil {
+			initState = DynamicBroadcastInDim(zeroF32, nil,
+				batchSpec, StaticDim(numHeads), StaticDim(headKDim), StaticDim(headVDim))
+		} else {
+			initState = ConvertDType(initialState, dtypes.Float32)
+		}
 		// Move numChunks to axis 0 so each While iteration performs contiguous Gather & DynamicUpdateSlice.
 		nv0 := TransposeAllDims(newValues, 2, 0, 1, 3, 4)
 		var kc0 *Node
