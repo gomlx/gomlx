@@ -429,3 +429,98 @@ func TestBuilderAutodiffGradientsMatchFiniteDifferences(t *testing.T) {
 		})
 	}
 }
+
+// TestTiledKVHeadsMatchesPermutedInterleaved verifies that Core(..., TiledKVHeads: true) with
+// tiled-order V/LogDecay/Beta matches Core(..., TiledKVHeads: false) with interleaved-order
+// V/LogDecay/Beta (modulo the same V-head permutation on outputs), matching llama.cpp's GGUF
+// Gated DeltaNet head layout.
+func TestTiledKVHeadsMatchesPermutedInterleaved(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+	const (
+		B         = 2
+		S         = 6
+		numKHeads = 2
+		numVHeads = 4 // rep = 2
+		dk        = 4
+		dv        = 4
+	)
+	// Interleaved V-head order: [k0_r0, k0_r1, k1_r0, k1_r1] -> indices [0, 1, 2, 3].
+	// Tiled V-head order:       [k0_r0, k1_r0, k0_r1, k1_r1] -> perm[tiledIdx] = interleavedIdx = [0, 2, 1, 3].
+	perm := []int{0, 2, 1, 3}
+
+	rng := rand.New(rand.NewPCG(42, 99))
+	randSlice := func(n int, scale float64) []float32 {
+		s := make([]float32, n)
+		for i := range s {
+			s[i] = float32(rng.NormFloat64() * scale)
+		}
+		return s
+	}
+
+	qData := randSlice(B*S*numKHeads*dk, 0.5)
+	kData := randSlice(B*S*numKHeads*dk, 0.5)
+	vInter := randSlice(B*S*numVHeads*dv, 0.5)
+	gInter := make([]float32, B*S*numVHeads)
+	bInter := make([]float32, B*S*numVHeads)
+	for i := range gInter {
+		gInter[i] = -float32(0.05 + rng.Float64()*0.4)
+		bInter[i] = float32(0.1 + rng.Float64()*0.8)
+	}
+
+	vTiled := make([]float32, len(vInter))
+	gTiled := make([]float32, len(gInter))
+	bTiled := make([]float32, len(bInter))
+	for b := range B {
+		for s := range S {
+			for th, ih := range perm {
+				gTiled[(b*S+s)*numVHeads+th] = gInter[(b*S+s)*numVHeads+ih]
+				bTiled[(b*S+s)*numVHeads+th] = bInter[(b*S+s)*numVHeads+ih]
+				for d := range dv {
+					vTiled[((b*S+s)*numVHeads+th)*dv+d] = vInter[((b*S+s)*numVHeads+ih)*dv+d]
+				}
+			}
+		}
+	}
+
+	runCore := func(tiled bool, vData, gData, bData []float32) []float32 {
+		exec := MustNewExec(backend, func(q, k, v, g, beta *Node) *Node {
+			out, _ := linear.Core(q, k, v, linear.CoreOptions{
+				LogDecay:     g,
+				Beta:         beta,
+				UseQKL2Norm:  true,
+				ChunkSize:    4,
+				TiledKVHeads: tiled,
+			})
+			return out
+		})
+		defer exec.Finalize()
+		outT := exec.MustExec(
+			tensors.FromFlatDataAndDimensions(qData, B, S, numKHeads, dk),
+			tensors.FromFlatDataAndDimensions(kData, B, S, numKHeads, dk),
+			tensors.FromFlatDataAndDimensions(vData, B, S, numVHeads, dv),
+			tensors.FromFlatDataAndDimensions(gData, B, S, numVHeads),
+			tensors.FromFlatDataAndDimensions(bData, B, S, numVHeads),
+		)[0]
+		defer outT.FinalizeAll()
+		var out []float32
+		outT.MustConstFlatData(func(flat any) {
+			out = append([]float32(nil), flat.([]float32)...)
+		})
+		return out
+	}
+
+	outInter := runCore(false, vInter, gInter, bInter)
+	outTiled := runCore(true, vTiled, gTiled, bTiled)
+
+	for b := range B {
+		for s := range S {
+			for th, ih := range perm {
+				for d := range dv {
+					got := outTiled[((b*S+s)*numVHeads+th)*dv+d]
+					want := outInter[((b*S+s)*numVHeads+ih)*dv+d]
+					assert.InDeltaf(t, want, got, 1e-4, "mismatch at b=%d s=%d th=%d d=%d", b, s, th, d)
+				}
+			}
+		}
+	}
+}
