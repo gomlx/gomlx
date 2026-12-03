@@ -233,7 +233,8 @@ func (b *Builder) WithChunkSize(chunkSize int) *Builder {
 
 // WithUnrollChunks forces unrolled inter-chunk scanning (true) or graph.While scanning (false) for
 // static sequence lengths. By default, chunks are automatically unrolled when scope.IsTraining(g) is true
-// so reverse-mode autodiff works out of the box.
+// (so reverse-mode autodiff works out of the box) or when the static sequence length requires at most
+// [DefaultMaxUnrollChunks] chunks.
 func (b *Builder) WithUnrollChunks(unroll bool) *Builder {
 	b.unrollChunks = &unroll
 	return b
@@ -372,6 +373,18 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 	unroll := b.scope.IsTraining(g)
 	if b.unrollChunks != nil {
 		unroll = *b.unrollChunks
+	} else if seqDim := x.Shape().Dimensions[1]; !unroll && seqDim != shapes.DynamicDim {
+		chunkSize := b.chunkSize
+		if chunkSize <= 0 {
+			if b.decayMode == DecayChannelWise {
+				chunkSize = DefaultChannelDecayChunkSize
+			} else {
+				chunkSize = DefaultChunkSize
+			}
+		}
+		if (seqDim+chunkSize-1)/chunkSize <= DefaultMaxUnrollChunks {
+			unroll = true
+		}
 	}
 
 	coreOut, finalState := Core(query, key, value, CoreOptions{

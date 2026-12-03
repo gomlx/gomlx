@@ -4,7 +4,7 @@
   - `ml/layers/attention/linear`, `ml/zoo/transformer`:
     - Added tiled Grouped Value Attention (GVA) head repetition (`linear.RepeatTileHeads`, `CoreOptions.TiledKVHeads`, `Builder.WithTiledKVHeads`, and `transformer.Model.WithLinearTiledKVHeads`) to match llama.cpp / GGUF Qwen3.5 Gated DeltaNet's `[repeat, numKHeads]` V-head layout without dequantizing compressed weights.
     - Updated `linear.Builder` to reuse preloaded float SSM parameters (`A_log`, `dt_bias`, `conv1d_weight`, `norm/weight`) across float dtypes (e.g., `Float32` parameters in `Float16`/`BFloat16` GGUF checkpoints).
-    - Optimized `linear.Core` for short static sequences and zero initial states: automatically shrinks default `ChunkSize` to the smallest power of 2 >= `seqLen` (avoiding `O(C^2)` padding overhead) and skips materializing/multiplying the zero initial recurrent state on the first unrolled chunk (allowing dead-code elimination of unused `finalState` and avoiding large-batch VRAM OOMs).
+    - Optimized `linear.Core` and `linear.Builder` for short static sequences and zero initial states: automatically shrinks default `ChunkSize` to the smallest power of 2 >= `seqLen` (avoiding `O(C^2)` padding overhead), skips materializing/multiplying the zero initial recurrent state on the first unrolled chunk (allowing dead-code elimination of unused `finalState` and avoiding large-batch VRAM OOMs), and automatically unrolls static sequences requiring at most `DefaultMaxUnrollChunks` (4) chunks in `linear.Builder` when `WithUnrollChunks` is not explicitly set (eliminating `While` axis-0 transposes and enabling full CUDA Graph capture; ~9–13% speedup on Qwen3.5-4B across both `cuda` and `xla:cuda`).
 
 ## v0.28.43 - 2026-12-01
 

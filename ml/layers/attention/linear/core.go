@@ -19,6 +19,13 @@ const (
 	// DefaultChannelDecayChunkSize is the default chunk size for channel-wise decay recurrences
 	// (GLA, KDA), keeping the exact overflow-free [C, C, Dk] intra-chunk factor compact.
 	DefaultChannelDecayChunkSize = 16
+
+	// DefaultMaxUnrollChunks is the default maximum static chunk count automatically unrolled by
+	// [Builder] when [Builder.WithUnrollChunks] is not explicitly set. Unrolling small static chunk
+	// counts (e.g., seqLen <= 256 for DefaultChunkSize = 64) eliminates the axis-0 Transpose copies
+	// required by graph.While, lets dead-code elimination prune chunk-0 zero-state matmuls and
+	// unused final-state updates, and enables full CUDA Graph capture on static shapes.
+	DefaultMaxUnrollChunks = 4
 )
 
 // CoreOptions configures the stateless [Core] linear attention / gated delta rule computation.
