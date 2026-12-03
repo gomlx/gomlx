@@ -27,8 +27,8 @@ The XLA backend only support static shapes (known in "graph building time"). Cur
     and outputs for graph execution.
 - `ml`: ML support libraries, including training, variables handling (`ml/model`), optimizers, layers, datasets, 
   checkpointing, etc.
-  - `ml/nn`: stateless neural network primitives (`Dense`, `LayerNorm`, `QuantizedDense`, `QuantizedGather`,
-    `FusedScaledDotProductAttention`, `Softcap`) using fused backend ops via `internal/graphbridge` when available.
+  - `ml/nn`: stateless neural network primitives (`Dense`, `LayerNorm`, `RMSNorm`, `RoPE`, `QuantizedDense`, `QuantizedGather`,
+    `FusedScaledDotProductAttention`, `LinearAttention`, `Softcap`) using fused backend ops via `internal/graphbridge` when available.
   - `ml/model`: defines `Variable` (trainable variables/weights) and a `Store` hierarchical container of variables.
     It also defines `Scope`, a pointer to a `Store` setting a "current directory" (scope) for new variables.
     Finally, it defines an `Exec` object that calls a user graph functions and automatically handle passing 

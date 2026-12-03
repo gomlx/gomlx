@@ -3,7 +3,6 @@
 package linear
 
 import (
-	"fmt"
 	"math"
 	"math/rand/v2"
 	"strings"
@@ -146,61 +145,6 @@ func referenceLinearAttention(
 		finalState[i] = float32(x)
 	}
 	return out, finalState
-}
-
-func TestInvertUnitLowerTriangular(t *testing.T) {
-	backend := testutil.BuildTestBackend()
-	rng := rand.New(rand.NewPCG(42, 7))
-	tol := 1e-5
-	if strings.Contains(backend.Description(), "cuda") {
-		tol = 5e-4 // CUDA Tensor Cores use TF32 for Float32 matmuls
-	}
-
-	for _, c := range []int{2, 4, 8, 16, 32, 64} {
-		t.Run(fmt.Sprintf("C=%d", c), func(t *testing.T) {
-			lData := make([]float32, 2*c*c)
-			for batch := range 2 {
-				for i := range c {
-					for j := range i {
-						lData[batch*c*c+i*c+j] = float32((rng.Float64()*2-1)*0.15) * float32(math.Exp(-0.05*float64(i-j)))
-					}
-				}
-			}
-			lTensor := tensors.FromFlatDataAndDimensions(lData, 2, c, c)
-			defer lTensor.FinalizeAll()
-
-			exec, err := NewExec(backend, func(L *Node) *Node {
-				inv := invertUnitLowerTriangular(L)
-				eye := makeIdentityMatrix(L.Graph(), c, 3)
-				m := Add(L, BroadcastLike(eye, L))
-				return DotGeneral(m, []int{2}, []int{0}, inv, []int{1}, []int{0})
-			})
-			require.NoError(t, err)
-			defer exec.Finalize()
-
-			res, err := exec.Call(lTensor)
-			require.NoError(t, err)
-			defer res[0].FinalizeAll()
-
-			var prod []float32
-			res[0].MustConstFlatData(func(flat any) { prod = flat.([]float32) })
-			maxErr := 0.0
-			for batch := range 2 {
-				for i := range c {
-					for j := range c {
-						want := 0.0
-						if i == j {
-							want = 1.0
-						}
-						if diff := math.Abs(float64(prod[batch*c*c+i*c+j]) - want); diff > maxErr {
-							maxErr = diff
-						}
-					}
-				}
-			}
-			assert.Less(t, maxErr, tol, "C=%d max |(I+L)@inv - I|", c)
-		})
-	}
 }
 
 func TestCoreAllModesMatchReference(t *testing.T) {

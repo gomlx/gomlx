@@ -77,6 +77,7 @@ const (
 	NodeTypeFusedDenseVJP
 	NodeTypeFusedLayerNorm
 	NodeTypeFusedLayerNormVJP
+	NodeTypeFusedLinearAttention
 	NodeTypeFusedQuantizedDense
 	NodeTypeFusedQuantizedDenseVJP
 	NodeTypeFusedRoPE
