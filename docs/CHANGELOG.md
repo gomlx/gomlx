@@ -1,3 +1,11 @@
+## Unreleased
+
+- 2026-12-04:
+  - `ml/layers/attention/linear`, `ml/zoo/transformer`:
+    - Fixed right-padded `SeqLen` / `AttentionMask` handling with state caching (`DoneWithState`) in `linear.Builder` (`builder.go`, `ops.go`): zeroed `logDecay`, `beta`, and post-conv `mixedQKV` at padded positions so padded steps leave the recurrent state unchanged, and extracted `newConvState` at `seqLen : seqLen+kernelSize-1` instead of the end of the padded buffer.
+    - Updated `transformer.Model.Forward` (`OnlyLastTokenLogits`) and `buildCachedAttention` (`useZeroCopyPrefill`) to honor `CallOptions.SeqLen` when right-padding prompts during KV-cached prefill (e.g., for bucketed prefill on static-shape backends like `xla:cuda`), extracting logits at `seqLen - 1` and passing active lengths to `MultiHeadAttention.WithSeqLens`.
+    - Added unit tests `TestBuilderRightPaddingPreservesStates` and `TestQwen35HybridModelPaddedPrefillAndDecodeParity`.
+
 ## v0.28.44 - 2026-12-04
 
 ## Unreleased

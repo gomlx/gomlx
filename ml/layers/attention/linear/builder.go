@@ -303,7 +303,11 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 	}
 
 	g := b.x.Graph()
-	x := applyPaddingMask(b.x, b.attentionMask, b.seqLen)
+	validMask := buildPaddingMask(b.x, b.attentionMask, b.seqLen)
+	x := b.x
+	if validMask != nil {
+		x = Where(BroadcastLike(ExpandDims(validMask, -1), x), x, ZerosLike(x))
+	}
 	origDType := x.DType()
 	batchSpec := DimensionSpecFor(x, 0)
 	seqSpec := DimensionSpecFor(x, 1)
@@ -314,6 +318,9 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 
 	// Input projections.
 	mixedQKV := b.dense(b.scope.In("in_proj_qkv"), x, convDim) // [B, S, convDim]
+	if validMask != nil && b.useBias {
+		mixedQKV = Where(BroadcastLike(ExpandDims(validMask, -1), mixedQKV), mixedQKV, ZerosLike(mixedQKV))
+	}
 	var z *Node
 	if b.useOutputGate {
 		z = b.dense(b.scope.In("in_proj_z"), x, b.numVHeads, b.headVDim) // [B, S, numVHeads, headVDim]
@@ -323,6 +330,9 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 	if b.useDeltaRule {
 		bProj := b.dense(b.scope.In("in_proj_b"), x, b.numVHeads) // [B, S, numVHeads]
 		betaNode = Sigmoid(ConvertDType(bProj, dtypes.Float32))
+		if validMask != nil {
+			betaNode = Where(BroadcastLike(ExpandDims(validMask, -1), betaNode), betaNode, ZerosLike(betaNode))
+		}
 	}
 
 	var logDecay *Node
@@ -345,15 +355,32 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 		negExpA := Reshape(Neg(Exp(ConvertDType(aLogVar.NodeValue(g), dtypes.Float32))), 1, 1, b.numVHeads, b.headKDim)
 		logDecay = Mul(negExpA, Softplus(Add(aF32, dtBiasF32))) // [B, S, numVHeads, headKDim]
 	}
+	if logDecay != nil && validMask != nil {
+		// Zero logDecay at padded positions so exp(0) = 1.0 preserves the recurrent state unchanged.
+		maskNode := ExpandDims(validMask, -1)
+		if logDecay.Rank() == 4 {
+			maskNode = ExpandDims(maskNode, -1)
+		}
+		logDecay = Where(BroadcastLike(maskNode, logDecay), logDecay, ZerosLike(logDecay))
+	}
 
 	// Optional causal depthwise Conv1d + activation.
 	if b.convKernelSize > 0 {
 		convWeightVar := reuseOrCreateFloatVar(b.scope, "conv1d_weight", origDType, nil, convDim, 1, b.convKernelSize)
 		convWeightKC := Transpose(Squeeze(convWeightVar.NodeValue(g), 1), 0, 1) // [K, convDim]
-		mixedQKV, newConvState = CausalDepthwiseConv1D(mixedQKV, b.convState, convWeightKC, b.convKernelSize, b.returnState)
+		convSeqLen := b.seqLen
+		if convSeqLen == nil && validMask != nil {
+			convSeqLen = ReduceSum(ConvertDType(validMask, dtypes.Int32), 1)
+		}
+		mixedQKV, newConvState = causalDepthwiseConv1D(mixedQKV, b.convState, convWeightKC, convSeqLen, b.convKernelSize, b.returnState)
 		if b.act != activation.TypeNone {
 			mixedQKV = activation.Apply(b.act, mixedQKV)
 		}
+	}
+	if validMask != nil {
+		// Zero padded Q/K/V positions (including causal conv bleed past seqLen) so padded
+		// steps leave the recurrent state unchanged for both delta-rule and non-delta recurrences.
+		mixedQKV = Where(BroadcastLike(ExpandDims(validMask, -1), mixedQKV), mixedQKV, ZerosLike(mixedQKV))
 	}
 
 	// Split Q, K, V.
@@ -457,25 +484,21 @@ func reuseOrCreateFloatVar(scope *model.Scope, name string, defaultDType dtypes.
 	return scope.VariableWithShape(name, shapes.Make(defaultDType, dims...))
 }
 
-func applyPaddingMask(x, attentionMask, seqLen *Node) *Node {
+func buildPaddingMask(x, attentionMask, seqLen *Node) *Node {
 	g := x.Graph()
-	var mask *Node
 	if attentionMask != nil {
 		m := attentionMask
 		if m.DType() != dtypes.Bool {
 			m = NotEqual(m, ScalarZero(g, m.DType()))
 		}
-		mask = m
-	} else if seqLen != nil {
+		return m
+	}
+	if seqLen != nil {
 		if seqLen.Rank() == 0 {
 			seqLen = ExpandAxes(seqLen, 0)
 		}
 		indices := DynamicIota(g, seqLen.DType(), 1, DimensionSpecFor(x, 0), DimensionSpecFor(x, 1))
-		mask = LessThan(indices, ExpandAxes(seqLen, 1))
+		return LessThan(indices, ExpandAxes(seqLen, 1))
 	}
-	if mask == nil {
-		return x
-	}
-	mask3D := BroadcastLike(ExpandDims(mask, -1), x)
-	return Where(mask3D, x, ZerosLike(x))
+	return nil
 }

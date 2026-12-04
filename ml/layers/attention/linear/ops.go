@@ -20,6 +20,10 @@ import (
 //
 // Returns (out [B, S, C], newConvState [B, K-1, C] or nil when returnState is false or K <= 1).
 func CausalDepthwiseConv1D(x, convState, weightKC *Node, kernelSize int, returnState bool) (out, newConvState *Node) {
+	return causalDepthwiseConv1D(x, convState, weightKC, nil, kernelSize, returnState)
+}
+
+func causalDepthwiseConv1D(x, convState, weightKC, seqLen *Node, kernelSize int, returnState bool) (out, newConvState *Node) {
 	g := x.Graph()
 	origDType := x.DType()
 	batchDim := x.Shape().Dimensions[0]
@@ -45,9 +49,32 @@ func CausalDepthwiseConv1D(x, convState, weightKC *Node, kernelSize int, returnS
 		padded = x
 	}
 
-	// Extract updated conv state: the last padLen tokens of padded, shaped [B, padLen, C].
+	// Extract updated conv state: the last padLen valid tokens of padded, shaped [B, padLen, C].
 	if returnState && padLen > 0 {
-		if seqDim != shapes.DynamicDim {
+		if seqLen != nil {
+			seqLenI32 := ConvertDType(seqLen, dtypes.Int32)
+			if seqLenI32.Rank() == 0 || batchDim == 1 {
+				seqLenScalar := seqLenI32
+				if seqLenScalar.Rank() == 1 {
+					seqLenScalar = Squeeze(seqLenScalar, 0)
+				}
+				tailIdx := ExpandDims(Add(Iota(g, shapes.Make(dtypes.Int32, padLen), 0), seqLenScalar), -1) // [padLen, 1]
+				if batchDim == 1 {
+					flat := DynamicReshape(padded, DimensionSpecFor(padded, 1), StaticDim(convDim))
+					newConvState = ExpandDims(Gather(flat, tailIdx), 0)
+				} else {
+					pT := Transpose(padded, 0, 1) // [padLen+S, B, C]
+					newConvState = Transpose(Gather(pT, tailIdx), 0, 1)
+				}
+			} else {
+				batchIdx := DynamicIota(g, dtypes.Int32, 0, batchSpec)
+				offsets := Iota(g, shapes.Make(dtypes.Int32, padLen), 0)
+				seqPos := Add(ExpandDims(seqLenI32, 1), ExpandDims(offsets, 0)) // [B, padLen]
+				bIdx := DynamicBroadcastInDim(ExpandDims(batchIdx, 1), []int{0, 1}, batchSpec, StaticDim(padLen))
+				indices := Concatenate([]*Node{ExpandDims(bIdx, -1), ExpandDims(seqPos, -1)}, -1) // [B, padLen, 2]
+				newConvState = Gather(padded, indices)
+			}
+		} else if seqDim != shapes.DynamicDim {
 			newConvState = Slice(padded, AxisRange(), AxisRange(seqDim, seqDim+padLen), AxisRange())
 		} else {
 			seqLenI32 := ConvertDType(DimensionSize(x, 1), dtypes.Int32)

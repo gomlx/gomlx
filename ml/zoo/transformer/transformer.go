@@ -789,7 +789,29 @@ func (m *Model) Forward(
 ) (logits *Node, updatedCache KVCacheNodes) {
 	embeddings, _, updatedCache := m.AllLayers(tokens, options)
 	if options.OnlyLastTokenLogits {
-		if embeddings.Shape().Dimensions[1] == shapes.DynamicDim {
+		if options.SeqLen != nil {
+			// Extract the last valid token per sequence: index seqLen - 1.
+			seqLenI32 := ConvertDType(options.SeqLen, dtypes.Int32)
+			lastIdx := SubScalar(seqLenI32, 1)
+			if lastIdx.Rank() == 0 || embeddings.Shape().Dimensions[0] == 1 {
+				lastIdxScalar := lastIdx
+				if lastIdxScalar.Rank() == 1 {
+					lastIdxScalar = Squeeze(lastIdxScalar, 0)
+				}
+				if embeddings.Shape().Dimensions[0] == 1 {
+					flat := DynamicReshape(embeddings, DimensionSpecFor(embeddings, 1), StaticDim(embeddings.Shape().Dimensions[2]))
+					embeddings = ExpandAxes(Gather(flat, lastIdxScalar), 0, 1)
+				} else {
+					transposed := Transpose(embeddings, 0, 1)
+					embeddings = ExpandDims(Gather(transposed, lastIdxScalar), 1)
+				}
+			} else {
+				batchSpec := DimensionSpecFor(embeddings, 0)
+				batchIdx := DynamicIota(embeddings.Graph(), dtypes.Int32, 0, batchSpec)
+				indices := Concatenate([]*Node{ExpandDims(batchIdx, -1), ExpandDims(lastIdx, -1)}, -1)
+				embeddings = ExpandDims(Gather(embeddings, indices), 1)
+			}
+		} else if embeddings.Shape().Dimensions[1] == shapes.DynamicDim {
 			seqLen := DimensionSize(embeddings, 1)
 			lastIdx := SubScalar(seqLen, 1)
 			if embeddings.Shape().Dimensions[0] == 1 {
@@ -1574,8 +1596,16 @@ func (m *Model) buildCachedAttention(
 		kvSeqLenNode := DynamicBroadcastInDim(kvSeqLenScalar, nil, batchSpec)
 		attnBuilder.WithSeqLens(qSeqLenNode, kvSeqLenNode)
 	} else if useZeroCopyPrefill {
-		qSeqLenScalar := ConvertDType(DimensionSize(x, 1), dtypes.Int32)
-		qSeqLenNode := DynamicBroadcastInDim(qSeqLenScalar, nil, batchSpec)
+		var qSeqLenNode *Node
+		if options.SeqLen != nil {
+			qSeqLenNode = ConvertDType(options.SeqLen, dtypes.Int32)
+			if qSeqLenNode.Rank() == 0 {
+				qSeqLenNode = DynamicBroadcastInDim(qSeqLenNode, nil, batchSpec)
+			}
+		} else {
+			qSeqLenScalar := ConvertDType(DimensionSize(x, 1), dtypes.Int32)
+			qSeqLenNode = DynamicBroadcastInDim(qSeqLenScalar, nil, batchSpec)
+		}
 		attnBuilder.WithSeqLens(qSeqLenNode, qSeqLenNode)
 		if m.UseCausalMask {
 			attnBuilder.WithCausalMask(true)

@@ -524,3 +524,109 @@ func TestTiledKVHeadsMatchesPermutedInterleaved(t *testing.T) {
 		}
 	}
 }
+
+// TestBuilderRightPaddingPreservesStates verifies that right-padding a sequence and supplying
+// WithSeqLen produces identical valid outputs, convState, and recurrentState as running on
+// the unpadded sequence, across both short (L < kernelSize) and multi-chunk lengths.
+func TestBuilderRightPaddingPreservesStates(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+	store := model.NewStore()
+	initFn := initializer.RandomNormalFn(store.RootScope(), 0.2)
+
+	const (
+		embedDim  = 8
+		numKHeads = 2
+		numVHeads = 4
+		headDim   = 4
+		convK     = 4
+		chunkSize = 4
+	)
+
+	buildLayer := func(s *model.Scope, x, seqLen *Node) (*Node, *Node, *Node) {
+		b := linear.GatedDeltaNet(s.WithInitializer(initFn), x, numVHeads, headDim).
+			WithNumKeyHeads(numKHeads).
+			WithShortConv(convK).
+			WithChunkSize(chunkSize).
+			WithReturnState(true)
+		if seqLen != nil {
+			b.WithSeqLen(seqLen)
+		}
+		return b.DoneWithState()
+	}
+
+	unpaddedExec, err := model.NewExec(backend, store, func(s *model.Scope, x *Node) []*Node {
+		out, convSt, recSt := buildLayer(s, x, nil)
+		return []*Node{out, convSt, recSt}
+	})
+	require.NoError(t, err)
+	defer unpaddedExec.Finalize()
+
+	paddedExec, err := model.NewExec(backend, store, func(s *model.Scope, x, seqLen *Node) []*Node {
+		out, convSt, recSt := buildLayer(s, x, seqLen)
+		return []*Node{out, convSt, recSt}
+	})
+	require.NoError(t, err)
+	defer paddedExec.Finalize()
+
+	for _, tc := range []struct {
+		name      string
+		validLen  int
+		paddedLen int
+	}{
+		{"ShortBelowConvKernel", 2, 6},
+		{"CrossChunkBoundary", 7, 12},
+		{"ExactBucket", 8, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(77, uint64(tc.validLen)))
+			validData := make([]float32, tc.validLen*embedDim)
+			for i := range validData {
+				validData[i] = float32(rng.NormFloat64() * 0.5)
+			}
+			paddedData := make([]float32, tc.paddedLen*embedDim)
+			copy(paddedData, validData)
+			// Fill padded tail with non-zero garbage to verify masking ignores it completely.
+			for i := tc.validLen * embedDim; i < len(paddedData); i++ {
+				paddedData[i] = float32(rng.NormFloat64() * 3.0)
+			}
+
+			unpaddedIn := tensors.FromFlatDataAndDimensions(validData, 1, tc.validLen, embedDim)
+			defer unpaddedIn.FinalizeAll()
+			wantRes, err := unpaddedExec.Call(unpaddedIn)
+			require.NoError(t, err)
+			for _, r := range wantRes {
+				defer r.FinalizeAll()
+			}
+
+			paddedIn := tensors.FromFlatDataAndDimensions(paddedData, 1, tc.paddedLen, embedDim)
+			defer paddedIn.FinalizeAll()
+			seqLenT := tensors.FromValue(int32(tc.validLen))
+			defer seqLenT.FinalizeAll()
+			gotRes, err := paddedExec.Call(paddedIn, seqLenT)
+			require.NoError(t, err)
+			for _, r := range gotRes {
+				defer r.FinalizeAll()
+			}
+
+			var wantOut, gotOut, wantConv, gotConv, wantRec, gotRec []float32
+			wantRes[0].MustConstFlatData(func(flat any) { wantOut = flat.([]float32) })
+			gotRes[0].MustConstFlatData(func(flat any) { gotOut = flat.([]float32) })
+			wantRes[1].MustConstFlatData(func(flat any) { wantConv = flat.([]float32) })
+			gotRes[1].MustConstFlatData(func(flat any) { gotConv = flat.([]float32) })
+			wantRes[2].MustConstFlatData(func(flat any) { wantRec = flat.([]float32) })
+			gotRes[2].MustConstFlatData(func(flat any) { gotRec = flat.([]float32) })
+
+			for i := range tc.validLen * embedDim {
+				assert.InDeltaf(t, wantOut[i], gotOut[i], 1e-4, "out mismatch at %d", i)
+			}
+			require.Equal(t, len(wantConv), len(gotConv))
+			for i := range wantConv {
+				assert.InDeltaf(t, wantConv[i], gotConv[i], 1e-4, "convState mismatch at %d", i)
+			}
+			require.Equal(t, len(wantRec), len(gotRec))
+			for i := range wantRec {
+				assert.InDeltaf(t, wantRec[i], gotRec[i], 1e-4, "recurrentState mismatch at %d", i)
+			}
+		})
+	}
+}
