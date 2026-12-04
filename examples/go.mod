@@ -8,10 +8,10 @@ require (
 	github.com/daniellowtw/matlab v0.0.0-20190528220746-1ed1d96a6637
 	github.com/disintegration/imaging v1.6.2
 	github.com/go-gota/gota v0.12.0
-	github.com/gomlx/compute v0.1.38-0.20261202204132-eb46844b497a
-	github.com/gomlx/go-huggingface v0.4.45-0.20261202204350-efaa05f03b91
-	github.com/gomlx/gomlx v0.28.44-0.20261202204331-3522d3b261fa
-	github.com/gomlx/onnx-gomlx v0.5.41-0.20261202204413-2e7adc9c588f
+	github.com/gomlx/compute v0.1.38
+	github.com/gomlx/go-huggingface v0.4.45
+	github.com/gomlx/gomlx v0.28.44
+	github.com/gomlx/onnx-gomlx v0.5.41
 	github.com/janpfeifer/gonb v0.11.5
 	github.com/janpfeifer/must v0.2.0
 	github.com/pbnjay/memory v0.0.0-20210728143218-7b4eea64cf58
@@ -39,11 +39,11 @@ require (
 	github.com/gofrs/flock v0.13.0 // indirect
 	github.com/gofrs/uuid v4.4.0+incompatible // indirect
 	github.com/gomlx/bsplines v0.2.0 // indirect
-	github.com/gomlx/compute-cuda v0.1.2-0.20261202204243-50ddb67b2386 // indirect
-	github.com/gomlx/compute-onnx v0.1.39-0.20261202204246-a07726d35559 // indirect
+	github.com/gomlx/compute-cuda v0.1.2 // indirect
+	github.com/gomlx/compute-onnx v0.1.39 // indirect
 	github.com/gomlx/exceptions v0.0.3 // indirect
-	github.com/gomlx/go-darwinml v0.1.16-0.20261202204250-bb2257c1466e // indirect
-	github.com/gomlx/go-xla v0.4.38-0.20261202204254-8e0195843d79 // indirect
+	github.com/gomlx/go-darwinml v0.1.16 // indirect
+	github.com/gomlx/go-xla v0.4.38 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.0 // indirect
