@@ -544,6 +544,8 @@ func applyBackendActivationConfig(x *Node, cfg compute.ActivationConfig) *Node {
 		return activation.GeluApproximate(x)
 	case compute.ActivationSwiGLU:
 		return activation.SwiGLU(x)
+	case compute.ActivationSoftplus:
+		return activation.SoftplusWithBeta(x, cfg.EffectiveBeta())
 	default:
 		Panicf("nn.QuantizedDense: unsupported activation %v", cfg.Type)
 		return nil

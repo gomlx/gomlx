@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-const _TypeName = "NoneReluSigmoidHardSigmoidLeakyReluSeluSwishHardSwishSiluTanhGeluGeluApproxSwiGLU"
+const _TypeName = "NoneReluSigmoidHardSigmoidLeakyReluSeluSwishHardSwishSiluTanhGeluGeluApproxSwiGLUSoftplus"
 
-var _TypeIndex = [...]uint8{0, 4, 8, 15, 26, 35, 39, 44, 53, 57, 61, 65, 75, 81}
+var _TypeIndex = [...]uint8{0, 4, 8, 15, 26, 35, 39, 44, 53, 57, 61, 65, 75, 81, 89}
 
-const _TypeLowerName = "nonerelusigmoidhardsigmoidleakyreluseluswishhardswishsilutanhgelugeluapproxswiglu"
+const _TypeLowerName = "nonerelusigmoidhardsigmoidleakyreluseluswishhardswishsilutanhgelugeluapproxswiglusoftplus"
 
 func (i Type) String() string {
 	if i < 0 || i >= Type(len(_TypeIndex)-1) {
@@ -37,9 +37,10 @@ func _TypeNoOp() {
 	_ = x[TypeGelu-(10)]
 	_ = x[TypeGeluApprox-(11)]
 	_ = x[TypeSwiGLU-(12)]
+	_ = x[TypeSoftplus-(13)]
 }
 
-var _TypeValues = []Type{TypeNone, TypeRelu, TypeSigmoid, TypeHardSigmoid, TypeLeakyRelu, TypeSelu, TypeSwish, TypeHardSwish, TypeSilu, TypeTanh, TypeGelu, TypeGeluApprox, TypeSwiGLU}
+var _TypeValues = []Type{TypeNone, TypeRelu, TypeSigmoid, TypeHardSigmoid, TypeLeakyRelu, TypeSelu, TypeSwish, TypeHardSwish, TypeSilu, TypeTanh, TypeGelu, TypeGeluApprox, TypeSwiGLU, TypeSoftplus}
 
 var _TypeNameToValueMap = map[string]Type{
 	_TypeName[0:4]:        TypeNone,
@@ -68,6 +69,8 @@ var _TypeNameToValueMap = map[string]Type{
 	_TypeLowerName[65:75]: TypeGeluApprox,
 	_TypeName[75:81]:      TypeSwiGLU,
 	_TypeLowerName[75:81]: TypeSwiGLU,
+	_TypeName[81:89]:      TypeSoftplus,
+	_TypeLowerName[81:89]: TypeSoftplus,
 }
 
 var _TypeNames = []string{
@@ -84,6 +87,7 @@ var _TypeNames = []string{
 	_TypeName[61:65],
 	_TypeName[65:75],
 	_TypeName[75:81],
+	_TypeName[81:89],
 }
 
 // TypeString retrieves an enum value from the enum constants string name.

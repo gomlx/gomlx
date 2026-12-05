@@ -329,7 +329,7 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 	var betaNode *Node
 	if b.useDeltaRule {
 		bProj := b.dense(b.scope.In("in_proj_b"), x, b.numVHeads) // [B, S, numVHeads]
-		betaNode = Sigmoid(ConvertDType(bProj, dtypes.Float32))
+		betaNode = activation.Apply(activation.TypeSigmoid, ConvertDType(bProj, dtypes.Float32))
 		if validMask != nil {
 			betaNode = Where(BroadcastLike(ExpandDims(validMask, -1), betaNode), betaNode, ZerosLike(betaNode))
 		}
@@ -344,7 +344,7 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 		aF32 := ConvertDType(aProj, dtypes.Float32)
 		dtBiasF32 := Reshape(ConvertDType(dtBiasVar.NodeValue(g), dtypes.Float32), 1, 1, b.numVHeads)
 		negExpA := Reshape(Neg(Exp(ConvertDType(aLogVar.NodeValue(g), dtypes.Float32))), 1, 1, b.numVHeads)
-		logDecay = Mul(negExpA, Softplus(Add(aF32, dtBiasF32))) // [B, S, numVHeads]
+		logDecay = Mul(negExpA, activation.Softplus(Add(aF32, dtBiasF32))) // [B, S, numVHeads]
 
 	case DecayChannelWise:
 		aProj := b.dense(b.scope.In("in_proj_a"), x, b.numVHeads, b.headKDim) // [B, S, numVHeads, headKDim]
@@ -353,7 +353,7 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 		aF32 := ConvertDType(aProj, dtypes.Float32)
 		dtBiasF32 := Reshape(ConvertDType(dtBiasVar.NodeValue(g), dtypes.Float32), 1, 1, b.numVHeads, b.headKDim)
 		negExpA := Reshape(Neg(Exp(ConvertDType(aLogVar.NodeValue(g), dtypes.Float32))), 1, 1, b.numVHeads, b.headKDim)
-		logDecay = Mul(negExpA, Softplus(Add(aF32, dtBiasF32))) // [B, S, numVHeads, headKDim]
+		logDecay = Mul(negExpA, activation.Softplus(Add(aF32, dtBiasF32))) // [B, S, numVHeads, headKDim]
 	}
 	if logDecay != nil && validMask != nil {
 		// Zero logDecay at padded positions so exp(0) = 1.0 preserves the recurrent state unchanged.

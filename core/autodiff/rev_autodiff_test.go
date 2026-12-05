@@ -832,6 +832,21 @@ func TestGradientFusedActivation(t *testing.T) {
 				float32(3.0),
 				[]float32{0.0, 1.0},
 			}, xslices.Epsilon)
+
+		graphtest.RunTestGraphFnWithBackend(t, "FusedActivationSoftplus", backend,
+			func(g *Graph) (inputs, outputs []*Node) {
+				x := Const(g, []float32{-2.0, 0.0, 2.0})
+				y := graphbridge.FusedActivation(x, compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: 2.5})
+				loss := ReduceAllSum(y)
+				grad := autodiff.Gradient(loss, x)[0]
+				return []*Node{x}, []*Node{grad}
+			}, []any{
+				[]float32{
+					float32(1.0 / (1.0 + math.Exp(5.0))),
+					0.5,
+					float32(1.0 / (1.0 + math.Exp(-5.0))),
+				},
+			}, 1e-5)
 	})
 }
 

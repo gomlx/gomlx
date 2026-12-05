@@ -6,8 +6,9 @@ import (
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	. "github.com/gomlx/gomlx/core/graph"
-	"github.com/gomlx/gomlx/ml/layers/activation"
 	"github.com/gomlx/gomlx/core/tensors/images"
+	"github.com/gomlx/gomlx/ml/layers/activation"
+	"github.com/gomlx/gomlx/ml/nn"
 )
 
 // CausalDepthwiseConv1D computes a causal depthwise 1D convolution on channels-last input x
@@ -121,12 +122,14 @@ func causalDepthwiseConv1D(x, convState, weightKC, seqLen *Node, kernelSize int,
 // Weight has shape [D] (one-centered, i.e. NO +1.0 offset), and x and z have shape [..., D].
 func RMSNormGated(x, z, weight *Node, eps float64) *Node {
 	origDType := x.DType()
-	xF32 := ConvertDType(x, dtypes.Float32)
-	variance := ReduceAndKeep(Square(xF32), ReduceMean, -1)
-	normed := Mul(xF32, Rsqrt(AddScalar(variance, eps)))
-	if origDType != dtypes.Float32 {
-		normed = ConvertDType(ConvertDType(normed, origDType), dtypes.Float32)
+	gate := activation.Apply(activation.TypeSilu, ConvertDType(z, dtypes.Float32))
+	if origDType == dtypes.Float32 {
+		normedWeighted := nn.RMSNorm(x, ConvertDType(weight, dtypes.Float32), []int{-1}, eps, 0, dtypes.Float32)
+		return Mul(normedWeighted, gate)
 	}
+	// Preserve half-precision HF Qwen3_5RMSNormGated rounding: normalize in Float32, round to origDType,
+	// then multiply by weight_f32 and silu(z_f32) in Float32 before casting back to origDType.
+	normed := ConvertDType(nn.RMSNorm(x, nil, []int{-1}, eps, 0, dtypes.Float32), dtypes.Float32)
 	dim := x.Shape().Dim(-1)
 	wDims := make([]int, x.Rank())
 	for i := range x.Rank() - 1 {
@@ -134,7 +137,6 @@ func RMSNormGated(x, z, weight *Node, eps float64) *Node {
 	}
 	wDims[x.Rank()-1] = dim
 	w := Reshape(ConvertDType(weight, dtypes.Float32), wDims...)
-	gate := activation.Apply(activation.TypeSilu, ConvertDType(z, dtypes.Float32))
 	return ConvertDType(Mul(Mul(normed, w), gate), origDType)
 }
 
