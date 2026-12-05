@@ -13,7 +13,7 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/support/envutil"
 
-	. "github.com/gomlx/gomlx/core/graph"
+	"github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/internal/graphbridge"
 	"github.com/gomlx/gomlx/ml/model"
 	. "github.com/gomlx/gomlx/support/exceptions"
@@ -22,7 +22,7 @@ import (
 const (
 	// ParamActivation scope hyperparameter defines the activation to use, for models using ApplyFromScope.
 	// Available values are: `none`, `relu`, `leaky_relu`, `sigmoid`, `tanh`, `swish` (same as `silu`), `hard_swish`,
-	// `selu`, `gelu` or `gelu_approx`.
+	// `selu`, `gelu`, `gelu_approx`, `swiglu`, or `softplus`.
 	// The default is `relu`.
 	// See activations.TypeValues for complete list.
 	ParamActivation = "activation"
@@ -53,6 +53,8 @@ const (
 	TypeGeluApprox
 
 	TypeSwiGLU
+
+	TypeSoftplus
 )
 
 // ToBackend converts an activations.Type to the corresponding compute.ActivationConfig.
@@ -83,30 +85,46 @@ func (t Type) ToBackend() compute.ActivationConfig {
 		return compute.ActivationConfig{Type: compute.ActivationGeluApproximate}
 	case TypeSwiGLU:
 		return compute.ActivationConfig{Type: compute.ActivationSwiGLU}
+	case TypeSoftplus:
+		return compute.ActivationConfig{Type: compute.ActivationSoftplus}
 	default:
 		return compute.ActivationConfig{Type: compute.ActivationNone}
 	}
 }
 
 // applyActivation executes the activation function for act on x.
+func applyActivation(x *graph.Node, act Type, decomposed func() *graph.Node) *graph.Node {
+	return applyActivationConfig(x, act.ToBackend(), decomposed)
+}
+
+// applyActivationConfig executes the activation configured by cfg on x.
 // If the backend advertises FusedActivationVJP and fusion is enabled, it uses graphbridge.FusedActivation directly
-// without constructing the decomposed fallback graph.
+// without constructing the decomposed fallback graph (falling back only if the backend returns ErrNotImplemented for cfg).
 // Otherwise, it attempts graphbridge.FusedActivation via graphbridge.FusedOpCaller with the decomposed fallback.
-func applyActivation(x *Node, act Type, decomposed func() *Node) *Node {
-	cfg := act.ToBackend()
+func applyActivationConfig(x *graph.Node, cfg compute.ActivationConfig, decomposed func() *graph.Node) *graph.Node {
 	if cfg.Type == compute.ActivationNone {
 		return decomposed()
 	}
-	if enabled, err := envutil.ReadBool(FusionEnv, true); err != nil {
+	if enabled, err := envutil.ReadBool(graph.FusionEnv, true); err != nil {
 		panic(err)
 	} else if enabled {
 		backend := x.Graph().Backend()
 		if backend != nil && backend.Capabilities().Operations[compute.OpTypeFusedActivationVJP] {
-			return graphbridge.FusedActivation(x, cfg)
+			var res *graph.Node
+			err := TryCatch[error](func() {
+				res = graphbridge.FusedActivation(x, cfg)
+			})
+			if err == nil {
+				return res
+			}
+			if !compute.IsNotImplemented(err) {
+				panic(err)
+			}
+			return decomposed()
 		}
 	}
 	res, _ := graphbridge.FusedOpCaller(
-		func() *Node { return graphbridge.FusedActivation(x, cfg) },
+		func() *graph.Node { return graphbridge.FusedActivation(x, cfg) },
 		decomposed,
 		true,
 	)
@@ -119,7 +137,7 @@ func applyActivation(x *Node, act Type, decomposed func() *Node) *Node {
 // and applies it to x.
 //
 // It defaults to "relu".
-func ApplyFromScope(scope *model.Scope, x *Node) *Node {
+func ApplyFromScope(scope *model.Scope, x *graph.Node) *graph.Node {
 	activationName := model.GetParamOr(scope, ParamActivation, "relu")
 	return Apply(FromName(activationName), x)
 }
@@ -128,7 +146,7 @@ func ApplyFromScope(scope *model.Scope, x *Node) *Node {
 // The TypeNone activation is a no-op.
 //
 // See TypeValues for valid values.
-func Apply(activation Type, x *Node) *Node {
+func Apply(activation Type, x *graph.Node) *graph.Node {
 	switch activation {
 	case TypeNone:
 		return x
@@ -137,11 +155,11 @@ func Apply(activation Type, x *Node) *Node {
 	case TypeLeakyRelu:
 		return LeakyRelu(x)
 	case TypeSigmoid:
-		return applyActivation(x, TypeSigmoid, func() *Node { return Sigmoid(x) })
+		return applyActivation(x, TypeSigmoid, func() *graph.Node { return graph.Sigmoid(x) })
 	case TypeHardSigmoid:
 		return HardSigmoid(x)
 	case TypeTanh:
-		return applyActivation(x, TypeTanh, func() *Node { return Tanh(x) })
+		return applyActivation(x, TypeTanh, func() *graph.Node { return graph.Tanh(x) })
 	case TypeSwish, TypeSilu:
 		return Swish(x)
 	case TypeHardSwish:
@@ -154,6 +172,8 @@ func Apply(activation Type, x *Node) *Node {
 		return GeluApproximate(x)
 	case TypeSwiGLU:
 		return SwiGLU(x)
+	case TypeSoftplus:
+		return Softplus(x)
 	default:
 		Panicf("Apply got invalid activation value %q: options are %v", activation, TypeValues())
 	}
@@ -197,9 +217,9 @@ func FromName(activationName string) Type {
 }
 
 // Relu activation function. It returns Max(x, 0), and is commonly used as an activation function in neural networks.
-func Relu(x *Node) *Node {
-	return applyActivation(x, TypeRelu, func() *Node {
-		return Max(x, ZerosLike(x))
+func Relu(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeRelu, func() *graph.Node {
+		return graph.Max(x, graph.ZerosLike(x))
 	})
 }
 
@@ -207,8 +227,8 @@ func Relu(x *Node) *Node {
 // The `alpha` parameter is fixed at 0.3.
 //
 // It returns `x if x >= 0; alpha*x if x < 0`.
-func LeakyRelu(x *Node) *Node {
-	return applyActivation(x, TypeLeakyRelu, func() *Node {
+func LeakyRelu(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeLeakyRelu, func() *graph.Node {
 		return leakyReluDecomposed(x, 0.3)
 	})
 }
@@ -216,19 +236,19 @@ func LeakyRelu(x *Node) *Node {
 // LeakyReluWith activation function. It allows a small gradient when the unit is not active (x < 0).
 //
 // It returns `x if x >= 0; alpha*x if x < 0`.
-func LeakyReluWith(x *Node, alpha float64) *Node {
+func LeakyReluWith(x *graph.Node, alpha float64) *graph.Node {
 	if alpha == 0.3 {
 		return LeakyRelu(x)
 	}
 	return leakyReluDecomposed(x, alpha)
 }
 
-func leakyReluDecomposed(x *Node, alpha float64) *Node {
+func leakyReluDecomposed(x *graph.Node, alpha float64) *graph.Node {
 	g := x.Graph()
-	return Where(
-		GreaterOrEqual(x, ScalarZero(g, x.DType())),
+	return graph.Where(
+		graph.GreaterOrEqual(x, graph.ScalarZero(g, x.DType())),
 		x,
-		MulScalar(x, alpha))
+		graph.MulScalar(x, alpha))
 }
 
 // Swish activation (or SiLU) returns `x * Sigmoid(x)`.
@@ -242,17 +262,17 @@ func leakyReluDecomposed(x *Node, alpha float64) *Node {
 // [Ramachandran et al. 2017](https://arxiv.org/abs/1710.05941)
 //
 // Here the beta parameter is fixed at 1.0.
-func Swish(x *Node) *Node {
-	return applyActivation(x, TypeSwish, func() *Node {
-		return Mul(x, Sigmoid(x))
+func Swish(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeSwish, func() *graph.Node {
+		return graph.Mul(x, graph.Sigmoid(x))
 	})
 }
 
 // HardSigmoid activation function.
 //
 // It returns max(0, min(1, alpha*x + beta)) with default alpha=0.2, beta=0.5.
-func HardSigmoid(x *Node) *Node {
-	return applyActivation(x, TypeHardSigmoid, func() *Node {
+func HardSigmoid(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeHardSigmoid, func() *graph.Node {
 		return hardSigmoidDecomposed(x, 0.2, 0.5)
 	})
 }
@@ -260,17 +280,17 @@ func HardSigmoid(x *Node) *Node {
 // HardSigmoidWith activation function with configurable alpha and beta.
 //
 // It returns max(0, min(1, alpha*x + beta)).
-func HardSigmoidWith(x *Node, alpha, beta float64) *Node {
+func HardSigmoidWith(x *graph.Node, alpha, beta float64) *graph.Node {
 	if alpha == 0.2 && beta == 0.5 {
 		return HardSigmoid(x)
 	}
 	return hardSigmoidDecomposed(x, alpha, beta)
 }
 
-func hardSigmoidDecomposed(x *Node, alpha, beta float64) *Node {
+func hardSigmoidDecomposed(x *graph.Node, alpha, beta float64) *graph.Node {
 	g := x.Graph()
-	result := AddScalar(MulScalar(x, alpha), beta)
-	return Min(Max(result, ScalarZero(g, x.DType())), ScalarOne(g, x.DType()))
+	result := graph.AddScalar(graph.MulScalar(x, alpha), beta)
+	return graph.Min(graph.Max(result, graph.ScalarZero(g, x.DType())), graph.ScalarOne(g, x.DType()))
 }
 
 // HardSwish activation function.
@@ -280,11 +300,11 @@ func hardSigmoidDecomposed(x *Node, alpha, beta float64) *Node {
 // See [1] for details and analysis.
 //
 // [1]: "Evaluating Model Performance with Hard-Swish Activation Function Adjustments", https://arxiv.org/abs/2410.06879
-func HardSwish(x *Node) *Node {
-	return applyActivation(x, TypeHardSwish, func() *Node {
+func HardSwish(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeHardSwish, func() *graph.Node {
 		g := x.Graph()
-		scale := Scalar(g, x.DType(), 1.0/6.0)
-		bias := Scalar(g, x.DType(), 0.5)
+		scale := graph.Scalar(g, x.DType(), 1.0/6.0)
+		bias := graph.Scalar(g, x.DType(), 0.5)
 		return HardSwishWith(x, scale, bias)
 	})
 }
@@ -301,9 +321,9 @@ func HardSwish(x *Node) *Node {
 // See HardSwish for the default parameters and [1] for details and analysis.
 //
 // [1]: "Evaluating Model Performance with Hard-Swish Activation Function Adjustments", https://arxiv.org/abs/2410.06879
-func HardSwishWith(x, scale, bias *Node) *Node {
-	return Mul(x,
-		ClipScalar(Add(Mul(x, scale), bias), 0, 1)) // (x·scale+bias) cliped to [0, 1].
+func HardSwishWith(x, scale, bias *graph.Node) *graph.Node {
+	return graph.Mul(x,
+		graph.ClipScalar(graph.Add(graph.Mul(x, scale), bias), 0, 1)) // (x·scale+bias) cliped to [0, 1].
 }
 
 const (
@@ -317,13 +337,13 @@ const (
 //
 // Ideally, it should be matched with a "LecunNormal initializer" and the dropout variant called "AlphaDropout"
 // -- TODO, neither are implemented yet.
-func Selu(x *Node) *Node {
-	return applyActivation(x, TypeSelu, func() *Node {
-		xWhere := Where(GreaterThan(x, ScalarZero(x.Graph(), x.DType())),
+func Selu(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeSelu, func() *graph.Node {
+		xWhere := graph.Where(graph.GreaterThan(x, graph.ScalarZero(x.Graph(), x.DType())),
 			x,
-			MulScalar(MinusOne(Exp(x)), SeluAlpha),
+			graph.MulScalar(graph.MinusOne(graph.Exp(x)), SeluAlpha),
 		)
-		return MulScalar(xWhere, SeluScale)
+		return graph.MulScalar(xWhere, SeluScale)
 	})
 }
 
@@ -336,11 +356,11 @@ func Selu(x *Node) *Node {
 //
 // The exact version is slower in TPUs due to the "Erf" function, but some argue it is more stable. See discussion in:
 // https://github.com/jax-ml/jax/issues/4428
-func Gelu(x *Node) *Node {
-	return applyActivation(x, TypeGelu, func() *Node {
+func Gelu(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeGelu, func() *graph.Node {
 		// Φ(x) = 0.5 * (1 + Erf(x / √2))
-		cdf := MulScalar(AddScalar(Erf(DivScalar(x, math.Sqrt2)), 1), 0.5)
-		return Mul(x, cdf)
+		cdf := graph.MulScalar(graph.AddScalar(graph.Erf(graph.DivScalar(x, math.Sqrt2)), 1), 0.5)
+		return graph.Mul(x, cdf)
 	})
 }
 
@@ -353,13 +373,13 @@ func Gelu(x *Node) *Node {
 //
 // The exact version is slower in TPUs, some argue it is more stable. See discussion in:
 // https://github.com/jax-ml/jax/issues/4428
-func GeluApproximate(x *Node) *Node {
-	return applyActivation(x, TypeGeluApprox, func() *Node {
-		cdfApprox := Add(x, MulScalar(PowScalar(x, 3), 0.044715))
+func GeluApproximate(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeGeluApprox, func() *graph.Node {
+		cdfApprox := graph.Add(x, graph.MulScalar(graph.PowScalar(x, 3), 0.044715))
 		sqrt2ByPi := math.Sqrt(2.0 / math.Pi)
-		cdfApprox = Tanh(MulScalar(cdfApprox, sqrt2ByPi))
-		cdfApprox = MulScalar(OnePlus(cdfApprox), 0.5)
-		return Mul(x, cdfApprox)
+		cdfApprox = graph.Tanh(graph.MulScalar(cdfApprox, sqrt2ByPi))
+		cdfApprox = graph.MulScalar(graph.OnePlus(cdfApprox), 0.5)
+		return graph.Mul(x, cdfApprox)
 	})
 }
 
@@ -372,17 +392,47 @@ func GeluApproximate(x *Node) *Node {
 // SwiGLU(x) = Swish(x_gate) * x_value
 //
 // Where Swish(x) = x * sigmoid(x).
-func SwiGLU(x *Node) *Node {
+func SwiGLU(x *graph.Node) *graph.Node {
 	shape := x.Shape()
 	lastDim := shape.Dim(-1)
 	if lastDim%2 != 0 {
 		Panicf("SwiGLU expects the last dimension to be divisible by 2, got shape %s", x.Shape())
 	}
-	return applyActivation(x, TypeSwiGLU, func() *Node {
+	return applyActivation(x, TypeSwiGLU, func() *graph.Node {
 		halfDim := lastDim / 2
 		// Split into gate and value.
-		gate := SliceAxis(x, -1, AxisRangeFromStart(halfDim))
-		value := SliceAxis(x, -1, AxisRangeToEnd(halfDim))
-		return Mul(Swish(gate), value)
+		gate := graph.SliceAxis(x, -1, graph.AxisRangeFromStart(halfDim))
+		value := graph.SliceAxis(x, -1, graph.AxisRangeToEnd(halfDim))
+		return graph.Mul(Swish(gate), value)
+	})
+}
+
+// Softplus activation function: Softplus(x) = log(1 + exp(x)).
+//
+// It is a smooth approximation to ReLU with default beta = 1.0.
+// See SoftplusWithBeta for a custom beta scaling parameter.
+func Softplus(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeSoftplus, func() *graph.Node {
+		return graph.Softplus(x)
+	})
+}
+
+// SoftplusWithBeta computes the parameterized Softplus activation:
+//
+//	Softplus(x; beta) = (1 / beta) * log(1 + exp(beta * x))
+//
+// beta must be finite and strictly positive (> 0). For beta == 1.0, this is equivalent to Softplus(x).
+func SoftplusWithBeta(x *graph.Node, beta float64) *graph.Node {
+	if beta <= 0 || math.IsNaN(beta) || math.IsInf(beta, 0) {
+		Panicf("SoftplusWithBeta requires finite beta > 0, got %v", beta)
+	}
+	if beta == 1.0 {
+		return Softplus(x)
+	}
+	return applyActivationConfig(x, compute.ActivationConfig{
+		Type: compute.ActivationSoftplus,
+		Beta: beta,
+	}, func() *graph.Node {
+		return graph.DivScalar(graph.Softplus(graph.MulScalar(x, beta)), beta)
 	})
 }

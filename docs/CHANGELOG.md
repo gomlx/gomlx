@@ -1,5 +1,13 @@
 ## Unreleased
 
+- 2026-12-05:
+  - `ml/layers/activation`, `ml/nn`, `core/autodiff`:
+    - Added `TypeSoftplus`, `Softplus(x)`, and `SoftplusWithBeta(x, beta)` in `ml/layers/activation` (`activation.go`, `gen_type_enumer.go`, `activation_test.go`), dispatching to `FusedActivation(compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: beta})` with automatic decomposed `graph.Softplus` fallback (including graceful `ErrNotImplemented` fallback on backends advertising `OpTypeFusedActivationVJP` that do not yet support a specific `ActivationConfig`).
+    - Wired `compute.ActivationSoftplus` in `ml/nn/quantized_dense.go` (`applyBackendActivationConfig`) and added forward and autodiff VJP tests across official backends in `ml/layers/activation/activation_test.go` and `core/autodiff/rev_autodiff_test.go`.
+  - `ml/layers/attention/linear`:
+    - Switched `RMSNormGated` (`ops.go`) to use `nn.RMSNorm` (`FusedLayerNorm` with `RMSNorm: true`), collapsing 7 decomposed ops per Gated DeltaNet layer while preserving half-precision rounding parity.
+    - Switched `Builder` (`builder.go`) to use `activation.Apply(activation.TypeSigmoid, ...)` for `in_proj_b` and `activation.Softplus(...)` for `in_proj_a + dt_bias`, enabling compile-time activation fusion into `in_proj_b` and collapsing 8 decomposed Softplus ops per layer into a single `FusedActivation(ActivationSoftplus)` node.
+
 - 2026-12-04:
   - `ml/layers/attention/linear`, `ml/zoo/transformer`:
     - Fixed right-padded `SeqLen` / `AttentionMask` handling with state caching (`DoneWithState`) in `linear.Builder` (`builder.go`, `ops.go`): zeroed `logDecay`, `beta`, and post-conv `mixedQKV` at padded positions so padded steps leave the recurrent state unchanged, and extracted `newConvState` at `seqLen : seqLen+kernelSize-1` instead of the end of the padded buffer.

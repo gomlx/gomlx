@@ -1,8 +1,9 @@
 // Copyright 2023-2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
 
-package activation
+package activation_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/gomlx/compute"
@@ -11,6 +12,7 @@ import (
 	"github.com/gomlx/gomlx/core/autodiff"
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/core/graph/graphtest"
+	"github.com/gomlx/gomlx/ml/layers/activation"
 	"github.com/gomlx/gomlx/support/testutil"
 	"github.com/stretchr/testify/assert"
 )
@@ -21,7 +23,7 @@ func TestRelu(t *testing.T) {
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0, -1, 2, -3, 4, -5, 6})
 				inputs = []*Node{x}
-				outputs = []*Node{Relu(x)}
+				outputs = []*Node{activation.Relu(x)}
 				return
 			}, []any{
 				[]float32{0, 0, 2, 0, 4, 0, 6},
@@ -35,7 +37,7 @@ func TestLeakyReluWithAlpha(t *testing.T) {
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0, -1, 2, -3, 4, -5, 6})
 				inputs = []*Node{x}
-				outputs = []*Node{LeakyReluWith(x, 0.1)}
+				outputs = []*Node{activation.LeakyReluWith(x, 0.1)}
 				return
 			}, []any{
 				[]float32{0, -0.1, 2, -0.3, 4, -0.5, 6},
@@ -49,7 +51,7 @@ func TestSwish(t *testing.T) {
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0, -1, 2, -3, 4, -5, 6})
 				inputs = []*Node{x}
-				outputs = []*Node{Swish(x)}
+				outputs = []*Node{activation.Swish(x)}
 				return
 			}, []any{
 				[]float32{0, -0.26894143, 1.7615942, -0.14227763, 3.928055, -0.03346425, 5.9851646},
@@ -63,7 +65,7 @@ func TestSelu(t *testing.T) {
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0, -1, 2, -3, 4, -5, 6})
 				inputs = []*Node{x}
-				outputs = []*Node{Selu(x)}
+				outputs = []*Node{activation.Selu(x)}
 				return
 			}, []any{
 				[]float32{0., -1.1113307, 2.101402, -1.6705687, 4.202804, -1.7462534, 6.304206},
@@ -78,7 +80,7 @@ func TestGelu(t *testing.T) {
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0, -1, 2, -3, 4, -5, 6})
 				inputs = []*Node{x}
-				outputs = []*Node{Gelu(x)}
+				outputs = []*Node{activation.Gelu(x)}
 				return
 			}, []any{
 				[]float32{0, -0.15865526, 1.9544997, -4.0496886e-03, 3.9998736, -1.3411045e-06, 6},
@@ -89,7 +91,7 @@ func TestGelu(t *testing.T) {
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0, -1, 2, -3, 4, -5, 6})
 				inputs = []*Node{x}
-				outputs = []*Node{GeluApproximate(x)}
+				outputs = []*Node{activation.GeluApproximate(x)}
 				return
 			}, []any{
 				[]float32{0, -0.15880796, 1.9545977, -3.6375225e-03, 3.9999294, 0, 6},
@@ -103,7 +105,7 @@ func TestHardSwish(t *testing.T) {
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0, -1, 2, -3, 4, -5, 6})
 				inputs = []*Node{x}
-				outputs = []*Node{HardSwish(x)}
+				outputs = []*Node{activation.HardSwish(x)}
 				return
 			}, []any{
 				[]float32{0, -0.33333334, 1.6666666, 0, 4, 0, 6},
@@ -120,7 +122,7 @@ func TestSwiGLU(t *testing.T) {
 					{-1, -2, 4, 5},
 				})
 				inputs = []*Node{x}
-				outputs = []*Node{SwiGLU(x), Apply(TypeSwiGLU, x)}
+				outputs = []*Node{activation.SwiGLU(x), activation.Apply(activation.TypeSwiGLU, x)}
 				return
 			}, []any{
 				[][]float32{
@@ -137,8 +139,55 @@ func TestSwiGLU(t *testing.T) {
 		assert.Panics(t, func() {
 			g := NewGraph(backend, "test_panic")
 			x := Const(g, []float32{1, 2, 3})
-			SwiGLU(x)
+			activation.SwiGLU(x)
 		})
+	})
+}
+
+func TestSoftplus(t *testing.T) {
+	softplusRef := func(x, beta float64) float32 {
+		z := beta * x
+		if z > 0 {
+			return float32((z + math.Log1p(math.Exp(-z))) / beta)
+		}
+		return float32(math.Log1p(math.Exp(z)) / beta)
+	}
+	xs := []float32{-50, -3, -1, 0, 1, 3, 50}
+	wantDefault := make([]float32, len(xs))
+	wantBetaHalf := make([]float32, len(xs))
+	wantBeta25 := make([]float32, len(xs))
+	for i, v := range xs {
+		wantDefault[i] = softplusRef(float64(v), 1.0)
+		wantBetaHalf[i] = softplusRef(float64(v), 0.5)
+		wantBeta25[i] = softplusRef(float64(v), 2.5)
+	}
+
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		graphtest.RunTestGraphFnWithBackend(t, "Softplus", backend,
+			func(g *Graph) (inputs, outputs []*Node) {
+				x := Const(g, xs)
+				inputs = []*Node{x}
+				outputs = []*Node{
+					activation.Softplus(x),
+					activation.Apply(activation.TypeSoftplus, x),
+					activation.SoftplusWithBeta(x, 0.5),
+					activation.SoftplusWithBeta(x, 2.5),
+				}
+				return
+			}, []any{
+				wantDefault,
+				wantDefault,
+				wantBetaHalf,
+				wantBeta25,
+			}, 1e-5)
+
+		for _, badBeta := range []float64{0, -1.0, math.NaN(), math.Inf(1)} {
+			assert.Panics(t, func() {
+				g := NewGraph(backend, "softplus_bad_beta")
+				x := Const(g, []float32{1, 2, 3})
+				activation.SoftplusWithBeta(x, badBeta)
+			})
+		}
 	})
 }
 
@@ -148,7 +197,7 @@ func TestActivationGradients(t *testing.T) {
 		graphtest.RunTestGraphFnWithBackend(t, "ReluGradient", backend,
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{-2.0, 3.0})
-				y := Relu(x)
+				y := activation.Relu(x)
 				loss := ReduceAllSum(y)
 				grad := autodiff.Gradient(loss, x)[0]
 				return []*Node{x}, []*Node{loss, grad}
@@ -161,7 +210,7 @@ func TestActivationGradients(t *testing.T) {
 		graphtest.RunTestGraphFnWithBackend(t, "GeluGradient", backend,
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0.0, 1.0})
-				y := Gelu(x)
+				y := activation.Gelu(x)
 				loss := ReduceAllSum(y)
 				grad := autodiff.Gradient(loss, x)[0]
 				return []*Node{x}, []*Node{loss, grad}
@@ -174,7 +223,7 @@ func TestActivationGradients(t *testing.T) {
 		graphtest.RunTestGraphFnWithBackend(t, "SwishGradient", backend,
 			func(g *Graph) (inputs, outputs []*Node) {
 				x := Const(g, []float32{0.0})
-				y := Swish(x)
+				y := activation.Swish(x)
 				loss := ReduceAllSum(y)
 				grad := autodiff.Gradient(loss, x)[0]
 				return []*Node{x}, []*Node{loss, grad}
@@ -182,6 +231,30 @@ func TestActivationGradients(t *testing.T) {
 				float32(0.0),
 				[]float32{0.5},
 			}, xslices.Epsilon)
+
+		// Test Softplus gradient (default beta=1.0 and custom beta=2.5)
+		sigmoidF32 := func(z float64) float32 { return float32(1.0 / (1.0 + math.Exp(-z))) }
+		graphtest.RunTestGraphFnWithBackend(t, "SoftplusGradient", backend,
+			func(g *Graph) (inputs, outputs []*Node) {
+				x := Const(g, []float32{-2.0, 0.0, 2.0})
+				y := activation.Softplus(x)
+				loss := ReduceAllSum(y)
+				grad := autodiff.Gradient(loss, x)[0]
+				return []*Node{x}, []*Node{grad}
+			}, []any{
+				[]float32{sigmoidF32(-2.0), 0.5, sigmoidF32(2.0)},
+			}, 1e-5)
+
+		graphtest.RunTestGraphFnWithBackend(t, "SoftplusWithBetaGradient", backend,
+			func(g *Graph) (inputs, outputs []*Node) {
+				x := Const(g, []float32{-2.0, 0.0, 2.0})
+				y := activation.SoftplusWithBeta(x, 2.5)
+				loss := ReduceAllSum(y)
+				grad := autodiff.Gradient(loss, x)[0]
+				return []*Node{x}, []*Node{grad}
+			}, []any{
+				[]float32{sigmoidF32(-5.0), 0.5, sigmoidF32(5.0)},
+			}, 1e-5)
 	})
 }
 
