@@ -9,8 +9,11 @@ import (
 
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
+	"github.com/gomlx/compute/support/xslices"
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/core/graph/graphtest"
+	"github.com/gomlx/gomlx/core/tensors"
+	"github.com/stretchr/testify/require"
 
 	_ "github.com/gomlx/gomlx/backends/default"
 )
@@ -88,6 +91,59 @@ func TestLSTM(t *testing.T) {
 				outputs = []*Node{lastHiddenState, lastCellState}
 				return
 			}, want[dirIdx], 1e-4)
+	}
+}
+
+func TestLSTMDynamicSequence(t *testing.T) {
+	backend := graphtest.BuildTestBackend()
+	if !backend.Capabilities().HasDynamicShapes() {
+		t.Skipf("backend %q does not support dynamic shapes", backend.Name())
+	}
+
+	const batchSize, featuresSize, hiddenSize = 2, 2, 3
+	for _, direction := range []DirectionType{DirForward, DirReverse, DirBidirectional} {
+		t.Run(direction.String(), func(t *testing.T) {
+			buildFn := func(g *Graph, inputs []*Node) []*Node {
+				x, lengths := inputs[0], inputs[1]
+				numDirections := 1
+				if direction == DirBidirectional {
+					numDirections = 2
+				}
+				makeWeights := func(dims ...int) *Node {
+					v := IotaFull(g, shapes.Make(dtypes.Float32, dims...))
+					return MulScalar(AddScalar(v, 1), 0.01)
+				}
+				inputsW := makeWeights(numDirections, 4, hiddenSize, featuresSize)
+				recurrentW := makeWeights(numDirections, 4, hiddenSize, hiddenSize)
+				biases := makeWeights(numDirections, 8, hiddenSize)
+				layer := NewWithWeights(x, inputsW, recurrentW, biases, nil).
+					Direction(direction).
+					Ragged(lengths)
+				all, hidden, cell := layer.Done()
+				return []*Node{all, hidden, cell}
+			}
+			staticExec := MustNewExec(backend, buildFn)
+			dynamicExec := MustNewExec(backend, buildFn).WithDynamicAxes(
+				[]string{"", "sequence", ""}, []string{""})
+
+			// Reuse one dynamic executable across different runtime sequence lengths.
+			for _, seqLen := range []int{1, 3, 5} {
+				xValues := make([]float32, batchSize*seqLen*featuresSize)
+				for i := range xValues {
+					xValues[i] = float32((i%11)-5) * 0.1
+				}
+				x := tensors.FromFlatDataAndDimensions(xValues, batchSize, seqLen, featuresSize)
+				lengths := tensors.FromValue([]int32{int32(seqLen), int32(max(1, seqLen-1))})
+				staticOutputs := staticExec.MustCall(x, lengths)
+				dynamicOutputs := dynamicExec.MustCall(x, lengths)
+				for i := range staticOutputs {
+					require.Equalf(t, staticOutputs[i].Shape().Dimensions, dynamicOutputs[i].Shape().Dimensions,
+						"direction %s, sequence length %d, output %d", direction, seqLen, i)
+					require.Truef(t, xslices.SlicesInDelta(staticOutputs[i].Value(), dynamicOutputs[i].Value(), 1e-5),
+						"static and dynamic outputs differ for direction %s, sequence length %d, output %d", direction, seqLen, i)
+				}
+			}
+		})
 	}
 }
 

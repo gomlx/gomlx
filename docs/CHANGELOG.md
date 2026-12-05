@@ -3,6 +3,8 @@
 ## Unreleased
 
 - 2026-12-05:
+  - `ml/layers/lstm`:
+    - Added graph-loop execution for dynamically sized sequence axes, preserving the runtime sequence length in `allHiddenStates`.
   - `ml/layers/activation`, `ml/nn`, `core/autodiff`:
     - Added `TypeSoftplus`, `Softplus(x)`, and `SoftplusWithBeta(x, beta)` in `ml/layers/activation` (`activation.go`, `gen_type_enumer.go`, `activation_test.go`), dispatching to `FusedActivation(compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: beta})` with automatic decomposed `graph.Softplus` fallback (including graceful `ErrNotImplemented` fallback on backends advertising `OpTypeFusedActivationVJP` that do not yet support a specific `ActivationConfig`).
     - Wired `compute.ActivationSoftplus` in `ml/nn/quantized_dense.go` (`applyBackendActivationConfig`) and added forward and autodiff VJP tests across official backends in `ml/layers/activation/activation_test.go` and `core/autodiff/rev_autodiff_test.go`.

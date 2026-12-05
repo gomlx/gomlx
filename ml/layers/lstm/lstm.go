@@ -7,8 +7,8 @@
 // components, and forget gate activations, that allow the gradients to flow through the network without vanishing
 // as quickly.
 //
-// Since GoMLX doesn't implement loops, the size of the graph will be O(N) on the size of the sequence -- each
-// step of the LSTM is instantiated as its own graph nodes.
+// For statically sized sequences, each step is instantiated as its own graph nodes, so the graph size is O(N)
+// in the sequence length. Dynamic sequences use a graph loop instead.
 //
 // In any case, if not for educational or historical reasons, consider using transformer or (dilated) convolution layers
 // instead.
@@ -23,6 +23,8 @@
 package lstm
 
 import (
+	"fmt"
+
 	"github.com/gomlx/compute/shapes"
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/ml/model"
@@ -204,6 +206,9 @@ func (l *LSTM) Done() (allHiddenStates, lastHiddenState, lastCellState *Node) {
 		biasX = ExpandAxes(biasX, 2, 3)                             // Create batchSize and seqLen axes.
 		projX = Add(projX, biasX)
 	}
+	if sequenceSize == shapes.DynamicDim {
+		return l.doneDynamicSequence(projX, recurrentW, biasesW, peepholeW)
+	}
 
 	// Starting states: h_{i-1} and c_{i-1} so to say.
 	prevHidden, prevCell := make([]*Node, numDirections), make([]*Node, numDirections) // One for each direction.
@@ -305,4 +310,132 @@ func (l *LSTM) Done() (allHiddenStates, lastHiddenState, lastCellState *Node) {
 		allHiddenStates = Reshape(allHiddenStates, sequenceSize, 1, batchSize, hiddenSize)
 	}
 	return
+}
+
+// doneDynamicSequence runs the recurrent steps in a graph While loop when the
+// sequence length is known only at execution time. The state includes a
+// dynamic-sized output buffer, so the result retains the same runtime length
+// as the input.
+func (l *LSTM) doneDynamicSequence(projX, recurrentW, biasesW, peepholeW *Node) (allHiddenStates, lastHiddenState, lastCellState *Node) {
+	g := l.x.Graph()
+	dtype := l.x.DType()
+	indexType := g.DynamicDimDType()
+	sequenceSize := DimensionSize(l.x, 1)
+	batchSize, hiddenSize := l.batchSize, l.hiddenSize
+	numDirections := l.NumDirections()
+	sequenceAxis := shapes.UniqueAxisName("lstm_sequence")
+	sequenceShape := shapes.MakeDynamic(dtype, []int{shapes.DynamicDim, batchSize, hiddenSize}, []string{sequenceAxis, "", ""})
+	outputZeros := func() *Node {
+		return DynamicBroadcastToDims(ScalarZero(g, dtype), NamedDynamicDim(sequenceAxis, sequenceSize), StaticDim(batchSize), StaticDim(hiddenSize))
+	}
+	stateShapes := make([]shapes.Shape, 0, 1+numDirections*3)
+	stateShapes = append(stateShapes, shapes.Make(indexType))
+	for range numDirections * 2 {
+		stateShapes = append(stateShapes, shapes.Make(dtype, batchSize, hiddenSize))
+	}
+	for range numDirections {
+		stateShapes = append(stateShapes, sequenceShape)
+	}
+	initialState := make([]*Node, 0, len(stateShapes))
+	initialState = append(initialState, Scalar(g, indexType, 0))
+	for dir := range numDirections {
+		if l.initialHiddenState == nil {
+			initialState = append(initialState, Zeros(g, shapes.Make(dtype, batchSize, hiddenSize)))
+		} else {
+			l.initialHiddenState.AssertDims(numDirections, batchSize, hiddenSize)
+			initialState = append(initialState, Squeeze(Slice(l.initialHiddenState, AxisElem(dir)), 0))
+		}
+	}
+	for dir := range numDirections {
+		if l.initialCellState == nil {
+			initialState = append(initialState, Zeros(g, shapes.Make(dtype, batchSize, hiddenSize)))
+		} else {
+			l.initialCellState.AssertDims(numDirections, batchSize, hiddenSize)
+			initialState = append(initialState, Squeeze(Slice(l.initialCellState, AxisElem(dir)), 0))
+		}
+	}
+	for range numDirections {
+		initialState = append(initialState, outputZeros())
+	}
+
+	cond := NewClosure(g, func(g *Graph) []*Node {
+		var iteration *Node
+		for i, shape := range stateShapes {
+			stateValue := Parameter(g, fmt.Sprintf("state_%d", i), shape)
+			if i == 0 {
+				iteration = stateValue
+			}
+		}
+		return []*Node{LessThan(iteration, sequenceSize)}
+	})
+	body := NewClosure(g, func(g *Graph) []*Node {
+		state := make([]*Node, len(stateShapes))
+		for i, shape := range stateShapes {
+			state[i] = Parameter(g, fmt.Sprintf("state_%d", i), shape)
+		}
+		iteration := state[0]
+		next := make([]*Node, len(state))
+		next[0] = Add(iteration, Scalar(g, indexType, 1))
+		for dir := range numDirections {
+			hidden := state[1+dir]
+			cell := state[1+numDirections+dir]
+			seqPos := iteration
+			if dir == 1 || l.direction == DirReverse {
+				seqPos = Sub(Sub(sequenceSize, Scalar(g, indexType, 1)), iteration)
+			}
+			dirWeights := Squeeze(Slice(recurrentW, AxisElem(dir)), 0)
+			projState := Einsum("bh,njh->nbj", hidden, dirWeights)
+			biasState := Slice(biasesW, AxisElem(dir), AxisRangeToEnd(4))
+			biasState = Reshape(biasState, 4, 1, hiddenSize)
+			projState = Add(projState, biasState)
+			sliceFn := func(gate int) *Node {
+				starts := Stack([]*Node{
+					Scalar(g, indexType, dir),
+					Scalar(g, indexType, gate),
+					seqPos,
+				}, 0)
+				projection := GatherSlices(projX, []int{0, 1, 3}, starts, []int{1, 1, 1}, false)
+				projection = Squeeze(projection, 0, 1, 3)
+				recurrent := Squeeze(Slice(projState, AxisElem(gate)), 0)
+				return Add(projection, recurrent)
+			}
+			gateProjection := func(gate int, gateCell *Node) *Node {
+				projection := sliceFn(gate)
+				if l.usePeephole {
+					p := Slice(peepholeW, AxisElem(dir), AxisElem(gate))
+					projection = Add(projection, Mul(gateCell, Reshape(p, 1, hiddenSize)))
+				}
+				return projection
+			}
+			iT := l.activations[dir][0](gateProjection(0, cell))
+			fT := l.activations[dir][0](gateProjection(2, cell))
+			cT := l.activations[dir][1](sliceFn(3))
+			newCell := Add(Mul(cell, fT), Mul(cT, iT))
+			oT := l.activations[dir][0](gateProjection(1, newCell))
+			newHidden := Mul(oT, l.activations[dir][2](newCell))
+			if l.xLengths != nil {
+				masked := GreaterOrEqual(ConvertDType(seqPos, l.xLengths.DType()), l.xLengths)
+				masked = ExpandAxes(masked, -1)
+				newHidden = Where(masked, hidden, newHidden)
+				newCell = Where(masked, cell, newCell)
+			}
+			next[1+dir] = newHidden
+			next[1+numDirections+dir] = newCell
+			output := state[1+numDirections*2+dir]
+			update := ExpandAxes(newHidden, 0)
+			start := []*Node{seqPos, Scalar(g, indexType, 0), Scalar(g, indexType, 0)}
+			next[1+numDirections*2+dir] = DynamicUpdateSlice(output, update, start)
+		}
+		return next
+	})
+	state := While(cond, body, initialState...)
+	lastHiddenState = Stack(state[1:1+numDirections], 0)
+	lastCellState = Stack(state[1+numDirections:1+numDirections*2], 0)
+	outputs := state[1+numDirections*2:]
+	if numDirections == 1 {
+		allHiddenStates = ExpandAxes(outputs[0], 1)
+	} else {
+		allHiddenStates = Stack(outputs, 1)
+	}
+	return allHiddenStates, lastHiddenState, lastCellState
 }
