@@ -7,7 +7,7 @@
 [![Apache 2.0 License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/gomlx/gomlx/blob/main/LICENSE)
 [![Slack](https://img.shields.io/badge/Slack-GoMLX-purple.svg?logo=slack)](https://gophers.slack.com/archives/gomlx)
 [![Mentioned in Awesome Go](https://awesome.re/badge.svg)](https://github.com/avelino/awesome-go#machine-learning)
-[![Sponsor GoMLX](https://img.shields.io/badge/Sponsor-GoMLX-pink?logo=github&style=round-square)](https://github.com/gomlx/gomlx/blob/main/README.md#-support-the-project)
+[![Sponsor GoMLX](https://img.shields.io/badge/Sponsor-GoMLX-pink?logo=github&style=round-square)](https://github.com/sponsors/gomlx)
 <br/>
 [![Linux/amd64 Tests](https://github.com/gomlx/gomlx/actions/workflows/linux_amd64_tests.yaml/badge.svg)](https://github.com/gomlx/gomlx/actions/workflows/linux_amd64_tests.yaml)
 [![Linux/arm64 Tests](https://github.com/gomlx/gomlx/actions/workflows/linux_arm64_tests.yaml/badge.svg)](https://github.com/gomlx/gomlx/actions/workflows/linux_arm64_tests.yaml)
@@ -413,10 +413,7 @@ See the section Support above to get in touch (Slack channel or Google Groups)!
 
 ## 💖 Support the Project
 
-If you find this project helpful, please consider donating (using Stripe.com):
-
-- [GoMLX Sponsorship for Users](https://donate.stripe.com/aFa6oGcrmghAaItbo4gnK00)
-- [GoMLX Sponsorship for Organizations](https://donate.stripe.com/dRmdR80IEc1k5o92RygnK01)
+If you find this project helpful, please consider [supporting our work through GitHub Sponsors](https://github.com/sponsors/gomlx).
 
 Your contribution helps us (currently mostly [me](https://github.com/janpfeifer)) dedicate more time to maintenance
 and add new features for the entire GoMLX ecosystem.
