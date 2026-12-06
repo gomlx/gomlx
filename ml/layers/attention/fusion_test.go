@@ -451,27 +451,47 @@ func TestCoreRejectsSeqLensWithMask(t *testing.T) {
 		"panic must come from the Core seqlens/mask guard, not an incidental LogicalAnd type error")
 }
 
-// TestCoreRejectsSeqLensWithNonBSHD pins the Core-level guard that seqlens require LayoutBSHD,
-// since buildSeqLenPaddingMask is BSHD-only. Passing seqlens with LayoutBHSD must panic.
-func TestCoreRejectsSeqLensWithNonBSHD(t *testing.T) {
+// TestCoreSeqLensWithBHSD verifies that Core supports QuerySeqLen/KVSeqLen with LayoutBHSD
+// and matches LayoutBSHD (transposed) on both fused and decomposed paths.
+func TestCoreSeqLensWithBHSD(t *testing.T) {
 	backend := testutil.BuildTestBackend()
-	const B, H, S, D = 1, 2, 8, 8
-	// BHSD layout: [batch, heads, seq, dim].
-	q := tensors.FromFlatDataAndDimensions(randFlat(B*H*S*D, 1), B, H, S, D)
-	lens := tensors.FromFlatDataAndDimensions([]int32{S}, B)
+	const B, H, S, D = 2, 2, 8, 8
+	qBSHD := tensors.FromFlatDataAndDimensions(randFlat(B*S*H*D, 1), B, S, H, D)
+	qLens := tensors.FromFlatDataAndDimensions([]int32{5, 8}, B)
+	kvLens := tensors.FromFlatDataAndDimensions([]int32{4, 7}, B)
 
-	store := model.NewStore()
-	_, _, err := model.MustNewExec(backend, store, func(scope *model.Scope, qn, qlen, klen *Node) []*Node {
-		out, _ := Core(qn, qn, qn, LayoutBHSD, CoreOptions{
-			Scale:       0.125,
-			QuerySeqLen: qlen,
-			KVSeqLen:    klen,
-		})
-		return []*Node{out}
-	}).CallWithGraph(q, lens, lens)
-	require.Error(t, err, "Core with seqlens and non-BSHD layout must fail")
-	require.Contains(t, err.Error(), "require LayoutBSHD",
-		"panic must come from the Core seqlens/layout guard")
+	for _, disableFusion := range []bool{false, true} {
+		store := model.NewStore()
+		outs := model.MustNewExec(backend, store, func(scope *model.Scope, qn, qlen, klen *Node) []*Node {
+			outBSHD, _ := Core(qn, qn, qn, LayoutBSHD, CoreOptions{
+				Scale:         0.125,
+				QuerySeqLen:   qlen,
+				KVSeqLen:      klen,
+				DisableFusion: disableFusion,
+			})
+			qBHSD := TransposeAllAxes(qn, 0, 2, 1, 3)
+			outBHSD, _ := Core(qBHSD, qBHSD, qBHSD, LayoutBHSD, CoreOptions{
+				Scale:         0.125,
+				QuerySeqLen:   qlen,
+				KVSeqLen:      klen,
+				DisableFusion: disableFusion,
+			})
+			return []*Node{outBSHD, TransposeAllAxes(outBHSD, 0, 2, 1, 3)}
+		}).MustCall(qBSHD, qLens, kvLens)
+		want := outs[0].Value().([][][][]float32)
+		got := outs[1].Value().([][][][]float32)
+		for b := range B {
+			validQ := int(qLens.Value().([]int32)[b])
+			for s := range validQ {
+				for h := range H {
+					for d := range D {
+						require.InDeltaf(t, want[b][s][h][d], got[b][s][h][d], 1e-4,
+							"disableFusion=%v mismatch at [%d,%d,%d,%d]", disableFusion, b, s, h, d)
+					}
+				}
+			}
+		}
+	}
 }
 
 // TestWithSeqLensRequiresBoth pins the both-or-neither contract: passing exactly one non-nil

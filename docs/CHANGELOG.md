@@ -5,6 +5,8 @@
 ## Unreleased
 
 - 2026-12-06:
+  - `ml/nn`, `ml/layers/attention`:
+    - Enabled `QuerySeqLen`/`KVSeqLen` support for `LayoutBHSD` (in addition to `LayoutBSHD`) in `nn.FusedScaledDotProductAttention` (`sdpa.go`) and `attention.Core` (`attention.go`, `masks.go`, `multiheadattention.go`), making `sdpaSeqLenPaddingMask`/`buildSeqLenPaddingMask` layout-aware via `layout.SeqAxis()` and adding `BHSDSeqLens` / `TestCoreSeqLensWithBHSD` coverage.
   - `core/autodiff`, `internal/graphimpl`, `internal/graphbridge`:
     - Added reverse-mode automatic differentiation (VJP) support for `Call` (`Function.Call`) and `If` (`graph.If`) operations (`core/autodiff/vjp_controlflow.go`, `core/autodiff/rev_autodiff.go`), including multi-output functions/branches, unused/non-differentiable outputs and inputs, `StopGradient`, nested `Call`/`If`, higher-order gradients, activation checkpointing, and dynamic shapes.
     - For `Call`, `autodiff` generates and caches a top-level VJP function `vjpOfF(x..., activeYVJPs...) -> activeXVJPs...` (reused across repeated call sites with matching active masks) that rematerializes `f`'s body inside `vjpOfF`.

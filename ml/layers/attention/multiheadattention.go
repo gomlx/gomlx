@@ -505,7 +505,7 @@ func (b *MultiHeadAttentionBuilder) doneInternal(wantCoefficients bool) (attenti
 	if mask != nil && (querySeqLen != nil || kvSeqLen != nil) {
 		// Core requires AttentionMask and QuerySeqLen/KVSeqLen to be mutually exclusive;
 		// fold padding seqlens into the internal mask (e.g. from WithSlidingWindow).
-		padMask := buildSeqLenPaddingMask(projectedQuery, projectedKey, querySeqLen, kvSeqLen)
+		padMask := buildSeqLenPaddingMask(projectedQuery, projectedKey, b.layout, querySeqLen, kvSeqLen)
 		mask = LogicalAnd(mask, padMask)
 		querySeqLen, kvSeqLen = nil, nil
 	}

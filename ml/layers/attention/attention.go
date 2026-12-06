@@ -292,9 +292,6 @@ func Core(query, key, value *Node, layout AxesLayout, options CoreOptions) (outp
 	if hasSeqLens && options.AttentionMask != nil {
 		Panicf("attention.Core: querySeqLen/keyValueSeqLen are mutually exclusive with a non-nil attentionMask; combine padding into a single mask upstream")
 	}
-	if hasSeqLens && layout != LayoutBSHD {
-		Panicf("attention.Core: querySeqLen/keyValueSeqLen require LayoutBSHD (padding mask is BSHD-only), got %s", layout)
-	}
 	if numQueryHeads <= 0 || numKVHeads <= 0 || numQueryHeads%numKVHeads != 0 {
 		Panicf("attention.Core: numQueryHeads (%d) must be positive and divisible by numKVHeads (%d)", numQueryHeads, numKVHeads)
 	}
@@ -338,7 +335,7 @@ func Core(query, key, value *Node, layout AxesLayout, options CoreOptions) (outp
 
 		// Build padding mask from seqlen nodes and combine with existing decomposed mask.
 		if options.QuerySeqLen != nil || options.KVSeqLen != nil {
-			padMask := buildSeqLenPaddingMask(query, key, options.QuerySeqLen, options.KVSeqLen)
+			padMask := buildSeqLenPaddingMask(query, key, layout, options.QuerySeqLen, options.KVSeqLen)
 			if decomposedMask != nil {
 				decomposedMask = LogicalAnd(decomposedMask, padMask)
 			} else {

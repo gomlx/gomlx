@@ -68,9 +68,6 @@ func FusedScaledDotProductAttention(
 	if hasSeqLens && cfg.Mask != nil {
 		Panicf("nn.FusedScaledDotProductAttention: QuerySeqLen/KVSeqLen are mutually exclusive with a non-nil Mask")
 	}
-	if hasSeqLens && axesLayout != compute.AttentionAxesLayoutBSHD {
-		Panicf("nn.FusedScaledDotProductAttention: QuerySeqLen/KVSeqLen require LayoutBSHD, got %s", axesLayout)
-	}
 
 	numQueryHeads := query.Shape().Dimensions[axesLayout.HeadsAxis()]
 	numKVHeads := key.Shape().Dimensions[axesLayout.HeadsAxis()]
@@ -155,7 +152,7 @@ func sdpaDecomposed(
 	}
 
 	if cfg.QuerySeqLen != nil || cfg.KVSeqLen != nil {
-		padMask := sdpaSeqLenPaddingMask(query, key, cfg.QuerySeqLen, cfg.KVSeqLen)
+		padMask := sdpaSeqLenPaddingMask(query, key, layout, cfg.QuerySeqLen, cfg.KVSeqLen)
 		if decomposedMask != nil {
 			decomposedMask = LogicalAnd(decomposedMask, padMask)
 		} else {
@@ -278,18 +275,23 @@ func sdpaReshapeMaskForGQA(mask *Node, numQueryHeads, numKVHeads int, layout com
 	return InsertAxes(mask, headsAxis+1)
 }
 
-func sdpaSeqLenPaddingMask(query, key, querySeqLen, keyValueSeqLen *Node) *Node {
+func sdpaSeqLenPaddingMask(query, key *Node, layout compute.AttentionAxesLayout, querySeqLen, keyValueSeqLen *Node) *Node {
 	g := query.Graph()
+	seqAxis := layout.SeqAxis()
 	var kvMask, qMask *Node
 	if keyValueSeqLen != nil {
-		kvIota := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(key, 1))
+		kvIota := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(key, seqAxis))
 		kvIota = ExpandAxes(kvIota, 0, 1, 2)
 		kvLenBC := ExpandDims(ConvertDType(keyValueSeqLen, dtypes.Int32), 1, 2, 3)
 		kvMask = LessThan(kvIota, kvLenBC)
 	}
 	if querySeqLen != nil {
-		qIota := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(query, 1))
-		qIota = ExpandAxes(qIota, 0, 2, 3)
+		qIota := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(query, seqAxis))
+		if layout == compute.AttentionAxesLayoutBHSD {
+			qIota = ExpandAxes(qIota, 0, 1, 3)
+		} else {
+			qIota = ExpandAxes(qIota, 0, 2, 3)
+		}
 		qLenBC := ExpandDims(ConvertDType(querySeqLen, dtypes.Int32), 1, 2, 3)
 		qMask = LessThan(qIota, qLenBC)
 	}

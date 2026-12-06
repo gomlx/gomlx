@@ -223,28 +223,33 @@ func (b *MultiHeadAttentionBuilder) buildAttentionMaskFromSplitMasks() (mask *No
 // Returns a [B, Sq, 1, Skv] boolean mask (BSHD layout only) broadcastable to [B, Sq, H, Skv]:
 // mask[b, q, 0, kv] = (q < querySeqLen[b]) AND (kv < keyValueSeqLen[b]).
 // Nil seqlen means all positions in that axis are valid.
-func buildSeqLenPaddingMask(query, key *Node, querySeqLen, keyValueSeqLen *Node) *Node {
+func buildSeqLenPaddingMask(query, key *Node, layout AxesLayout, querySeqLen, keyValueSeqLen *Node) *Node {
 	g := query.Graph()
+	seqAxis := layout.SeqAxis()
 
 	var kvMask, qMask *Node
 	if keyValueSeqLen != nil {
 		// kv positions: Iota [1, 1, 1, Skv], compare < kvLen[b] reshaped to [B, 1, 1, 1]
-		kvIota := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(key, 1))
+		kvIota := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(key, seqAxis))
 		kvIota = ExpandAxes(kvIota, 0, 1, 2)
 		kvLenBC := ExpandDims(ConvertDType(keyValueSeqLen, dtypes.Int32), 1, 2, 3)
 		kvMask = LessThan(kvIota, kvLenBC) // [B, 1, 1, Skv]
 	}
 	if querySeqLen != nil {
-		// q positions: Iota [1, Sq, 1, 1], compare < qLen[b] reshaped to [B, 1, 1, 1]
-		qIota := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(query, 1))
-		qIota = ExpandAxes(qIota, 0, 2, 3)
+		// q positions: [1, Sq, 1, 1] for BSHD or [1, 1, Sq, 1] for BHSD, compare < qLen[b] [B, 1, 1, 1]
+		qIota := DynamicIota(g, dtypes.Int32, 0, DimensionSpecFor(query, seqAxis))
+		if layout == LayoutBHSD {
+			qIota = ExpandAxes(qIota, 0, 1, 3) // [1, 1, Sq, 1]
+		} else {
+			qIota = ExpandAxes(qIota, 0, 2, 3) // [1, Sq, 1, 1]
+		}
 		qLenBC := ExpandDims(ConvertDType(querySeqLen, dtypes.Int32), 1, 2, 3)
-		qMask = LessThan(qIota, qLenBC) // [B, Sq, 1, 1]
+		qMask = LessThan(qIota, qLenBC)
 	}
 
 	switch {
 	case kvMask != nil && qMask != nil:
-		return LogicalAnd(qMask, kvMask) // [B, Sq, 1, Skv] via broadcast
+		return LogicalAnd(qMask, kvMask)
 	case kvMask != nil:
 		return kvMask
 	default:
