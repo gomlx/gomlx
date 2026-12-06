@@ -62,8 +62,8 @@ github.com/golang/freetype v0.0.0-20170609003504-e2365dfdc4a0 h1:DACJavvAHhabrF0
 github.com/golang/freetype v0.0.0-20170609003504-e2365dfdc4a0/go.mod h1:E/TSTwGwJL78qG/PmXZO1EjYhfJinVAhrmmHX6Z8B9k=
 github.com/gomlx/bsplines v0.2.0 h1:n3cWFE6ZleFp/zeliDVLf1Rd4zK0WLoZ6HcfzKz7gUs=
 github.com/gomlx/bsplines v0.2.0/go.mod h1:9esLFW2B5jekrmvecUjo3JVUmTgEHY6OwEjEQ3zEMiA=
-github.com/gomlx/compute v0.1.39 h1:sBwP94PG2mAN9QFHgdA8R7lUfSL3qjQ46PgQnR3P8Gs=
-github.com/gomlx/compute v0.1.39/go.mod h1:fzjvKz/KXBeY6mrgnDovo5wNKG/hs77A32MGLXyMp08=
+github.com/gomlx/compute v0.1.40-0.20261206084404-4271b9a2d5b1 h1:XDapZ7GgBX/0qbdMos/HHJDkofqgllpLM6tJWBqIUNc=
+github.com/gomlx/compute v0.1.40-0.20261206084404-4271b9a2d5b1/go.mod h1:fzjvKz/KXBeY6mrgnDovo5wNKG/hs77A32MGLXyMp08=
 github.com/gomlx/compute-cuda v0.1.3 h1:QHOUoRKfzvbiidV/NL9Uij0D2tsHmdhhFrk1mjQ1E+o=
 github.com/gomlx/compute-cuda v0.1.3/go.mod h1:Z+FBz9ylMJi5X0vCCCEUw6YxcErX4TspSJFu3XTyyOg=
 github.com/gomlx/compute-onnx v0.1.40 h1:eMMV1i7mGXIfcuOT+ZWEVrIfbBN82qNsKA4eB05k4aA=
@@ -72,8 +72,8 @@ github.com/gomlx/exceptions v0.0.3 h1:HKnTgEjj4jlmhr8zVFkTP9qmV1ey7ypYYosQ8GzXWu
 github.com/gomlx/exceptions v0.0.3/go.mod h1:uHL0TQwJ0xaV2/snJOJV6hSE4yRmhhfymuYgNredGxU=
 github.com/gomlx/go-darwinml v0.1.17 h1:1KX0vh/ZMeHmwhxekIYx9XpYOr2bxowCNcefLygzD6M=
 github.com/gomlx/go-darwinml v0.1.17/go.mod h1:DqmhP1htMtifIShOrqLc5J/l4/usl2TjCm7S50OfrPY=
-github.com/gomlx/go-xla v0.4.39 h1:mSqSncWeque7LC/3uEusv9wA+glHXZ53sLSqrXqKzWc=
-github.com/gomlx/go-xla v0.4.39/go.mod h1:qugRW+SDWleLF8Ioa/ue9Z/Ubg2DBjJMzsNDxoVqTcE=
+github.com/gomlx/go-xla v0.4.40-0.20261206084446-4a3a6cacfcf0 h1:zt2VIQvuNmNbU6R5U/xCJEA9h3FX4J/35iC6N1SZaeo=
+github.com/gomlx/go-xla v0.4.40-0.20261206084446-4a3a6cacfcf0/go.mod h1:qugRW+SDWleLF8Ioa/ue9Z/Ubg2DBjJMzsNDxoVqTcE=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
