@@ -4,13 +4,19 @@ package lstm
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"testing"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
+	"github.com/gomlx/compute/support/xslices"
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/core/graph/graphtest"
+	"github.com/gomlx/gomlx/core/tensors"
+	"github.com/gomlx/gomlx/support/exceptions"
+	"github.com/stretchr/testify/require"
 
 	_ "github.com/gomlx/gomlx/backends/default"
 )
@@ -89,6 +95,300 @@ func TestLSTM(t *testing.T) {
 				return
 			}, want[dirIdx], 1e-4)
 	}
+}
+
+type lstmTestCase struct {
+	name             string
+	ragged           bool
+	usePeephole      bool
+	useInitialStates bool
+}
+
+var lstmWhileTestCases = []lstmTestCase{
+	{name: "Dense"},
+	{name: "Ragged", ragged: true},
+	{name: "PeepholeAndInitialStates", ragged: true, usePeephole: true, useInitialStates: true},
+}
+
+func buildLSTMTestGraph(
+	direction DirectionType,
+	tc lstmTestCase,
+	featuresSize, hiddenSize int,
+	useWhile *bool,
+	checkDynamicAxisNames bool,
+) func(g *Graph, inputs []*Node) []*Node {
+	return func(g *Graph, inputs []*Node) []*Node {
+		x := inputs[0]
+		idx := 1
+		var lengths, h0, c0 *Node
+		if tc.ragged {
+			lengths = inputs[idx]
+			idx++
+		}
+		if tc.useInitialStates {
+			h0 = inputs[idx]
+			c0 = inputs[idx+1]
+		}
+		numDirections := 1
+		if direction == DirBidirectional {
+			numDirections = 2
+		}
+		makeWeights := func(dims ...int) *Node {
+			v := IotaFull(g, shapes.Make(dtypes.Float32, dims...))
+			return MulScalar(AddScalar(v, 1), 0.01)
+		}
+		inputsW := makeWeights(numDirections, 4, hiddenSize, featuresSize)
+		recurrentW := makeWeights(numDirections, 4, hiddenSize, hiddenSize)
+		biases := makeWeights(numDirections, 8, hiddenSize)
+		var peepholeW *Node
+		if tc.usePeephole {
+			peepholeW = makeWeights(numDirections, 3, hiddenSize)
+		}
+		layer := NewWithWeights(x, inputsW, recurrentW, biases, peepholeW).
+			Direction(direction)
+		if tc.ragged {
+			layer = layer.Ragged(lengths)
+		}
+		if tc.useInitialStates {
+			layer = layer.InitialStates(h0, c0)
+		}
+		if useWhile != nil {
+			layer = layer.UseWhileLoop(*useWhile)
+		}
+		all, hidden, cell := layer.Done()
+		if checkDynamicAxisNames {
+			// Verify dynamic axis names from x are preserved so downstream ops unify with x.
+			if x.Shape().AxisName(1) != "" && all.Shape().AxisName(0) != x.Shape().AxisName(1) {
+				exceptions.Panicf("expected allHiddenStates axis 0 name %q, got %q", x.Shape().AxisName(1), all.Shape().AxisName(0))
+			}
+			if x.Shape().AxisName(0) != "" && all.Shape().AxisName(2) != x.Shape().AxisName(0) {
+				exceptions.Panicf("expected allHiddenStates axis 2 name %q, got %q", x.Shape().AxisName(0), all.Shape().AxisName(2))
+			}
+			// Exercise a downstream binary op combining allHiddenStates and x along sequence & batch axes.
+			combined := Add(ReduceSum(all, 1, 3), ReduceSum(TransposeAllAxes(x, 1, 0, 2), 2))
+			return []*Node{all, hidden, cell, combined}
+		}
+		return []*Node{all, hidden, cell}
+	}
+}
+
+func makeLSTMTestInputs(tc lstmTestCase, direction DirectionType, batchSize, seqLen, featuresSize, hiddenSize int) []any {
+	xValues := make([]float32, batchSize*seqLen*featuresSize)
+	for i := range xValues {
+		xValues[i] = float32((i%11)-5) * 0.1
+	}
+	inputs := []any{tensors.FromFlatDataAndDimensions(xValues, batchSize, seqLen, featuresSize)}
+	if tc.ragged {
+		lengths := make([]int32, batchSize)
+		for b := range batchSize {
+			lengths[b] = int32(max(1, seqLen-b))
+		}
+		inputs = append(inputs, tensors.FromValue(lengths))
+	}
+	if tc.useInitialStates {
+		numDirections := 1
+		if direction == DirBidirectional {
+			numDirections = 2
+		}
+		stateSize := numDirections * batchSize * hiddenSize
+		hValues := make([]float32, stateSize)
+		cValues := make([]float32, stateSize)
+		for i := range stateSize {
+			hValues[i] = float32((i%7)-3) * 0.05
+			cValues[i] = float32((i%5)-2) * 0.07
+		}
+		inputs = append(inputs,
+			tensors.FromFlatDataAndDimensions(hValues, numDirections, batchSize, hiddenSize),
+			tensors.FromFlatDataAndDimensions(cValues, numDirections, batchSize, hiddenSize),
+		)
+	}
+	return inputs
+}
+
+func TestLSTMStaticWhileLoop(t *testing.T) {
+	backend := graphtest.BuildTestBackend()
+	caps := backend.Capabilities()
+	if !caps.Functions || !caps.Operations[compute.OpTypeWhile] {
+		t.Skipf("backend %q does not support OpTypeWhile", backend.Name())
+	}
+
+	const batchSize, featuresSize, hiddenSize = 2, 2, 3
+	useWhileTrue := true
+	useWhileFalse := false
+	for _, tc := range lstmWhileTestCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, direction := range []DirectionType{DirForward, DirReverse, DirBidirectional} {
+				t.Run(direction.String(), func(t *testing.T) {
+					unrolledExec := MustNewExec(backend, buildLSTMTestGraph(direction, tc, featuresSize, hiddenSize, &useWhileFalse, false))
+					defer unrolledExec.Finalize()
+					whileExec := MustNewExec(backend, buildLSTMTestGraph(direction, tc, featuresSize, hiddenSize, &useWhileTrue, false))
+					defer whileExec.Finalize()
+
+					for _, seqLen := range []int{1, 3, 5} {
+						inputs := makeLSTMTestInputs(tc, direction, batchSize, seqLen, featuresSize, hiddenSize)
+						wantOutputs := unrolledExec.MustCall(inputs...)
+						gotOutputs := whileExec.MustCall(inputs...)
+						for i := range wantOutputs {
+							require.Equalf(t, wantOutputs[i].Shape().Dimensions, gotOutputs[i].Shape().Dimensions,
+								"case %s, direction %s, seqLen %d, output %d", tc.name, direction, seqLen, i)
+							require.Truef(t, xslices.SlicesInDelta(wantOutputs[i].Value(), gotOutputs[i].Value(), 1e-5),
+								"unrolled and static While outputs differ for case %s, direction %s, seqLen %d, output %d",
+								tc.name, direction, seqLen, i)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestLSTMDynamicSequence(t *testing.T) {
+	backend := graphtest.BuildTestBackend()
+	caps := backend.Capabilities()
+	if !caps.HasDynamicShapes() {
+		t.Skipf("backend %q does not support dynamic shapes", backend.Name())
+	}
+	if !caps.Functions || !caps.Operations[compute.OpTypeWhile] {
+		t.Skipf("backend %q does not support OpTypeWhile", backend.Name())
+	}
+
+	const batchSize, featuresSize, hiddenSize = 2, 2, 3
+	for _, tc := range lstmWhileTestCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, direction := range []DirectionType{DirForward, DirReverse, DirBidirectional} {
+				t.Run(direction.String(), func(t *testing.T) {
+					staticExec := MustNewExec(backend, buildLSTMTestGraph(direction, tc, featuresSize, hiddenSize, nil, true))
+					defer staticExec.Finalize()
+
+					dynAxes := [][]string{{"", "sequence", ""}}
+					if tc.ragged {
+						dynAxes = append(dynAxes, []string{""})
+					}
+					if tc.useInitialStates {
+						dynAxes = append(dynAxes, []string{"", "", ""}, []string{"", "", ""})
+					}
+					dynamicExec := MustNewExec(backend, buildLSTMTestGraph(direction, tc, featuresSize, hiddenSize, nil, true)).
+						WithDynamicAxes(dynAxes...)
+					defer dynamicExec.Finalize()
+
+					// Reuse one dynamic executable across different runtime sequence lengths.
+					for _, seqLen := range []int{1, 3, 5} {
+						inputs := makeLSTMTestInputs(tc, direction, batchSize, seqLen, featuresSize, hiddenSize)
+						staticOutputs := staticExec.MustCall(inputs...)
+						dynamicOutputs := dynamicExec.MustCall(inputs...)
+						for i := range staticOutputs {
+							require.Equalf(t, staticOutputs[i].Shape().Dimensions, dynamicOutputs[i].Shape().Dimensions,
+								"case %s, direction %s, sequence length %d, output %d", tc.name, direction, seqLen, i)
+							require.Truef(t, xslices.SlicesInDelta(staticOutputs[i].Value(), dynamicOutputs[i].Value(), 1e-5),
+								"static and dynamic outputs differ for case %s, direction %s, sequence length %d, output %d",
+								tc.name, direction, seqLen, i)
+						}
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("DynamicBatchAndSequence", func(t *testing.T) {
+		const featuresSize, hiddenSize = 2, 3
+		tc := lstmTestCase{name: "PeepholeAndInitialStates", ragged: true, usePeephole: true, useInitialStates: true}
+		for _, direction := range []DirectionType{DirForward, DirBidirectional} {
+			t.Run(direction.String(), func(t *testing.T) {
+				staticExec := MustNewExec(backend, buildLSTMTestGraph(direction, tc, featuresSize, hiddenSize, nil, true))
+				defer staticExec.Finalize()
+				dynamicExec := MustNewExec(backend, buildLSTMTestGraph(direction, tc, featuresSize, hiddenSize, nil, true)).
+					WithDynamicAxes(
+						[]string{"batch", "sequence", ""},
+						[]string{"batch"},
+						[]string{"", "batch", ""},
+						[]string{"", "batch", ""},
+					)
+				defer dynamicExec.Finalize()
+
+				for _, dims := range [][2]int{{2, 1}, {3, 4}, {1, 5}} {
+					b, s := dims[0], dims[1]
+					inputs := makeLSTMTestInputs(tc, direction, b, s, featuresSize, hiddenSize)
+					staticOutputs := staticExec.MustCall(inputs...)
+					dynamicOutputs := dynamicExec.MustCall(inputs...)
+					for i := range staticOutputs {
+						require.Equalf(t, staticOutputs[i].Shape().Dimensions, dynamicOutputs[i].Shape().Dimensions,
+							"direction %s, batch %d, seqLen %d, output %d", direction, b, s, i)
+						require.Truef(t, xslices.SlicesInDelta(staticOutputs[i].Value(), dynamicOutputs[i].Value(), 1e-5),
+							"static and dynamic batch+seq outputs differ for direction %s, batch %d, seqLen %d, output %d",
+							direction, b, s, i)
+					}
+				}
+			})
+		}
+	})
+}
+
+type backendWithoutWhile struct {
+	compute.Backend
+}
+
+func (b backendWithoutWhile) Capabilities() compute.Capabilities {
+	caps := b.Backend.Capabilities()
+	ops := maps.Clone(caps.Operations)
+	delete(ops, compute.OpTypeWhile)
+	caps.Operations = ops
+	return caps
+}
+
+func TestLSTMWhileLoopErrors(t *testing.T) {
+	backend := graphtest.BuildTestBackend()
+	noWhileBackend := backendWithoutWhile{Backend: backend}
+
+	t.Run("StaticUseWhileLoopWithoutWhileSupport", func(t *testing.T) {
+		err := exceptions.TryCatch[error](func() {
+			g := NewGraph(noWhileBackend, "lstm_no_while_static")
+			defer g.Finalize()
+			x := Parameter(g, "x", shapes.Make(dtypes.Float32, 2, 4, 2))
+			inputsW := Zeros(g, shapes.Make(dtypes.Float32, 1, 4, 3, 2))
+			recurrentW := Zeros(g, shapes.Make(dtypes.Float32, 1, 4, 3, 3))
+			biases := Zeros(g, shapes.Make(dtypes.Float32, 1, 8, 3))
+			NewWithWeights(x, inputsW, recurrentW, biases, nil).UseWhileLoop(true).Done()
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "UseWhileLoop(true)")
+		require.Contains(t, err.Error(), "While")
+	})
+
+	t.Run("DynamicSequenceWithoutWhileSupport", func(t *testing.T) {
+		if !backend.Capabilities().HasDynamicShapes() {
+			t.Skipf("backend %q does not support dynamic shapes", backend.Name())
+		}
+		err := exceptions.TryCatch[error](func() {
+			g := NewGraph(noWhileBackend, "lstm_no_while_dynamic")
+			defer g.Finalize()
+			x := Parameter(g, "x", shapes.MakeDynamic(dtypes.Float32, []int{2, shapes.DynamicDim, 2}, []string{"", "sequence", ""}))
+			inputsW := Zeros(g, shapes.Make(dtypes.Float32, 1, 4, 3, 2))
+			recurrentW := Zeros(g, shapes.Make(dtypes.Float32, 1, 4, 3, 3))
+			biases := Zeros(g, shapes.Make(dtypes.Float32, 1, 8, 3))
+			NewWithWeights(x, inputsW, recurrentW, biases, nil).Done()
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "dynamic sequence")
+		require.Contains(t, err.Error(), "While")
+	})
+
+	t.Run("DynamicSequenceWithUseWhileLoopFalse", func(t *testing.T) {
+		if !backend.Capabilities().HasDynamicShapes() {
+			t.Skipf("backend %q does not support dynamic shapes", backend.Name())
+		}
+		err := exceptions.TryCatch[error](func() {
+			g := NewGraph(backend, "lstm_dynamic_unroll_forbidden")
+			defer g.Finalize()
+			x := Parameter(g, "x", shapes.MakeDynamic(dtypes.Float32, []int{2, shapes.DynamicDim, 2}, []string{"", "sequence", ""}))
+			inputsW := Zeros(g, shapes.Make(dtypes.Float32, 1, 4, 3, 2))
+			recurrentW := Zeros(g, shapes.Make(dtypes.Float32, 1, 4, 3, 3))
+			biases := Zeros(g, shapes.Make(dtypes.Float32, 1, 8, 3))
+			NewWithWeights(x, inputsW, recurrentW, biases, nil).UseWhileLoop(false).Done()
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "UseWhileLoop(false)")
+		require.Contains(t, err.Error(), "dynamic sequence")
+	})
 }
 
 func TestPeepholeCellState(t *testing.T) {
