@@ -4,7 +4,8 @@
 
 - 2026-12-05:
   - `ml/layers/lstm`:
-    - Added graph-loop execution for dynamically sized sequence axes, preserving the runtime sequence length in `allHiddenStates`.
+    - Added optional graph `While`-loop execution via `LSTM.UseWhileLoop(bool)` (defaulting to unrolled for static sequence lengths to preserve reverse-mode autodiff, and automatically enabled for dynamically sized sequence axes).
+    - Refactored the per-step LSTM cell into a shared helper used by both unrolled and `While` paths, hoisting loop-invariant slices and using contiguous axis-0 `Gather`, preserving input dynamic axis names on `allHiddenStates`, supporting dynamic batch sizes alongside dynamic sequences, and failing immediately with an informative error if `OpTypeWhile` is unsupported by the backend.
   - `ml/layers/activation`, `ml/nn`, `core/autodiff`:
     - Added `TypeSoftplus`, `Softplus(x)`, and `SoftplusWithBeta(x, beta)` in `ml/layers/activation` (`activation.go`, `gen_type_enumer.go`, `activation_test.go`), dispatching to `FusedActivation(compute.ActivationConfig{Type: compute.ActivationSoftplus, Beta: beta})` with automatic decomposed `graph.Softplus` fallback (including graceful `ErrNotImplemented` fallback on backends advertising `OpTypeFusedActivationVJP` that do not yet support a specific `ActivationConfig`).
     - Wired `compute.ActivationSoftplus` in `ml/nn/quantized_dense.go` (`applyBackendActivationConfig`) and added forward and autodiff VJP tests across official backends in `ml/layers/activation/activation_test.go` and `core/autodiff/rev_autodiff_test.go`.
