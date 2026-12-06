@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 2026-12-06:
+  - `core/autodiff`, `internal/graphimpl`, `internal/graphbridge`:
+    - Added reverse-mode automatic differentiation (VJP) support for `Call` (`Function.Call`) and `If` (`graph.If`) operations (`core/autodiff/vjp_controlflow.go`, `core/autodiff/rev_autodiff.go`), including multi-output functions/branches, unused/non-differentiable outputs and inputs, `StopGradient`, nested `Call`/`If`, higher-order gradients, activation checkpointing, and dynamic shapes.
+    - For `Call`, `autodiff` generates and caches a top-level VJP function `vjpOfF(x..., activeYVJPs...) -> activeXVJPs...` (reused across repeated call sites with matching active masks) that rematerializes `f`'s body inside `vjpOfF`.
+    - For `If`, `autodiff` emits a backward `If(pred, trueVJPBranch, falseVJPBranch)` that rematerializes and differentiates only the branch selected at runtime for all useful captured outer-scope inputs.
+    - Tracked function/closure body nodes, output nodes, and captured outer-scope nodes on `graphimpl.FunctionImpl` (`function.go`, `graph.go`, `ops_base.go`), added `CloneFunctionBody` with cross-scope constant/closure cloning, fixed `NewClosureWithSharding` to create closures on `g.currentFunc` rather than `Main`, and fixed `NodeImpl.scope` tracking for closure ops and `Call`.
+    - Added comprehensive `TestCallGradient` and `TestIfGradient` suites in `core/autodiff/vjp_controlflow_test.go`.
+
 - 2026-12-05:
   - `ml/layers/lstm`:
     - Added optional graph `While`-loop execution via `LSTM.UseWhileLoop(bool)` (defaulting to unrolled for static sequence lengths to preserve reverse-mode autodiff, and automatically enabled for dynamically sized sequence axes).

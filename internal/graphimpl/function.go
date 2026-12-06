@@ -38,6 +38,11 @@ type FunctionImpl struct {
 	parametersNames       []string
 	parameterNameToHandle map[string]ParameterHandle
 
+	nodes            []*NodeImpl
+	outputNodes      []*NodeImpl
+	capturedNodes    []*NodeImpl
+	capturedNodesSet map[*NodeImpl]struct{}
+
 	scalars         scalarCache
 	tensorConstants *tensorConstCache
 }
@@ -58,6 +63,46 @@ func (f *FunctionImpl) SetPublic(pub any) {
 // BackendFunc returns the underlying compute.Function.
 func (f *FunctionImpl) BackendFunc() compute.Function {
 	return f.backendFunc
+}
+
+// Parameters returns the parameter nodes declared in this function.
+func (f *FunctionImpl) Parameters() []*NodeImpl {
+	return f.parameters
+}
+
+// Nodes returns all nodes created directly in this function's scope in topological order.
+func (f *FunctionImpl) Nodes() []*NodeImpl {
+	return f.nodes
+}
+
+// OutputNodes returns the return value nodes of this function (populated after Return).
+func (f *FunctionImpl) OutputNodes() []*NodeImpl {
+	return f.outputNodes
+}
+
+// OutputShapes returns the return shapes of this function (populated after Return).
+func (f *FunctionImpl) OutputShapes() []shapes.Shape {
+	return f.outputs
+}
+
+// CapturedNodes returns the deduplicated outer-scope nodes referenced inside this function/closure.
+func (f *FunctionImpl) CapturedNodes() []*NodeImpl {
+	return f.capturedNodes
+}
+
+// recordCapture records an outer-scope node referenced by an operation or return in f.
+func (f *FunctionImpl) recordCapture(node *NodeImpl) {
+	if node == nil || node.scope == f {
+		return
+	}
+	if f.capturedNodesSet == nil {
+		f.capturedNodesSet = make(map[*NodeImpl]struct{})
+	}
+	if _, exists := f.capturedNodesSet[node]; exists {
+		return
+	}
+	f.capturedNodesSet[node] = struct{}{}
+	f.capturedNodes = append(f.capturedNodes, node)
 }
 
 func (g *GraphImpl) newMainFunc() *FunctionImpl {
@@ -150,12 +195,18 @@ func (f *FunctionImpl) Return(outputs []*NodeImpl, outputShardings []*distribute
 		}
 	}
 
+	outputs = slices.Clone(outputs)
 	outputsSet := sets.Make[*NodeImpl]()
 	for ii, node := range outputs {
 		if outputsSet.Has(node) {
 			outputs[ii] = Identity(node)
 		} else {
 			outputsSet.Insert(node)
+		}
+	}
+	for _, node := range outputs {
+		if node.scope != f {
+			f.recordCapture(node)
 		}
 	}
 
@@ -176,6 +227,7 @@ func (f *FunctionImpl) Return(outputs []*NodeImpl, outputShardings []*distribute
 		panic(errors.WithMessagef(err, "Graph failed to set return values"))
 	}
 	f.returned = true
+	f.outputNodes = outputs
 	f.outputs = xslices.Map(outputs, func(n *NodeImpl) shapes.Shape { return n.Shape() })
 }
 
@@ -236,7 +288,7 @@ func NewClosureWithSharding(g *GraphImpl, funcDef func(g *GraphImpl) ([]*NodeImp
 		tensorConstants:       newTensorConstCache(),
 	}
 	var err error
-	f.backendFunc, err = g.builder.Main().Closure()
+	f.backendFunc, err = g.currentFunc.backendFunc.Closure()
 	if err != nil {
 		panic(errors.WithMessagef(err, "failed to create new closure"))
 	}
@@ -383,6 +435,7 @@ func (ni *NodeInputsCall) CloneWithInputs(originalNode *NodeImpl, newInputs ...*
 		outputShapes: outputShapes,
 		inputs:       newNi,
 		inputNodes:   newInputs,
+		scope:        g.currentFunc,
 	}
 	g.registerNode(node)
 	return node
@@ -441,8 +494,66 @@ func (f *FunctionImpl) Call(inputs ...*NodeImpl) []*NodeImpl {
 		outputShapes: outputShapes,
 		inputs:       ni,
 		inputNodes:   inputs,
+		scope:        g.currentFunc,
 	}
 	g.registerNode(node)
 
 	return SplitNode(node)
+}
+
+// CloneFunctionBody clones all nodes of srcFn into g's current function scope, substituting any
+// nodes present in initialMap (for example, mapping srcFn.Parameters() to newly created parameters
+// or remapping captured outer-scope nodes).
+//
+// It preserves autodiff annotations (stopGradient, customVJP, and vjpAlternateOutputs) on cloned
+// nodes and returns the cloned output nodes matching srcFn.OutputNodes().
+func CloneFunctionBody(g *GraphImpl, srcFn *FunctionImpl, initialMap map[*NodeImpl]*NodeImpl) []*NodeImpl {
+	g.AssertBuilding()
+	nodeMap := make(map[*NodeImpl]*NodeImpl, len(srcFn.nodes)+len(initialMap))
+	for k, v := range initialMap {
+		nodeMap[k] = v
+	}
+
+	for _, orig := range srcFn.nodes {
+		if _, alreadyMapped := nodeMap[orig]; alreadyMapped {
+			continue
+		}
+		if orig.Type() == NodeTypeParameter {
+			exceptions.Panicf("CloneFunctionBody: unmapped parameter %s in function %q", orig, srcFn.Path())
+		}
+
+		mappedInputs := make([]*NodeImpl, len(orig.inputNodes))
+		for i, in := range orig.inputNodes {
+			if mapped, ok := nodeMap[in]; ok {
+				mappedInputs[i] = mapped
+			} else {
+				mappedInputs[i] = in
+			}
+		}
+
+		cloned := orig.CloneWithInputs(mappedInputs...)
+		cloned.stopGradient = orig.stopGradient
+		cloned.customVJP = orig.customVJP
+		if len(orig.vjpAlternateOutputs) > 0 {
+			cloned.vjpAlternateOutputs = make([]*NodeImpl, len(orig.vjpAlternateOutputs))
+			for i, alt := range orig.vjpAlternateOutputs {
+				if mapped, ok := nodeMap[alt]; ok {
+					cloned.vjpAlternateOutputs[i] = mapped
+				} else {
+					cloned.vjpAlternateOutputs[i] = alt
+				}
+			}
+		}
+		nodeMap[orig] = cloned
+	}
+
+	clonedOutputs := make([]*NodeImpl, len(srcFn.outputNodes))
+	for i, out := range srcFn.outputNodes {
+		if mapped, ok := nodeMap[out]; ok {
+			clonedOutputs[i] = mapped
+		} else {
+			clonedOutputs[i] = out
+		}
+	}
+	return clonedOutputs
 }

@@ -206,7 +206,14 @@ func (ni *NodeInputsConstant) String() string {
 	return fmt.Sprintf("%s(%s: %v)", ni.Type(), ni.Shape, ni.Tensor.Value())
 }
 func (ni *NodeInputsConstant) CloneWithInputs(originalNode *NodeImpl, _ ...*NodeImpl) *NodeImpl {
-	return originalNode
+	g := originalNode.Graph()
+	if originalNode.scope != nil && originalNode.scope.IsAncestorOf(g.currentFunc) {
+		return originalNode
+	}
+	if ni.Tensor == nil {
+		exceptions.Panicf("cannot clone constant node %s across function scopes because its tensor value was not retained", originalNode)
+	}
+	return constTensorUncached(g, ni.Tensor)
 }
 
 func newConstantNode(g *GraphImpl, result compute.Value, nodeInputs *NodeInputsConstant) *NodeImpl {
@@ -240,7 +247,7 @@ func constTensorUncached(g *GraphImpl, t *tensors.Tensor) *NodeImpl {
 	nodeInputs := &NodeInputsConstant{
 		Shape: t.Shape(),
 	}
-	if t.Size() < MinConstValueSizeToKeep {
+	if t.Size() < MinConstValueSizeToKeep || !g.currentFunc.IsMain() {
 		var err error
 		nodeInputs.Tensor, err = t.LocalClone()
 		if err != nil {
@@ -509,6 +516,13 @@ func While(cond, body *FunctionImpl, initialState ...*NodeImpl) []*NodeImpl {
 		scope:        g.currentFunc,
 	}
 	g.registerNode(node)
+	for _, fn := range []*FunctionImpl{cond, body} {
+		for _, c := range fn.capturedNodes {
+			if c.scope != g.currentFunc {
+				g.currentFunc.recordCapture(c)
+			}
+		}
+	}
 	return SplitNode(node)
 }
 
@@ -516,10 +530,13 @@ func While(cond, body *FunctionImpl, initialState ...*NodeImpl) []*NodeImpl {
 const NodeTypeIf NodeType = 1003
 
 // NodeInputsIf holds the inputs for an If operation.
+// Captured lists the deduplicated outer-scope nodes referenced inside TrueBranch and/or FalseBranch;
+// they also appear in NodeImpl.inputNodes[1:] so reverse-mode autodiff and cloning track them.
 type NodeInputsIf struct {
 	Pred        *NodeImpl
 	TrueBranch  *FunctionImpl
 	FalseBranch *FunctionImpl
+	Captured    []*NodeImpl
 }
 
 func (ni *NodeInputsIf) Type() NodeType { return NodeTypeIf }
@@ -527,15 +544,37 @@ func (ni *NodeInputsIf) String() string { return "If" }
 func (ni *NodeInputsIf) CloneWithInputs(originalNode *NodeImpl, newInputs ...*NodeImpl) *NodeImpl {
 	g := originalNode.Graph()
 	newPred := newInputs[0]
-	results, err := g.currentFunc.backendFunc.If(newPred.outputOps[0], ni.TrueBranch.backendFunc, ni.FalseBranch.backendFunc)
+	newCaptured := newInputs[1:]
+	trueBranch := ni.TrueBranch
+	falseBranch := ni.FalseBranch
+	if originalNode.scope != g.currentFunc || !slices.Equal(newCaptured, ni.Captured) {
+		subMap := make(map[*NodeImpl]*NodeImpl, len(ni.Captured))
+		for i, origCap := range ni.Captured {
+			if i < len(newCaptured) {
+				subMap[origCap] = newCaptured[i]
+			}
+		}
+		trueBranch = NewClosure(g, func(g *GraphImpl) []*NodeImpl {
+			return CloneFunctionBody(g, ni.TrueBranch, subMap)
+		})
+		falseBranch = NewClosure(g, func(g *GraphImpl) []*NodeImpl {
+			return CloneFunctionBody(g, ni.FalseBranch, subMap)
+		})
+	}
+	results, err := g.currentFunc.backendFunc.If(newPred.outputOps[0], trueBranch.backendFunc, falseBranch.backendFunc)
 	if err != nil {
 		panic(errors.WithMessagef(err, "If operation failed"))
 	}
+	captured := collectCapturedNodes(trueBranch, falseBranch)
 	newNi := &NodeInputsIf{
 		Pred:        newPred,
-		TrueBranch:  ni.TrueBranch,
-		FalseBranch: ni.FalseBranch,
+		TrueBranch:  trueBranch,
+		FalseBranch: falseBranch,
+		Captured:    captured,
 	}
+	inputNodes := make([]*NodeImpl, 0, 1+len(captured))
+	inputNodes = append(inputNodes, newPred)
+	inputNodes = append(inputNodes, captured...)
 	outputShapes := make([]shapes.Shape, len(results))
 	outputOps := make([]compute.Value, len(results))
 	for i, res := range results {
@@ -547,11 +586,27 @@ func (ni *NodeInputsIf) CloneWithInputs(originalNode *NodeImpl, newInputs ...*No
 		outputOps:    outputOps,
 		outputShapes: outputShapes,
 		inputs:       newNi,
-		inputNodes:   []*NodeImpl{newPred},
+		inputNodes:   inputNodes,
 		scope:        g.currentFunc,
 	}
 	g.registerNode(node)
 	return node
+}
+
+// collectCapturedNodes returns the deduplicated union of captured outer-scope nodes
+// across the given closures, preserving deterministic discovery order.
+func collectCapturedNodes(closures ...*FunctionImpl) []*NodeImpl {
+	var captured []*NodeImpl
+	seen := make(map[*NodeImpl]struct{})
+	for _, fn := range closures {
+		for _, c := range fn.capturedNodes {
+			if _, ok := seen[c]; !ok {
+				seen[c] = struct{}{}
+				captured = append(captured, c)
+			}
+		}
+	}
+	return captured
 }
 
 // If executes trueBranch or falseBranch based on scalar boolean pred.
@@ -585,11 +640,16 @@ func If(pred *NodeImpl, trueBranch, falseBranch *FunctionImpl) []*NodeImpl {
 		panic(errors.WithMessagef(err, "If operation failed"))
 	}
 
+	captured := collectCapturedNodes(trueBranch, falseBranch)
 	ni := &NodeInputsIf{
 		Pred:        pred,
 		TrueBranch:  trueBranch,
 		FalseBranch: falseBranch,
+		Captured:    captured,
 	}
+	inputNodes := make([]*NodeImpl, 0, 1+len(captured))
+	inputNodes = append(inputNodes, pred)
+	inputNodes = append(inputNodes, captured...)
 	outputShapes := make([]shapes.Shape, len(results))
 	outputOps := make([]compute.Value, len(results))
 	for i, res := range results {
@@ -601,7 +661,7 @@ func If(pred *NodeImpl, trueBranch, falseBranch *FunctionImpl) []*NodeImpl {
 		outputOps:    outputOps,
 		outputShapes: outputShapes,
 		inputs:       ni,
-		inputNodes:   []*NodeImpl{pred},
+		inputNodes:   inputNodes,
 		scope:        g.currentFunc,
 	}
 	g.registerNode(node)
@@ -623,16 +683,26 @@ func (ni *NodeInputsSort) Type() NodeType { return NodeTypeSort }
 func (ni *NodeInputsSort) String() string { return "Sort" }
 func (ni *NodeInputsSort) CloneWithInputs(originalNode *NodeImpl, newInputs ...*NodeImpl) *NodeImpl {
 	g := originalNode.Graph()
+	comparator := ni.Comparator
+	if originalNode.scope != g.currentFunc {
+		comparator = NewClosure(g, func(g *GraphImpl) []*NodeImpl {
+			subMap := make(map[*NodeImpl]*NodeImpl, len(ni.Comparator.parameters))
+			for _, p := range ni.Comparator.parameters {
+				subMap[p] = Parameter(g, p.GetParameterName(), p.Shape())
+			}
+			return CloneFunctionBody(g, ni.Comparator, subMap)
+		})
+	}
 	inputValues := make([]compute.Value, len(newInputs))
 	for i, input := range newInputs {
 		inputValues[i] = input.outputOps[0]
 	}
-	results, err := g.currentFunc.backendFunc.Sort(ni.Comparator.backendFunc, ni.Axis, ni.IsStable, inputValues...)
+	results, err := g.currentFunc.backendFunc.Sort(comparator.backendFunc, ni.Axis, ni.IsStable, inputValues...)
 	if err != nil {
 		panic(errors.WithMessagef(err, "SortFunc operation failed"))
 	}
 	newNi := &NodeInputsSort{
-		Comparator: ni.Comparator,
+		Comparator: comparator,
 		Axis:       ni.Axis,
 		IsStable:   ni.IsStable,
 		Inputs:     newInputs,

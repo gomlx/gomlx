@@ -87,6 +87,26 @@ func FunctionImpl(f *graph.Function) *graphimpl.FunctionImpl {
 	return graphimpl.UnwrapFunctionHook(f)
 }
 
+// CurrentFunc returns the currently active *graph.Function on g.
+func CurrentFunc(g *graph.Graph) *graph.Function {
+	return Function(GraphImpl(g).CurrentFunc())
+}
+
+// UniqueFunctionName returns a unique top-level function name on g with the given prefix.
+func UniqueFunctionName(g *graph.Graph, base string) string {
+	return GraphImpl(g).UniqueFunctionName(base)
+}
+
+// CloneFunctionBody clones srcFn's body into g's current function scope, substituting any nodes in
+// initialMap, and returns the cloned output nodes.
+func CloneFunctionBody(g *graph.Graph, srcFn *graph.Function, initialMap map[*graph.Node]*graph.Node) []*graph.Node {
+	implMap := make(map[*graphimpl.NodeImpl]*graphimpl.NodeImpl, len(initialMap))
+	for k, v := range initialMap {
+		implMap[NodeImpl(k)] = NodeImpl(v)
+	}
+	return Nodes(graphimpl.CloneFunctionBody(GraphImpl(g), FunctionImpl(srcFn), implMap))
+}
+
 // Exec converts an internal *graphimpl.ExecImpl to its public *graph.Exec wrapper.
 func Exec(impl *graphimpl.ExecImpl) *graph.Exec {
 	if impl == nil {

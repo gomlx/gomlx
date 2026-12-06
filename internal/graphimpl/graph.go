@@ -343,17 +343,21 @@ func (g *GraphImpl) registerNode(node *NodeImpl) (id NodeId) {
 		exceptions.Panicf("trying to add non-multioutput node with invalid DType: %s", node)
 	}
 
-	if len(node.inputNodes) == 0 {
-		node.scope = g.currentFunc
-	} else {
+	if len(node.inputNodes) > 0 {
 		scope, err := innermostFunction(node.inputNodes)
 		if err != nil {
 			exceptions.Panicf("failed to find scope for node %s: %v", node, err)
 		}
-		if scope == nil {
-			node.scope = g.currentFunc
-		} else {
-			node.scope = scope
+		if scope != nil && !scope.IsAncestorOf(g.currentFunc) {
+			exceptions.Panicf("node %s uses inputs from scope %q, which is not an ancestor of current scope %q",
+				node, scope.Path(), g.currentFunc.Path())
+		}
+	}
+	node.scope = g.currentFunc
+	g.currentFunc.nodes = append(g.currentFunc.nodes, node)
+	for _, input := range node.inputNodes {
+		if input.scope != g.currentFunc {
+			g.currentFunc.recordCapture(input)
 		}
 	}
 	for _, input := range node.inputNodes {
@@ -699,4 +703,14 @@ func (g *GraphImpl) UniqueName(base string) string {
 		return base
 	}
 	return fmt.Sprintf("%s_%d", base, count)
+}
+
+// UniqueFunctionName generates a unique top-level function name in g with the given prefix.
+func (g *GraphImpl) UniqueFunctionName(base string) string {
+	for {
+		name := g.UniqueName(base)
+		if _, exists := g.functions[name]; !exists {
+			return name
+		}
+	}
 }

@@ -45,13 +45,52 @@ import (
 // * "new nodes": new nodes that being created on the fly to calculate the adjoints. They are not included in the
 //      reverse graph.
 
-// reverseGraph stores information of the Graph in reverse order, in order to use
+// reverseGraph stores information of the Graph (or a scoped function/closure subgraph)
+// in reverse order for VJP backpropagation.
 type reverseGraph struct {
-	Graph *graph.Graph
-	Root  *graph.Node // This is the output node
+	Graph        *graph.Graph
+	Root         *graph.Node     // Output node for top-level Gradient; nil for scoped multi-output sweeps.
+	AllowedScope *graph.Function // When non-nil, only backprop through nodes in this scope; outer nodes act as leaves.
+	VJPFnCache   map[*graphimpl.FunctionImpl][]vjpCallCacheEntry
 
-	ReverseNodes []*reverseNode
-	NumConsumers []int
+	ReverseNodes []*reverseNode               // Indexed by NodeId when AllowedScope == nil.
+	ByNode       map[*graph.Node]*reverseNode // Used when AllowedScope != nil.
+	NumConsumers []int                        // Used by top-level newReverseGraph.
+}
+
+func (rg *reverseGraph) getReverseNode(node *graph.Node) *reverseNode {
+	if rg.AllowedScope != nil {
+		return rg.ByNode[node]
+	}
+	id := int(node.Id())
+	if id < 0 || id >= len(rg.ReverseNodes) {
+		return nil
+	}
+	return rg.ReverseNodes[id]
+}
+
+func (rg *reverseGraph) getOrCreateReverseNode(node *graph.Node) *reverseNode {
+	if rg.AllowedScope == nil {
+		return rg.ReverseNodes[node.Id()]
+	}
+	rNode, ok := rg.ByNode[node]
+	if !ok {
+		rNode = &reverseNode{Node: node}
+		if node.NumOutputs() > 1 {
+			rNode.VJPsForMultiOutputs = make([]*graph.Node, node.NumOutputs())
+		}
+		rg.ByNode[node] = rNode
+	}
+	return rNode
+}
+
+// needGradientForNode reports whether reverse-mode gradients should be propagated through node.
+func (rg *reverseGraph) needGradientForNode(node *graph.Node) bool {
+	if node.StopGradient() {
+		return false
+	}
+	rNode := rg.getReverseNode(node)
+	return rNode != nil && rNode.Included && rNode.Useful
 }
 
 type reverseNode struct {
@@ -101,7 +140,7 @@ func (rg *reverseGraph) accumulateInputVJPs(node *graph.Node, inputsVJPs []*grap
 				" -- this probably indicates a bug in the code, please report the issue.",
 				node, ii, len(node.Inputs()), input.Shape(), vjp.Shape(), combinedShape)
 		}
-		rInput := rg.ReverseNodes[input.Id()]
+		rInput := rg.getOrCreateReverseNode(input)
 		if rInput.AccumulatedVJP == nil {
 			rInput.AccumulatedVJP = vjp
 		} else {
@@ -170,33 +209,49 @@ func Gradient(output *graph.Node, gradientNodes ...*graph.Node) []*graph.Node {
 	// we will need to find something akin to a matrix identity for possibly higher dimensional tensors.
 	rOutput.AccumulatedVJP = graph.Ones(output.Graph(), shapes.Make(outputShape.DType))
 
+	rg.runReverseSweep(g.Nodes()[:output.Id()+1], outputShape)
+
+	gradients := make([]*graph.Node, len(gradientNodes))
+	for ii, node := range gradientNodes {
+		rNode := rg.ReverseNodes[node.Id()]
+		if rNode.AccumulatedVJP == nil {
+			// If there is no path from the output to the gradient node (possibly because of
+			// a StopGradient) return zero.
+			// TODO: fix the shape if the output wrt which we are calculating the gradient is not a scalar.
+			gradients[ii] = graph.ZerosLike(node)
+
+		} else {
+			gradients[ii] = rNode.AccumulatedVJP
+		}
+	}
+	return gradients
+}
+
+// runReverseSweep walks orderedNodes (assumed to be in topological creation order) backwards,
+// propagating adjoints from outputs to inputs using registered VJPs, custom gradients,
+// decomposed fused-op alternates, activation checkpoint rematerialization, and control-flow
+// (Call / If) sub-graph differentiation.
+func (rg *reverseGraph) runReverseSweep(orderedNodes []*graph.Node, outputShape shapes.Shape) {
 	rematSweep := newRematerializationSweep()
 
-	// Whether we need the gradient for the node.
-	needGradientForNode := func(node *graph.Node) bool {
-		if node.StopGradient() {
-			return false
+	for idx := len(orderedNodes) - 1; idx >= 0; idx-- {
+		node := orderedNodes[idx]
+		rNode := rg.getReverseNode(node)
+		if rNode == nil {
+			continue
 		}
-		rNode := rg.ReverseNodes[node.Id()]
-		return rNode.Included && rNode.Useful
-	}
-
-	// Loop from final node backwards, back propagating the gradients. Notice that the nodes are ordered according to
-	// the DAG, meaning that by the time g.nodes[ii] is reached, all nodes consuming its outputs will already have been
-	// accounted for, and their VJPs summed up.
-	for nodeIdx := output.Id(); nodeIdx >= 0; nodeIdx -= 1 {
-		node := g.Nodes()[nodeIdx]
-		rNode := rg.ReverseNodes[nodeIdx]
 
 		// No need to propagate VJP if either node is not of interest, if there is a stop gradient, or
 		// if its inputNodes are not of interest.
-		if !needGradientForNode(node) {
+		if !rg.needGradientForNode(node) {
 			continue
 		}
-		needInputs := slices.ContainsFunc(node.Inputs(), needGradientForNode)
+		needInputs := slices.ContainsFunc(node.Inputs(), rg.needGradientForNode)
 		if !needInputs {
 			continue
 		}
+
+		nodeImpl := graphbridge.NodeImpl(node)
 
 		// Special case for multiple-outputs: their vjp need to be aggregated differently.
 		if node.NumOutputs() > 1 {
@@ -213,10 +268,11 @@ func Gradient(output *graph.Node, gradientNodes ...*graph.Node) []*graph.Node {
 			}
 
 			// Fill missing VJPs with zeros (no VJP was incident on them), so the backward pass is calculated properly.
-			// * Except if using vjpAlternateOutputs, in which case we don't need the zeros, they
-			//   will be handled later in the when using the alternate path for VJP.
-			nodeImpl := graphbridge.NodeImpl(node)
-			if len(nodeImpl.VJPAlternateOutputs()) == 0 {
+			// * Except if using vjpAlternateOutputs, or for Call/If (which handle nil output VJPs directly so
+			//   unused or non-differentiable outputs such as Int32/Bool are not needlessly differentiated).
+			if len(nodeImpl.VJPAlternateOutputs()) == 0 &&
+				nodeImpl.Type() != graphimpl.NodeTypeCall &&
+				nodeImpl.Type() != graphimpl.NodeTypeIf {
 				var splitOutputs []*graph.Node
 				for ii, shape := range nodeImpl.OutputShapes() {
 					if rNode.VJPsForMultiOutputs[ii] == nil {
@@ -244,7 +300,7 @@ func Gradient(output *graph.Node, gradientNodes ...*graph.Node) []*graph.Node {
 		// The alternates have lower nodeIdx (built first by InternalFusedOpCaller/Multi),
 		// so the loop will reach them later.
 		// Works for both single-output (1-element slice) and multi-output fused ops.
-		vjpAltOutputs := graphbridge.NodeImpl(node).VJPAlternateOutputs()
+		vjpAltOutputs := nodeImpl.VJPAlternateOutputs()
 		if len(vjpAltOutputs) > 0 {
 			// Collect the arriving VJPs: for single-output nodes use AccumulatedVJP,
 			// for multi-output nodes use VJPsForMultiOutputs.
@@ -257,7 +313,7 @@ func Gradient(output *graph.Node, gradientNodes ...*graph.Node) []*graph.Node {
 				if alt == nil || vjps[i] == nil {
 					continue
 				}
-				rAlt := rg.ReverseNodes[alt.Id()]
+				rAlt := rg.getOrCreateReverseNode(alt)
 				if rAlt.AccumulatedVJP == nil {
 					rAlt.AccumulatedVJP = vjps[i]
 				} else {
@@ -268,13 +324,12 @@ func Gradient(output *graph.Node, gradientNodes ...*graph.Node) []*graph.Node {
 			continue
 		}
 
-		nodeImpl := graphbridge.NodeImpl(node)
 		if nodeImpl.Type() == graphimpl.NodeTypeSplitNode {
 			// SplitNode just pushes v to the specific element of the tuple.
 			// This is a special case because it doesn't return a single VJP to accumulate, but needs to be set
 			// in a special way.
 			params := nodeImpl.NodeInputs().(*graphimpl.NodeInputsSplitNode)
-			rInput := rg.ReverseNodes[params.MultiOutputNode.Id()]
+			rInput := rg.getOrCreateReverseNode(graphbridge.Node(params.MultiOutputNode))
 			if rInput.VJPsForMultiOutputs[params.Index] == nil {
 				rInput.VJPsForMultiOutputs[params.Index] = rNode.AccumulatedVJP
 			} else {
@@ -282,16 +337,6 @@ func Gradient(output *graph.Node, gradientNodes ...*graph.Node) []*graph.Node {
 				rInput.VJPsForMultiOutputs[params.Index] = graph.Add(rInput.VJPsForMultiOutputs[params.Index], rNode.AccumulatedVJP)
 			}
 			continue
-		}
-
-		// Find vjpFn that calculates backpropagation for this node.
-		vjpFn := node.CustomGradient()
-		if vjpFn == nil {
-			var ok bool
-			vjpFn, ok = VJPRegistration[node.Type()]
-			if !ok {
-				Panicf("graph has node %s with type %q, for which no gradient is defined yet, cannot generate graph gradient", node, node.Type())
-			}
 		}
 
 		vjpsForOutputs := rNode.VJPsForMultiOutputs
@@ -316,28 +361,30 @@ func Gradient(output *graph.Node, gradientNodes ...*graph.Node) []*graph.Node {
 			nodeToUse = graphbridge.Node(nodeImpl.CloneWithInputs(graphbridge.NodeImpls(rematInputs)...))
 		}
 
-		inputsVJPs := vjpFn(nodeToUse, vjpsForOutputs, outputShape)
+		// Find vjpFn that calculates backpropagation for this node.
+		var inputsVJPs []*graph.Node
+		if vjpFn := node.CustomGradient(); vjpFn != nil {
+			inputsVJPs = vjpFn(nodeToUse, vjpsForOutputs, outputShape)
+		} else {
+			switch nodeImpl.Type() {
+			case graphimpl.NodeTypeCall:
+				inputsVJPs = rg.callVJP(node, nodeToUse, vjpsForOutputs, outputShape)
+			case graphimpl.NodeTypeIf:
+				inputsVJPs = rg.ifVJP(node, nodeToUse, vjpsForOutputs, outputShape)
+			default:
+				vjpFn, ok := VJPRegistration[node.Type()]
+				if !ok {
+					Panicf("graph has node %s with type %q, for which no gradient is defined yet, cannot generate graph gradient", node, node.Type())
+				}
+				inputsVJPs = vjpFn(nodeToUse, vjpsForOutputs, outputShape)
+			}
+		}
 		if len(inputsVJPs) != len(node.Inputs()) {
 			Panicf("AccumulatedVJP(%s) returned %d VJPs, but it has %d inputNodes, implementation of auto-differentiation for node failed",
 				node, len(inputsVJPs), len(node.Inputs()))
 		}
 		rg.accumulateInputVJPs(node, inputsVJPs, outputShape)
 	}
-
-	gradients := make([]*graph.Node, len(gradientNodes))
-	for ii, node := range gradientNodes {
-		rNode := rg.ReverseNodes[node.Id()]
-		if rNode.AccumulatedVJP == nil {
-			// If there is no path from the output to the gradient node (possibly because of
-			// a StopGradient) return zero.
-			// TODO: fix the shape if the output wrt which we are calculating the gradient is not a scalar.
-			gradients[ii] = graph.ZerosLike(node)
-
-		} else {
-			gradients[ii] = rNode.AccumulatedVJP
-		}
-	}
-	return gradients
 }
 
 func newReverseGraph(g *graph.Graph, root *graph.Node, gradientNodes []*graph.Node) *reverseGraph {
@@ -349,6 +396,7 @@ func newReverseGraph(g *graph.Graph, root *graph.Node, gradientNodes []*graph.No
 	rg := &reverseGraph{
 		Graph:        g,
 		Root:         root,
+		VJPFnCache:   make(map[*graphimpl.FunctionImpl][]vjpCallCacheEntry),
 		ReverseNodes: make([]*reverseNode, numNodes),
 		NumConsumers: make([]int, numNodes),
 	}
@@ -417,12 +465,15 @@ func recursiveMarkAsUseful(rg *reverseGraph, rNode *reverseNode) {
 // vjpAlternateOutput — without this, the decomposed nodes may have been
 // marked as dead code and would be skipped.
 func markSubgraphUseful(rg *reverseGraph, node *graph.Node) {
-	rNode := rg.ReverseNodes[node.Id()]
+	rNode := rg.getOrCreateReverseNode(node)
 	if rNode.Included && rNode.Useful {
 		return // Already marked.
 	}
 	rNode.Included = true
 	rNode.Useful = true
+	if rg.AllowedScope != nil && node.Function() != rg.AllowedScope {
+		return // Outer-scope leaf node for scoped sweeps.
+	}
 	for _, input := range node.Inputs() {
 		markSubgraphUseful(rg, input)
 	}
