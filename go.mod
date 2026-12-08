@@ -8,10 +8,10 @@ require (
 	github.com/erkkah/margaid v0.3.0
 	github.com/gomlx/bsplines v0.2.0
 	github.com/gomlx/compute v0.1.41
-	github.com/gomlx/compute-cuda v0.1.7-0.20261208140020-4083dd074d10
-	github.com/gomlx/compute-onnx v0.1.43-0.20261207103524-f892e1bde329
+	github.com/gomlx/compute-cuda v0.1.7-0.20261208153809-364e9be8571f
+	github.com/gomlx/compute-onnx v0.1.43-0.20261208140305-b12f9bba9b16
 	github.com/gomlx/go-darwinml v0.1.19
-	github.com/gomlx/go-xla v0.4.42-0.20261207103534-234daf997f5b
+	github.com/gomlx/go-xla v0.4.42-0.20261208140314-66e1e62abc17
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
 	github.com/janpfeifer/gonb v0.11.5
