@@ -39,11 +39,11 @@ require (
 	github.com/gofrs/flock v0.13.0 // indirect
 	github.com/gofrs/uuid v4.4.0+incompatible // indirect
 	github.com/gomlx/bsplines v0.2.0 // indirect
-	github.com/gomlx/compute-cuda v0.1.7 // indirect
-	github.com/gomlx/compute-onnx v0.1.43 // indirect
+	github.com/gomlx/compute-cuda v0.1.8-0.20261214142334-e9b4ac9bac9a // indirect
+	github.com/gomlx/compute-onnx v0.1.44-0.20261214153659-939aa22955ac // indirect
 	github.com/gomlx/exceptions v0.0.3 // indirect
-	github.com/gomlx/go-darwinml v0.1.20 // indirect
-	github.com/gomlx/go-xla v0.4.42 // indirect
+	github.com/gomlx/go-darwinml v0.1.21-0.20261214153744-a54a70b31fdc // indirect
+	github.com/gomlx/go-xla v0.4.43-0.20261214142405-18ea2c3ae2d5 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.0 // indirect
