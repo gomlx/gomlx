@@ -9,9 +9,9 @@ require (
 	github.com/disintegration/imaging v1.6.2
 	github.com/go-gota/gota v0.12.0
 	github.com/gomlx/compute v0.1.43-0.20261214141208-8f724d01bb40
-	github.com/gomlx/go-huggingface v0.4.50
-	github.com/gomlx/gomlx v0.28.50-0.20261214153949-7ac74fde0f32
-	github.com/gomlx/onnx-gomlx v0.5.46
+	github.com/gomlx/go-huggingface v0.4.51-0.20261214162100-3cf382f99e42
+	github.com/gomlx/gomlx v0.28.50-0.20261214160533-fa5f942ae4b7
+	github.com/gomlx/onnx-gomlx v0.5.47-0.20261214164722-32e1d7fe9673
 	github.com/janpfeifer/gonb v0.11.5
 	github.com/janpfeifer/must v0.2.0
 	github.com/pbnjay/memory v0.0.0-20210728143218-7b4eea64cf58
