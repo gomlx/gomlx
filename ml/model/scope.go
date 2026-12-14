@@ -12,6 +12,7 @@ import (
 
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/gomlx/core/autodiff"
+	"github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/core/tensors"
 	"github.com/gomlx/gomlx/internal/scoped"
 	. "github.com/gomlx/gomlx/support/exceptions"
@@ -79,6 +80,30 @@ type Scope struct {
 // Scope returns the full scope path.
 func (s *Scope) Scope() string {
 	return s.scope
+}
+
+// PushProfileScope pushes this Scope's hierarchical path (plus any optional extra segments)
+// onto g's profiling annotation stack and returns a pop closure (intended for use with `defer`).
+// When profiling annotations are disabled on g, this is a zero-allocation no-op.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (s *Scope) PushProfileScope(g *graph.Graph, extra ...string) func() {
+	if g == nil || !g.AnnotationsEnabled() {
+		return func() {}
+	}
+	p := ""
+	if s != nil {
+		p = s.scope
+	}
+	if len(extra) > 0 {
+		parts := make([]string, 0, 1+len(extra))
+		if p != "" && p != RootScopePath {
+			parts = append(parts, p)
+		}
+		parts = append(parts, extra...)
+		p = strings.Join(parts, "/")
+	}
+	return g.PushAnnotationScope(p)
 }
 
 // Store returns the Store associated with this Scope.

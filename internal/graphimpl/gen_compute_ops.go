@@ -190,6 +190,10 @@ func Abs(x *NodeImpl) (
 	inputs := &NodeInputsAbs{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Abs(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -245,6 +249,10 @@ func Add(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsAdd{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Add(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -302,6 +310,10 @@ func BackendAllReduce(operands []*NodeImpl, reductionType ReduceOpType, replicaG
 		Operands:      slices.Clone(operands),
 		ReductionType: reductionType,
 		ReplicaGroups: slices.Clone(replicaGroups),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	results, err := g.currentFunc.backendFunc.AllReduce(xslices.Map(operands, func(node *NodeImpl) compute.Value { return node.outputOps[0] }), inputs.ReductionType, inputs.ReplicaGroups)
 	if err != nil {
@@ -363,6 +375,10 @@ func BackendArgMinMax(x *NodeImpl, axis int, outputDType dtypes.DType, isMin boo
 		OutputDType: outputDType,
 		IsMin:       isMin,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ArgMinMax(x.outputOps[0], inputs.Axis, inputs.OutputDType, inputs.IsMin)
 	if err != nil {
 		panic(err)
@@ -419,6 +435,10 @@ func Atan2(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsAtan2{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Atan2(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -496,6 +516,10 @@ func BackendBatchNormForInference(operand *NodeImpl, scale *NodeImpl, offset *No
 		Epsilon:     epsilon,
 		FeatureAxis: featureAxis,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.BatchNormForInference(operand.outputOps[0], scale.outputOps[0], offset.outputOps[0], mean.outputOps[0], variance.outputOps[0], inputs.Epsilon, inputs.FeatureAxis)
 	if err != nil {
 		panic(err)
@@ -562,6 +586,10 @@ func BackendBatchNormForTraining(operand *NodeImpl, scale *NodeImpl, offset *Nod
 		Offset:      offset,
 		Epsilon:     epsilon,
 		FeatureAxis: featureAxis,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	v0, v1, v2, err := g.currentFunc.backendFunc.BatchNormForTraining(operand.outputOps[0], scale.outputOps[0], offset.outputOps[0], inputs.Epsilon, inputs.FeatureAxis)
 	if err != nil {
@@ -642,6 +670,10 @@ func BackendBatchNormGradient(operand *NodeImpl, scale *NodeImpl, mean *NodeImpl
 		Epsilon:     epsilon,
 		FeatureAxis: featureAxis,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	v0, v1, v2, err := g.currentFunc.backendFunc.BatchNormGradient(operand.outputOps[0], scale.outputOps[0], mean.outputOps[0], variance.outputOps[0], gradOutput.outputOps[0], inputs.Epsilon, inputs.FeatureAxis)
 	if err != nil {
 		panic(err)
@@ -694,6 +726,10 @@ func BitCount(operand *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsBitCount{
 		Operand: operand,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.BitCount(operand.outputOps[0])
 	if err != nil {
@@ -762,6 +798,10 @@ func Bitcast(operand *NodeImpl, targetDType dtypes.DType) (
 		Operand:     operand,
 		TargetDType: targetDType,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Bitcast(operand.outputOps[0], inputs.TargetDType)
 	if err != nil {
 		panic(err)
@@ -817,6 +857,10 @@ func BitwiseAnd(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.BitwiseAnd(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -866,6 +910,10 @@ func BitwiseNot(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsBitwiseNot{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.BitwiseNot(x.outputOps[0])
 	if err != nil {
@@ -922,6 +970,10 @@ func BitwiseOr(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.BitwiseOr(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -976,6 +1028,10 @@ func BitwiseXor(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsBitwiseXor{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.BitwiseXor(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -1033,6 +1089,10 @@ func BackendBroadcastInDim(operand *NodeImpl, outputShape shapes.Shape, broadcas
 		OutputShape:   outputShape,
 		BroadcastAxes: slices.Clone(broadcastAxes),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.BroadcastInDim(operand.outputOps[0], inputs.OutputShape, inputs.BroadcastAxes)
 	if err != nil {
 		panic(err)
@@ -1082,6 +1142,10 @@ func BackendCeil(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsCeil{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Ceil(x.outputOps[0])
 	if err != nil {
@@ -1145,6 +1209,10 @@ func Clamp(min *NodeImpl, x *NodeImpl, max *NodeImpl) (
 		X:   x,
 		Max: max,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Clamp(min.outputOps[0], x.outputOps[0], max.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -1194,6 +1262,10 @@ func Clz(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsClz{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Clz(x.outputOps[0])
 	if err != nil {
@@ -1255,6 +1327,10 @@ func Complex(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Complex(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -1309,6 +1385,10 @@ func BackendConcatenate(axis int, operands ...*NodeImpl) (
 		Axis:     axis,
 		Operands: slices.Clone(operands),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Concatenate(inputs.Axis, xslices.Map(operands, func(node *NodeImpl) compute.Value { return node.outputOps[0] })...)
 	if err != nil {
 		panic(err)
@@ -1358,6 +1438,10 @@ func Conj(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsConj{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Conj(x.outputOps[0])
 	if err != nil {
@@ -1435,6 +1519,10 @@ func BackendConvGeneral(input *NodeImpl, kernel *NodeImpl, axes compute.Convolve
 		ChannelGroupCount: channelGroupCount,
 		BatchGroupCount:   batchGroupCount,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ConvGeneral(input.outputOps[0], kernel.outputOps[0], inputs.Axes, inputs.Strides, inputs.Paddings, inputs.InputDilations, inputs.KernelDilations, inputs.ChannelGroupCount, inputs.BatchGroupCount)
 	if err != nil {
 		panic(err)
@@ -1488,6 +1576,10 @@ func BackendConvertDType(x *NodeImpl, dtype dtypes.DType) (
 		X:     x,
 		Dtype: dtype,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ConvertDType(x.outputOps[0], inputs.Dtype)
 	if err != nil {
 		panic(err)
@@ -1537,6 +1629,10 @@ func Cos(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsCos{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Cos(x.outputOps[0])
 	if err != nil {
@@ -1594,6 +1690,10 @@ func BackendCumMax(operand *NodeImpl, axis int, options compute.CumSumOptions) (
 		Axis:    axis,
 		Options: options,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.CumMax(operand.outputOps[0], inputs.Axis, inputs.Options)
 	if err != nil {
 		panic(err)
@@ -1650,6 +1750,10 @@ func BackendCumSum(operand *NodeImpl, axis int, options compute.CumSumOptions) (
 		Axis:    axis,
 		Options: options,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.CumSum(operand.outputOps[0], inputs.Axis, inputs.Options)
 	if err != nil {
 		panic(err)
@@ -1705,6 +1809,10 @@ func Div(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsDiv{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Div(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -1776,6 +1884,10 @@ func BackendDotGeneral(lhs *NodeImpl, lhsContractingAxes []int, lhsBatchAxes []i
 		RhsBatchAxes:       slices.Clone(rhsBatchAxes),
 		Config:             config,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.DotGeneral(lhs.outputOps[0], inputs.LhsContractingAxes, inputs.LhsBatchAxes, rhs.outputOps[0], inputs.RhsContractingAxes, inputs.RhsBatchAxes, inputs.Config)
 	if err != nil {
 		panic(err)
@@ -1832,6 +1944,10 @@ func BackendDynamicBroadcastInDim(operand *NodeImpl, broadcastAxes []int, dimens
 		BroadcastAxes: slices.Clone(broadcastAxes),
 		Dimensions:    slices.Clone(dimensions),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.DynamicBroadcastInDim(operand.outputOps[0], inputs.BroadcastAxes, inputs.Dimensions...)
 	if err != nil {
 		panic(err)
@@ -1885,6 +2001,10 @@ func BackendDynamicDimensionSize(operand *NodeImpl, axis int) (
 		Operand: operand,
 		Axis:    axis,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.DynamicDimensionSize(operand.outputOps[0], inputs.Axis)
 	if err != nil {
 		panic(err)
@@ -1935,6 +2055,10 @@ func BackendDynamicIota(g *GraphImpl, dtype dtypes.DType, iotaAxis int, dimensio
 		Dtype:      dtype,
 		IotaAxis:   iotaAxis,
 		Dimensions: slices.Clone(dimensions),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.DynamicIota(inputs.Dtype, inputs.IotaAxis, inputs.Dimensions...)
 	if err != nil {
@@ -1993,6 +2117,10 @@ func BackendDynamicPad(x *NodeImpl, fillValue *NodeImpl, axesConfig ...compute.D
 		FillValue:  fillValue,
 		AxesConfig: slices.Clone(axesConfig),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.DynamicPad(x.outputOps[0], fillValue.outputOps[0], inputs.AxesConfig...)
 	if err != nil {
 		panic(err)
@@ -2046,6 +2174,10 @@ func BackendDynamicReshape(operand *NodeImpl, dimensions ...compute.DynamicDimen
 		Operand:    operand,
 		Dimensions: slices.Clone(dimensions),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.DynamicReshape(operand.outputOps[0], inputs.Dimensions...)
 	if err != nil {
 		panic(err)
@@ -2098,6 +2230,10 @@ func DynamicShape(operand *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsDynamicShape{
 		Operand: operand,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.DynamicShape(operand.outputOps[0])
 	if err != nil {
@@ -2167,6 +2303,10 @@ func DynamicSlice(operand *NodeImpl, startIndices []*NodeImpl, sliceDims []int) 
 		Operand:      operand,
 		StartIndices: slices.Clone(startIndices),
 		SliceDims:    slices.Clone(sliceDims),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.DynamicSlice(operand.outputOps[0], xslices.Map(startIndices, func(node *NodeImpl) compute.Value { return node.outputOps[0] }), inputs.SliceDims)
 	if err != nil {
@@ -2240,6 +2380,10 @@ func DynamicUpdateSlice(operand *NodeImpl, update *NodeImpl, startIndices []*Nod
 		Update:       update,
 		StartIndices: slices.Clone(startIndices),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.DynamicUpdateSlice(operand.outputOps[0], update.outputOps[0], xslices.Map(startIndices, func(node *NodeImpl) compute.Value { return node.outputOps[0] }))
 	if err != nil {
 		panic(err)
@@ -2294,6 +2438,10 @@ func Equal(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsEqual{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Equal(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -2353,6 +2501,10 @@ func EqualTotalOrder(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.EqualTotalOrder(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -2404,6 +2556,10 @@ func Erf(x *NodeImpl) (
 	inputs := &NodeInputsErf{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Erf(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -2454,6 +2610,10 @@ func Exp(x *NodeImpl) (
 	inputs := &NodeInputsExp{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Exp(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -2503,6 +2663,10 @@ func Expm1(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsExpm1{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Expm1(x.outputOps[0])
 	if err != nil {
@@ -2560,6 +2724,10 @@ func BackendFFT(operand *NodeImpl, fftType compute.FFTType, fftLength []int) (
 		FftType:   fftType,
 		FftLength: slices.Clone(fftLength),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.FFT(operand.outputOps[0], inputs.FftType, inputs.FftLength)
 	if err != nil {
 		panic(err)
@@ -2609,6 +2777,10 @@ func BackendFloor(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsFloor{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Floor(x.outputOps[0])
 	if err != nil {
@@ -2662,6 +2834,10 @@ func BackendFusedActivation(x *NodeImpl, cfg compute.ActivationConfig) (
 	inputs := &NodeInputsFusedActivation{
 		X:   x,
 		Cfg: cfg,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.FusedActivation(x.outputOps[0], inputs.Cfg)
 	if err != nil {
@@ -2735,6 +2911,10 @@ func BackendFusedActivationVJP(y *NodeImpl, x *NodeImpl, dOutput *NodeImpl, cfg 
 	var xVal compute.Value
 	if x != nil {
 		xVal = x.outputOps[0]
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.FusedActivationVJP(y.outputOps[0], xVal, dOutput.outputOps[0], inputs.Cfg)
 	if err != nil {
@@ -2843,6 +3023,10 @@ func BackendFusedAttentionQKVProjection(x *NodeImpl, wQKV *NodeImpl, biasQ *Node
 	if biasV != nil {
 		biasVVal = biasV.outputOps[0]
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	v0, v1, v2, err := g.currentFunc.backendFunc.FusedAttentionQKVProjection(x.outputOps[0], wQKV.outputOps[0], biasQVal, biasKVal, biasVVal, inputs.QueryDim, inputs.KeyValueDim)
 	if err != nil {
 		panic(err)
@@ -2917,6 +3101,10 @@ func BackendFusedDense(x *NodeImpl, weight *NodeImpl, bias *NodeImpl, options co
 	var biasVal compute.Value
 	if bias != nil {
 		biasVal = bias.outputOps[0]
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.FusedDense(x.outputOps[0], weight.outputOps[0], biasVal, inputs.Options)
 	if err != nil {
@@ -3001,6 +3189,10 @@ func BackendFusedLayerNorm(x *NodeImpl, gamma *NodeImpl, beta *NodeImpl, config 
 	if beta != nil {
 		betaVal = beta.outputOps[0]
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.FusedLayerNorm(x.outputOps[0], gammaVal, betaVal, inputs.Config)
 	if err != nil {
 		panic(err)
@@ -3063,6 +3255,10 @@ func BackendFusedRoPE(x *NodeImpl, cos *NodeImpl, sin *NodeImpl, config compute.
 		Cos:    cos,
 		Sin:    sin,
 		Config: config,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.FusedRoPE(x.outputOps[0], cos.outputOps[0], sin.outputOps[0], inputs.Config)
 	if err != nil {
@@ -3130,6 +3326,10 @@ func BackendFusedScaledDotProductAttention(query *NodeImpl, key *NodeImpl, value
 		Value:      value,
 		AxesLayout: axesLayout,
 		Options:    options,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	v0, vTrailing, err := g.currentFunc.backendFunc.FusedScaledDotProductAttention(query.outputOps[0], key.outputOps[0], value.outputOps[0], inputs.AxesLayout, inputs.Options)
 	if err != nil {
@@ -3219,6 +3419,10 @@ func BackendFusedScaledDotProductAttentionVJP(query *NodeImpl, key *NodeImpl, va
 		StatesForVJP: slices.Clone(statesForVJP),
 		DOutput:      dOutput,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	v0, v1, v2, err := g.currentFunc.backendFunc.FusedScaledDotProductAttentionVJP(query.outputOps[0], key.outputOps[0], value.outputOps[0], inputs.AxesLayout, inputs.Options, output.outputOps[0], xslices.Map(statesForVJP, func(node *NodeImpl) compute.Value { return node.outputOps[0] }), dOutput.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -3273,6 +3477,10 @@ func BackendFusedSoftmax(x *NodeImpl, axis int) (
 	inputs := &NodeInputsFusedSoftmax{
 		X:    x,
 		Axis: axis,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.FusedSoftmax(x.outputOps[0], inputs.Axis)
 	if err != nil {
@@ -3330,6 +3538,10 @@ func BackendFusedTopK(operand *NodeImpl, k int, cfg compute.FusedTopKConfig) (
 		Operand: operand,
 		K:       k,
 		Cfg:     cfg,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	v0, v1, err := g.currentFunc.backendFunc.FusedTopK(operand.outputOps[0], inputs.K, inputs.Cfg)
 	if err != nil {
@@ -3406,6 +3618,10 @@ func BackendGather(operand *NodeImpl, startIndices *NodeImpl, indexVectorAxis in
 		SliceSizes:         slices.Clone(sliceSizes),
 		IndicesAreSorted:   indicesAreSorted,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Gather(operand.outputOps[0], startIndices.outputOps[0], inputs.IndexVectorAxis, inputs.OffsetOutputAxes, inputs.CollapsedSliceAxes, inputs.StartIndexMap, inputs.SliceSizes, inputs.IndicesAreSorted)
 	if err != nil {
 		panic(err)
@@ -3460,6 +3676,10 @@ func GreaterOrEqual(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsGreaterOrEqual{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.GreaterOrEqual(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -3519,6 +3739,10 @@ func GreaterOrEqualTotalOrder(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.GreaterOrEqualTotalOrder(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -3574,6 +3798,10 @@ func GreaterThan(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsGreaterThan{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.GreaterThan(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -3633,6 +3861,10 @@ func GreaterThanTotalOrder(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.GreaterThanTotalOrder(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -3685,6 +3917,10 @@ func Identity(x *NodeImpl) (
 	inputs := &NodeInputsIdentity{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Identity(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -3735,6 +3971,10 @@ func Imag(x *NodeImpl) (
 	inputs := &NodeInputsImag{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Imag(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -3782,6 +4022,10 @@ func BackendIota(g *GraphImpl, shape shapes.Shape, iotaAxis int) (
 	inputs := &NodeInputsIota{
 		Shape:    shape,
 		IotaAxis: iotaAxis,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Iota(inputs.Shape, inputs.IotaAxis)
 	if err != nil {
@@ -3834,6 +4078,10 @@ func IsFinite(x *NodeImpl) (
 	inputs := &NodeInputsIsFinite{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.IsFinite(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -3883,6 +4131,10 @@ func IsNaN(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsIsNaN{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.IsNaN(x.outputOps[0])
 	if err != nil {
@@ -3938,6 +4190,10 @@ func LessOrEqual(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsLessOrEqual{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.LessOrEqual(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -3997,6 +4253,10 @@ func LessOrEqualTotalOrder(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.LessOrEqualTotalOrder(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4052,6 +4312,10 @@ func LessThan(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsLessThan{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.LessThan(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -4111,6 +4375,10 @@ func LessThanTotalOrder(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.LessThanTotalOrder(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4162,6 +4430,10 @@ func Log(x *NodeImpl) (
 	inputs := &NodeInputsLog{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Log(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4211,6 +4483,10 @@ func Log1p(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsLog1p{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Log1p(x.outputOps[0])
 	if err != nil {
@@ -4267,6 +4543,10 @@ func LogicalAnd(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.LogicalAnd(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4316,6 +4596,10 @@ func LogicalNot(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsLogicalNot{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.LogicalNot(x.outputOps[0])
 	if err != nil {
@@ -4373,6 +4657,10 @@ func LogicalOr(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.LogicalOr(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4428,6 +4716,10 @@ func LogicalXor(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.LogicalXor(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4477,6 +4769,10 @@ func Logistic(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsLogistic{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Logistic(x.outputOps[0])
 	if err != nil {
@@ -4533,6 +4829,10 @@ func Max(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Max(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4587,6 +4887,10 @@ func Min(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsMin{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Min(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -4644,6 +4948,10 @@ func Mul(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Mul(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4693,6 +5001,10 @@ func Neg(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsNeg{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Neg(x.outputOps[0])
 	if err != nil {
@@ -4746,6 +5058,10 @@ func BackendNonZero(operand *NodeImpl, cfg compute.NonZeroConfig) (
 	inputs := &NodeInputsNonZero{
 		Operand: operand,
 		Cfg:     cfg,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.NonZero(operand.outputOps[0], inputs.Cfg)
 	if err != nil {
@@ -4801,6 +5117,10 @@ func NotEqual(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsNotEqual{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.NotEqual(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -4860,6 +5180,10 @@ func NotEqualTotalOrder(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.NotEqualTotalOrder(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -4911,6 +5235,10 @@ func BackendOptimizationBarrier(operands ...*NodeImpl) []*NodeImpl {
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsOptimizationBarrier{
 		Operands: slices.Clone(operands),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	results, err := g.currentFunc.backendFunc.OptimizationBarrier(xslices.Map(operands, func(node *NodeImpl) compute.Value { return node.outputOps[0] })...)
 	if err != nil {
@@ -4991,6 +5319,10 @@ func Pad(x *NodeImpl, fillValue *NodeImpl, axesConfig ...compute.PadAxis) (
 		FillValue:  fillValue,
 		AxesConfig: slices.Clone(axesConfig),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Pad(x.outputOps[0], fillValue.outputOps[0], inputs.AxesConfig...)
 	if err != nil {
 		panic(err)
@@ -5045,6 +5377,10 @@ func Pow(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsPow{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Pow(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -5103,6 +5439,10 @@ func BackendRNGBitGenerator(state *NodeImpl, shape shapes.Shape, algorithm compu
 		Shape:     shape,
 		Algorithm: algorithm,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	v0, v1, err := g.currentFunc.backendFunc.RNGBitGenerator(state.outputOps[0], inputs.Shape, inputs.Algorithm)
 	if err != nil {
 		panic(err)
@@ -5154,6 +5494,10 @@ func Real(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsReal{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Real(x.outputOps[0])
 	if err != nil {
@@ -5208,6 +5552,10 @@ func BackendReduceBitwiseAnd(x *NodeImpl, axes ...int) (
 		X:    x,
 		Axes: slices.Clone(axes),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ReduceBitwiseAnd(x.outputOps[0], inputs.Axes...)
 	if err != nil {
 		panic(err)
@@ -5260,6 +5608,10 @@ func BackendReduceBitwiseOr(x *NodeImpl, axes ...int) (
 	inputs := &NodeInputsReduceBitwiseOr{
 		X:    x,
 		Axes: slices.Clone(axes),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.ReduceBitwiseOr(x.outputOps[0], inputs.Axes...)
 	if err != nil {
@@ -5314,6 +5666,10 @@ func BackendReduceBitwiseXor(x *NodeImpl, axes ...int) (
 		X:    x,
 		Axes: slices.Clone(axes),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ReduceBitwiseXor(x.outputOps[0], inputs.Axes...)
 	if err != nil {
 		panic(err)
@@ -5366,6 +5722,10 @@ func BackendReduceLogicalAnd(x *NodeImpl, axes ...int) (
 	inputs := &NodeInputsReduceLogicalAnd{
 		X:    x,
 		Axes: slices.Clone(axes),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.ReduceLogicalAnd(x.outputOps[0], inputs.Axes...)
 	if err != nil {
@@ -5420,6 +5780,10 @@ func BackendReduceLogicalOr(x *NodeImpl, axes ...int) (
 		X:    x,
 		Axes: slices.Clone(axes),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ReduceLogicalOr(x.outputOps[0], inputs.Axes...)
 	if err != nil {
 		panic(err)
@@ -5472,6 +5836,10 @@ func BackendReduceLogicalXor(x *NodeImpl, axes ...int) (
 	inputs := &NodeInputsReduceLogicalXor{
 		X:    x,
 		Axes: slices.Clone(axes),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.ReduceLogicalXor(x.outputOps[0], inputs.Axes...)
 	if err != nil {
@@ -5526,6 +5894,10 @@ func BackendReduceMax(x *NodeImpl, axes ...int) (
 		X:    x,
 		Axes: slices.Clone(axes),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ReduceMax(x.outputOps[0], inputs.Axes...)
 	if err != nil {
 		panic(err)
@@ -5578,6 +5950,10 @@ func BackendReduceMin(x *NodeImpl, axes ...int) (
 	inputs := &NodeInputsReduceMin{
 		X:    x,
 		Axes: slices.Clone(axes),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.ReduceMin(x.outputOps[0], inputs.Axes...)
 	if err != nil {
@@ -5632,6 +6008,10 @@ func BackendReduceProduct(x *NodeImpl, axes ...int) (
 		X:    x,
 		Axes: slices.Clone(axes),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ReduceProduct(x.outputOps[0], inputs.Axes...)
 	if err != nil {
 		panic(err)
@@ -5684,6 +6064,10 @@ func BackendReduceSum(x *NodeImpl, axes ...int) (
 	inputs := &NodeInputsReduceSum{
 		X:    x,
 		Axes: slices.Clone(axes),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.ReduceSum(x.outputOps[0], inputs.Axes...)
 	if err != nil {
@@ -5753,6 +6137,10 @@ func BackendReduceWindow(input *NodeImpl, reductionType ReduceOpType, windowDime
 		WindowDilations:  slices.Clone(windowDilations),
 		Paddings:         slices.Clone(paddings),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ReduceWindow(input.outputOps[0], inputs.ReductionType, inputs.WindowDimensions, inputs.Strides, inputs.InputDilations, inputs.WindowDilations, inputs.Paddings)
 	if err != nil {
 		panic(err)
@@ -5809,6 +6197,10 @@ func Rem(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Rem(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -5861,6 +6253,10 @@ func BackendReshape(x *NodeImpl, dimensions ...int) (
 	inputs := &NodeInputsReshape{
 		X:          x,
 		Dimensions: slices.Clone(dimensions),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Reshape(x.outputOps[0], inputs.Dimensions...)
 	if err != nil {
@@ -5915,6 +6311,10 @@ func BackendReverse(x *NodeImpl, axes ...int) (
 		X:    x,
 		Axes: slices.Clone(axes),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Reverse(x.outputOps[0], inputs.Axes...)
 	if err != nil {
 		panic(err)
@@ -5966,6 +6366,10 @@ func Round(x *NodeImpl) (
 	inputs := &NodeInputsRound{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Round(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -6015,6 +6419,10 @@ func Rsqrt(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsRsqrt{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Rsqrt(x.outputOps[0])
 	if err != nil {
@@ -6094,6 +6502,10 @@ func BackendScatterMax(operand *NodeImpl, scatterIndices *NodeImpl, updates *Nod
 		IndicesAreSorted:         indicesAreSorted,
 		UniqueIndices:            uniqueIndices,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ScatterMax(operand.outputOps[0], scatterIndices.outputOps[0], updates.outputOps[0], inputs.IndexVectorAxis, inputs.UpdateWindowAxes, inputs.InsertedWindowAxes, inputs.ScatterAxesToOperandAxes, inputs.IndicesAreSorted, inputs.UniqueIndices)
 	if err != nil {
 		panic(err)
@@ -6171,6 +6583,10 @@ func BackendScatterMin(operand *NodeImpl, scatterIndices *NodeImpl, updates *Nod
 		ScatterAxesToOperandAxes: slices.Clone(scatterAxesToOperandAxes),
 		IndicesAreSorted:         indicesAreSorted,
 		UniqueIndices:            uniqueIndices,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.ScatterMin(operand.outputOps[0], scatterIndices.outputOps[0], updates.outputOps[0], inputs.IndexVectorAxis, inputs.UpdateWindowAxes, inputs.InsertedWindowAxes, inputs.ScatterAxesToOperandAxes, inputs.IndicesAreSorted, inputs.UniqueIndices)
 	if err != nil {
@@ -6250,6 +6666,10 @@ func BackendScatterSum(operand *NodeImpl, scatterIndices *NodeImpl, updates *Nod
 		IndicesAreSorted:         indicesAreSorted,
 		UniqueIndices:            uniqueIndices,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ScatterSum(operand.outputOps[0], scatterIndices.outputOps[0], updates.outputOps[0], inputs.IndexVectorAxis, inputs.UpdateWindowAxes, inputs.InsertedWindowAxes, inputs.ScatterAxesToOperandAxes, inputs.IndicesAreSorted, inputs.UniqueIndices)
 	if err != nil {
 		panic(err)
@@ -6306,6 +6726,10 @@ func SchedulingBarrier(operand *NodeImpl, dependencies ...*NodeImpl) (
 	inputs := &NodeInputsSchedulingBarrier{
 		Operand:      operand,
 		Dependencies: slices.Clone(dependencies),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.SchedulingBarrier(operand.outputOps[0], xslices.Map(dependencies, func(node *NodeImpl) compute.Value { return node.outputOps[0] })...)
 	if err != nil {
@@ -6371,6 +6795,10 @@ func BackendSelectAndScatterMax(operand *NodeImpl, source *NodeImpl, windowDimen
 		WindowStrides:    slices.Clone(windowStrides),
 		Paddings:         slices.Clone(paddings),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.SelectAndScatterMax(operand.outputOps[0], source.outputOps[0], inputs.WindowDimensions, inputs.WindowStrides, inputs.Paddings)
 	if err != nil {
 		panic(err)
@@ -6435,6 +6863,10 @@ func BackendSelectAndScatterMin(operand *NodeImpl, source *NodeImpl, windowDimen
 		WindowStrides:    slices.Clone(windowStrides),
 		Paddings:         slices.Clone(paddings),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.SelectAndScatterMin(operand.outputOps[0], source.outputOps[0], inputs.WindowDimensions, inputs.WindowStrides, inputs.Paddings)
 	if err != nil {
 		panic(err)
@@ -6489,6 +6921,10 @@ func BackendShiftLeft(lhs *NodeImpl, rhs *NodeImpl) (
 	inputs := &NodeInputsShiftLeft{
 		Lhs: lhs,
 		Rhs: rhs,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.ShiftLeft(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
@@ -6545,6 +6981,10 @@ func BackendShiftRightArithmetic(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ShiftRightArithmetic(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -6600,6 +7040,10 @@ func BackendShiftRightLogical(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.ShiftRightLogical(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -6650,6 +7094,10 @@ func BackendSign(x *NodeImpl) (
 	inputs := &NodeInputsSign{
 		X: x,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Sign(x.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -6699,6 +7147,10 @@ func Sin(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsSin{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Sin(x.outputOps[0])
 	if err != nil {
@@ -6759,6 +7211,10 @@ func BackendSlice(x *NodeImpl, starts []int, limits []int, strides []int) (
 		Limits:  slices.Clone(limits),
 		Strides: slices.Clone(strides),
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Slice(x.outputOps[0], inputs.Starts, inputs.Limits, inputs.Strides)
 	if err != nil {
 		panic(err)
@@ -6808,6 +7264,10 @@ func Sqrt(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsSqrt{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Sqrt(x.outputOps[0])
 	if err != nil {
@@ -6865,6 +7325,10 @@ func Sub(lhs *NodeImpl, rhs *NodeImpl) (
 		Lhs: lhs,
 		Rhs: rhs,
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.Sub(lhs.outputOps[0], rhs.outputOps[0])
 	if err != nil {
 		panic(err)
@@ -6914,6 +7378,10 @@ func Tanh(x *NodeImpl) (
 	g := ValidateBuildingGraphFromInputs(inputNodes...)
 	inputs := &NodeInputsTanh{
 		X: x,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Tanh(x.outputOps[0])
 	if err != nil {
@@ -6967,6 +7435,10 @@ func BackendTranspose(x *NodeImpl, permutation ...int) (
 	inputs := &NodeInputsTranspose{
 		X:           x,
 		Permutation: slices.Clone(permutation),
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Transpose(x.outputOps[0], inputs.Permutation...)
 	if err != nil {
@@ -7027,6 +7499,10 @@ func BackendWhere(condition *NodeImpl, onTrue *NodeImpl, onFalse *NodeImpl) (
 		Condition: condition,
 		OnTrue:    onTrue,
 		OnFalse:   onFalse,
+	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
 	}
 	result, err := g.currentFunc.backendFunc.Where(condition.outputOps[0], onTrue.outputOps[0], onFalse.outputOps[0])
 	if err != nil {

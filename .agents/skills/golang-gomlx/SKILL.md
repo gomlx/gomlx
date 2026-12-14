@@ -133,6 +133,13 @@ func DenseLayer(scope *model.Scope, x *Node, outputDim int) *Node {
 - `train.Loop` iterates datasets, calls `Trainer`, and supports lifecycle hooks (`OnStart`, `OnFirstStep`, `OnStep`, `OnEnd`), progress bars (`commandline.AttachProgressBar`), and checkpointing (`checkpoint.Build(store)`).
 - **See [`training` reference](./references/training.md)** for a full training pipeline example, checkpointing, and PEFT/LoRA details.
 
+### Profiling (EXPERIMENTAL) -- `github.com/gomlx/compute/profile` & `ui/commandline`
+
+- **Two collection modes**: (A) deterministic per-operation timing and Chrome Trace / Perfetto timelines (`CollectOps` / `CollectTimeline`, works on 1 step after warm-up across CPU `"go"` and GPU `"cuda"` backends) and (B) Go 100 Hz CPU sampling (`CollectGoCPU`) with `"gomlx_id"` worker-label propagation that splices GoMLX scopes and Go `file:line` directly above sampled Go/SIMD assembly kernels.
+- **Zero production overhead**: Build-time annotations (`exec.WithAnnotations(true)`, `graph.SetDefaultAnnotations(true)`, or `GOMLX_ANNOTATIONS=1`) are disabled by default; when enabled, GoMLX automatically instruments `Trainer`, `autodiff.Gradient` (`vjp/<forward_scope>`), `ml/layers`, `ml/zoo/transformer`, `onnx-gomlx`, and `go-huggingface/models`.
+- **Standard CLI flags**: Call `commandline.CreateProfileFlags()` to expose `-profile` (`ops`, `intra_op`, `cpu`, `all`), `-profile_output`, `-profile_format`, `-profile_view`, `-profile_warmup`, `-profile_steps`, and `-profile_serve` (zero-dependency local HTTP CORS server with a one-click `https://ui.perfetto.dev/` link).
+- **See [`profiling` reference](./references/profiling.md)** for how profiling works, programmatic API, and standard CLI flag integration patterns.
+
 ---
 
 ## Supporting Ecosystem Repositories

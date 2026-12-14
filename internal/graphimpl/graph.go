@@ -65,6 +65,9 @@ type GraphImpl struct {
 
 	state       map[any]any
 	uniqueNames map[string]int
+
+	annotationsEnabled bool
+	opCtx              *OpContext
 }
 
 var (
@@ -154,8 +157,9 @@ func NewGraphImpl(backend compute.Backend, name string) *GraphImpl {
 		functions:    make(map[string]*FunctionImpl),
 		distStrategy: distributed.None,
 		numDevices:   1,
-		state:        make(map[any]any),
-		uniqueNames:  make(map[string]int),
+		state:              make(map[any]any),
+		uniqueNames:        make(map[string]int),
+		annotationsEnabled: DefaultAnnotations(),
 	}
 	graphCount += 1
 	return g
@@ -372,6 +376,9 @@ func (g *GraphImpl) registerNode(node *NodeImpl) (id NodeId) {
 	node.id = id
 	if g.traced {
 		node.trace = errors.New("Stack-trace")
+	}
+	if g.annotationsEnabled {
+		node.opCtx = g.opCtx
 	}
 	return
 }

@@ -95,7 +95,8 @@ var (
 		"Name", "Builder", "Compile", "OpShape",
 		"DeviceAssignment", "DistributedSPMD", "DistributedAutoSharding",
 		"Main", "NewFunction", "Return", "Closure", "Parent",
-		"Call", "If", "Sort", "While", "Shape", "ConstantFromBuffer")
+		"Call", "If", "Sort", "While", "Shape", "ConstantFromBuffer",
+		"PushAnnotation", "PopAnnotation", "CurrentAnnotation")
 
 	// methodsNoGradient will add a stop gradient to the node.
 	methodsNoGradient = sets.MakeWith(
@@ -537,6 +538,10 @@ Body: */}}{
 Convert result(s) to node(s):
 
 */}}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 {{- if .HasMultipleOutputs}}
 {{- /* Version with multiple outputs: */}}
 {{range $ii, $name := .OutputNames}}{{if $ii}}, {{end}}v{{$ii}}{{end}}, err := g.currentFunc.backendFunc.{{.BackendName}}({{range .Inputs}}{{.ConvertStatement}}, {{end}})

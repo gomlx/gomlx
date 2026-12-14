@@ -119,6 +119,9 @@ func (rms *RMSNormBuilder) Done() *Node {
 	scope := rms.scope.In("rms_norm")
 	origDType := rms.operand.DType()
 	g := rms.operand.Graph()
+	if g.AnnotationsEnabled() {
+		defer scope.PushProfileScope(g)()
+	}
 	shape := rms.operand.Shape()
 
 	normAxes := xslices.Map(rms.normalizationAxes, func(axis int) int { return MustAdjustAxis(axis, rms.operand) })

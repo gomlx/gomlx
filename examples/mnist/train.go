@@ -179,6 +179,9 @@ func Train(store *model.Store, dataDir, checkpointPath string, report bool, para
 	// Use a standard training loop.
 	loop := train.NewLoop(trainer)
 	commandline.AttachProgressBar(loop) // Attaches a progress bar to the loop.
+	if err := commandline.AttachDefaultProfiler(loop, backend); err != nil {
+		return err
+	}
 
 	// Checkpoints saving.
 	var checkpointHandler *checkpoint.Handler

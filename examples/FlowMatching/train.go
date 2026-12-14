@@ -109,6 +109,7 @@ func TrainModel(config *diffusion.Config, checkpointPath string, evaluateOnEnd b
 	if verbosity >= 0 {
 		commandline.AttachProgressBar(loop)
 	}
+	check(commandline.AttachDefaultProfiler(loop, backend))
 
 	// Checkpoint saving: every 3 minutes of training.
 	if checkpointHandler != nil {

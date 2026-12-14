@@ -161,9 +161,11 @@ func main() {
 	// Flags with scope settings.
 	store := createModelStore()
 	settings := commandline.CreateSettingsFlag(store, "")
+	profFlags := commandline.CreateProfileFlags()
 	klog.InitFlags(nil)
 	flag.Parse()
 	paramsSet := must1(commandline.ParseSettings(store, *settings))
+	check(profFlags.ApplyToStore(store))
 	err := mainWithStore(store, *flagDataDir, *flagCheckpoint, paramsSet)
 	if err != nil {
 		klog.Fatalf("Failed with error: %+v", err)
@@ -304,6 +306,9 @@ func mainWithStore(store *model.Store, dataDir, checkpointPath string, paramsSet
 	loop := train.NewLoop(trainer)
 	commandline.ProgressbarStyle = progressbar.ThemeUnicode
 	commandline.AttachProgressBar(loop) // Attaches a progress bar to the loop.
+	if err := commandline.AttachDefaultProfiler(loop, backend); err != nil {
+		return err
+	}
 
 	// Attach a checkpoint saver at every minute of training.
 	if checkpointHandler != nil {

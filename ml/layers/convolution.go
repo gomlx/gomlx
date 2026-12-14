@@ -314,6 +314,9 @@ func (conv *ConvBuilder) Done() *Node {
 	if conv.newScope {
 		scopeInScope = scopeInScope.In("conv")
 	}
+	if g := conv.x.Graph(); g.AnnotationsEnabled() {
+		defer scopeInScope.PushProfileScope(g)()
+	}
 
 	if len(conv.kernelSize) == 0 || conv.outputChannels <= 0 {
 		Panicf("layers.Convolution requires Filters and KernelSize to be set")

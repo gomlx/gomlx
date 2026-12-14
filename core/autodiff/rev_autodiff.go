@@ -204,6 +204,9 @@ func Gradient(output *graph.Node, gradientNodes ...*graph.Node) []*graph.Node {
 	}
 
 	rg := newReverseGraph(g, output, gradientNodes)
+	if g.AnnotationsEnabled() {
+		defer g.PushAnnotationScope("vjp", map[string]string{"phase": "vjp"})()
+	}
 	rOutput := rg.ReverseNodes[output.Id()]
 	// Initialize gradient of the output with respect to itself to 1. When outputShape.Rank() != 0
 	// we will need to find something akin to a matrix identity for possibly higher dimensional tensors.
@@ -362,6 +365,12 @@ func (rg *reverseGraph) runReverseSweep(orderedNodes []*graph.Node, outputShape 
 		}
 
 		// Find vjpFn that calculates backpropagation for this node.
+		var popNodeScope func()
+		if rg.Graph.AnnotationsEnabled() {
+			if fwdScope := graphbridge.NodeAnnotationScopes(node); fwdScope != "" {
+				popNodeScope = rg.Graph.PushAnnotationScope(fwdScope)
+			}
+		}
 		var inputsVJPs []*graph.Node
 		if vjpFn := node.CustomGradient(); vjpFn != nil {
 			inputsVJPs = vjpFn(nodeToUse, vjpsForOutputs, outputShape)
@@ -374,16 +383,25 @@ func (rg *reverseGraph) runReverseSweep(orderedNodes []*graph.Node, outputShape 
 			default:
 				vjpFn, ok := VJPRegistration[node.Type()]
 				if !ok {
+					if popNodeScope != nil {
+						popNodeScope()
+					}
 					Panicf("graph has node %s with type %q, for which no gradient is defined yet, cannot generate graph gradient", node, node.Type())
 				}
 				inputsVJPs = vjpFn(nodeToUse, vjpsForOutputs, outputShape)
 			}
 		}
 		if len(inputsVJPs) != len(node.Inputs()) {
+			if popNodeScope != nil {
+				popNodeScope()
+			}
 			Panicf("AccumulatedVJP(%s) returned %d VJPs, but it has %d inputNodes, implementation of auto-differentiation for node failed",
 				node, len(inputsVJPs), len(node.Inputs()))
 		}
 		rg.accumulateInputVJPs(node, inputsVJPs, outputShape)
+		if popNodeScope != nil {
+			popNodeScope()
+		}
 	}
 }
 

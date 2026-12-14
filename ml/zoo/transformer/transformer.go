@@ -1014,6 +1014,9 @@ func (m *Model) EmbedTokens(tokens *Node) *Node {
 // Or it can be nil, in which case it defaults to TokenType 0 for all tokens if TokenTypeEmbedSize > 0.
 func (m *Model) EmbedTokensWithType(tokens, tokenTypes *Node) *Node {
 	g := tokens.Graph()
+	if g.AnnotationsEnabled() {
+		defer m.Scope.PushProfileScope(g, "embeddings")()
+	}
 	// Tokens embedding table lookup.
 	embedded := layers.Embedding(m.Scope.In("token_embed"), tokens, m.DType, m.VocabSize, m.EmbedDim)
 	if embedded.Rank() == 2 {
@@ -1064,6 +1067,9 @@ func (m *Model) PrePositionalEncoder(x *Node, position int, useKVCache bool) *No
 // This step is done automatically by Logits (which builds the full forward path from the tokens), but if needed, it can
 // be used separately by calling this method.
 func (m *Model) LogitsFromEmbeddings(embeddings *Node) *Node {
+	if g := embeddings.Graph(); g.AnnotationsEnabled() {
+		defer m.Scope.PushProfileScope(g, "lm_head")()
+	}
 	layout := compute.DenseLayoutInputOutputs
 	if outVar := m.Scope.At("output").At("dense").GetVariable("weights"); outVar != nil &&
 		(outVar.Quantization() != nil ||
@@ -1164,6 +1170,9 @@ func (m *Model) ForwardLayer(layerScope *model.Scope, layerNum int, x *Node, pos
 }
 
 func (m *Model) forwardLayer(layerScope *model.Scope, layerNum int, x *Node, position *Node, cache KVCacheNodes, perLayerInput *Node, sharedKVs KVCacheNodes, passCache *forwardPassCache, options CallOptions) *Node {
+	if g := x.Graph(); g.AnnotationsEnabled() {
+		defer layerScope.PushProfileScope(g)()
+	}
 	if m.Architecture == ArchitectureQwen35 {
 		return m.forwardLayerQwen35(layerScope, layerNum, x, position, cache, passCache, options)
 	}

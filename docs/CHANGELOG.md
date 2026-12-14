@@ -1,3 +1,12 @@
+## Unreleased
+
+- 2026-12-14:
+  - `internal/graphimpl`, `internal/graphbridge`, `internal/cmd/graph_generator`, `core/graph`, `core/autodiff`, `ml/model`, `ml/layers`, `ml/train`, `ml/zoo/transformer`:
+    - Implemented experimental opt-in build-time profiling annotations (`OpContext`, `graph.SetDefaultAnnotations`, `GOMLX_ANNOTATIONS=1`, `Graph.WithAnnotations`, `Exec.WithAnnotations`, `model.Exec.WithAnnotations`, `Graph.PushAnnotationScope`, `model.Scope.PushProfileScope`), automatically capturing Go source `file:line` on every backend op and hierarchical scopes across `train.Trainer`, `autodiff.Gradient` (`vjp/<forward_scope>`), `ml/layers`, and `ml/zoo/transformer`.
+  - `ui/commandline`, `examples/{adult,mnist,FlowMatching}/demo`:
+    - Added standard CLI profiling flags (`commandline.CreateProfileFlags()`: `-profile`, `-profile_output`, `-profile_format`, `-profile_view`, `-profile_warmup`, `-profile_steps`, `-profile_serve`) supporting Type A deterministic single-step op/timeline profiling (auto-forcing `train_steps = global_step + warmup + steps`) and Type B Go 100 Hz CPU sampling with GoMLX stack rewriting, plus zero-dependency `https://ui.perfetto.dev/` trace link & optional local CORS server (`-profile_serve`).
+    - Wired standard profiling flags into `examples/adult/demo`, `examples/mnist/demo`, and `examples/FlowMatching/demo`, and documented profiling in `.agents/skills/golang-gomlx/references/profiling.md`.
+
 ## v0.28.49 - 2026-12-13
 
 ## v0.28.48 - 2026-12-08

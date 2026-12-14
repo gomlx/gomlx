@@ -81,6 +81,15 @@ func (e *Exec) WithName(name string) *Exec {
 	return e
 }
 
+// WithAnnotations enables or disables build-time profiling annotations on graphs compiled
+// by this Exec (must be called before warmup/compilation).
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (e *Exec) WithAnnotations(enabled bool) *Exec {
+	e.impl.WithAnnotations(enabled)
+	return e
+}
+
 // WithDynamicAxes sets the names of axes treated as dynamic for each input parameter.
 func (e *Exec) WithDynamicAxes(axisNames ...[]string) *Exec {
 	e.impl.WithDynamicAxes(axisNames...)

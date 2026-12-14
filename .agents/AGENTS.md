@@ -181,6 +181,11 @@ Auto-generated files don't need a copyright, but should include a comment with t
 - When changing code, if not explicitly asked, always wait for the operator to review the changes before committing them.
 - For every new feature, refactoring or API change, update the files under `.agents/skills/golang-gomlx/` accordingly.
 
+### Profiling & Build-Time Annotations (EXPERIMENTAL)
+
+- **Opt-in annotations (`internal/graphimpl/annotations.go`, `core/graph`, `ml/model`)**: Disabled by default for zero production overhead; enable before graph compilation via `exec.WithAnnotations(true)`, `g.WithAnnotations(true)`, `graph.SetDefaultAnnotations(true)`, or `GOMLX_ANNOTATIONS=1`. When enabled, `OpContext` implements `profile.ScopedAnnotation`, `profile.SourceAnnotation` (lazily symbolizing user/layer caller PCs), and `profile.LabeledAnnotation`; every generated backend op (`gen_compute_ops.go`) and fused op (`fused_ops.go`) captures caller `file:line`, and `core/autodiff`, `ml/train.Trainer`, `ml/layers`, and `ml/zoo/transformer` push hierarchical scopes.
+- **Standard CLI profiling flags (`ui/commandline/profile.go`)**: Call `commandline.CreateProfileFlags()` to expose `-profile` (`ops`, `intra_op`, `cpu`, `all`), `-profile_output`, `-profile_format`, `-profile_view`, `-profile_warmup`, `-profile_steps`, and `-profile_serve` (zero-dependency local HTTP CORS server with one-click `https://ui.perfetto.dev/` link). Wired into `examples/{adult,mnist,FlowMatching}/demo`. See `.agents/skills/golang-gomlx/references/profiling.md`.
+
 ### Git Workflow
 
 Never `git commit` or `git push` changes before the user has reviewed them and explicitly asked to commit. Always leave changes uncommitted in the working tree for review.

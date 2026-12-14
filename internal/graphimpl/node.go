@@ -45,6 +45,7 @@ type NodeImpl struct {
 	needsRematerialization bool
 
 	trace error
+	opCtx *OpContext
 }
 
 // NodeInputs represents the inputs to a NodeImpl.

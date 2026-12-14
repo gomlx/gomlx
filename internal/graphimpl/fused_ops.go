@@ -231,6 +231,10 @@ func BackendFusedLayerNormVJP(x, dOutput, gamma, beta *NodeImpl, config compute.
 	if beta != nil {
 		betaVal = beta.outputOps[0]
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	v0, v1, v2, err := g.currentFunc.backendFunc.FusedLayerNormVJP(
 		x.outputOps[0], dOutput.outputOps[0], gammaVal, betaVal, inputs.Config)
 	if err != nil {
@@ -332,6 +336,10 @@ func BackendFusedDenseVJP(x, weight, bias, y, dOutput *NodeImpl, options compute
 	if bias != nil {
 		biasVal = bias.outputOps[0]
 	}
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	v0, v1, v2, err := g.currentFunc.backendFunc.FusedDenseVJP(
 		x.outputOps[0], weight.outputOps[0], biasVal, y.outputOps[0], dOutput.outputOps[0], options)
 	if err != nil {
@@ -402,6 +410,10 @@ func BackendFusedQuantizedDense(x, weight, bias *NodeImpl, cfg QuantizedDenseCon
 		biasVal = bias.outputOps[0]
 	}
 
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.FusedQuantizedDense(
 		x.outputOps[0], weight.outputOps[0], biasVal, clonedCfg.toBackend())
 	if err != nil {
@@ -515,6 +527,10 @@ func BackendFusedQuantizedDenseVJP(x, weight, bias, y, dOutput *NodeImpl, cfg Qu
 		yVal = y.outputOps[0]
 	}
 
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	v0, v1, err := g.currentFunc.backendFunc.FusedQuantizedDenseVJP(
 		xVal, weight.outputOps[0], biasVal, yVal, dOutput.outputOps[0], clonedCfg.toBackend())
 	if err != nil {
@@ -582,6 +598,10 @@ func BackendQuantizedGather(x, indices *NodeImpl, tq *Quantization) *NodeImpl {
 		TQ:      clonedTQ,
 	}
 
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	result, err := g.currentFunc.backendFunc.QuantizedGather(
 		x.outputOps[0], indices.outputOps[0], clonedTQ.toBackend())
 	if err != nil {
@@ -794,6 +814,10 @@ func BackendFusedLinearAttention(
 		Options:    clonedOpts,
 	}
 
+	if g.AnnotationsEnabled() {
+		g.PushOpSource()
+		defer g.PopOpSource()
+	}
 	vOut, vState, err := g.currentFunc.backendFunc.FusedLinearAttention(
 		query.outputOps[0], key.outputOps[0], value.outputOps[0], axesLayout, backendOpts)
 	if err != nil {

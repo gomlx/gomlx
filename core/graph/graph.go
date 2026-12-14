@@ -98,6 +98,60 @@ func (g *Graph) WithName(name string) *Graph {
 	return g
 }
 
+// SetDefaultAnnotations enables or disables build-time profiling annotations by default
+// for subsequently created Graphs and Execs (can also be set via GOMLX_ANNOTATIONS=1).
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func SetDefaultAnnotations(enabled bool) {
+	graphimpl.SetDefaultAnnotations(enabled)
+}
+
+// DefaultAnnotations reports whether build-time profiling annotations are enabled by default.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func DefaultAnnotations() bool {
+	return graphimpl.DefaultAnnotations()
+}
+
+// WithAnnotations enables or disables build-time profiling annotations on this Graph.
+// Must be called before building operations.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (g *Graph) WithAnnotations(enabled bool) *Graph {
+	g.impl.WithAnnotations(enabled)
+	return g
+}
+
+// AnnotationsEnabled reports whether build-time profiling annotations are enabled on this Graph.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (g *Graph) AnnotationsEnabled() bool {
+	return g.impl.AnnotationsEnabled()
+}
+
+// PushAnnotationScope pushes a hierarchical scope name (and optional key-value labels) onto
+// this Graph's profiling annotation stack and returns a function to pop it (typically used
+// with `defer`). When annotations are disabled on g, this is a zero-allocation no-op.
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (g *Graph) PushAnnotationScope(scope string, labels ...map[string]string) func() {
+	if g == nil || !g.impl.AnnotationsEnabled() {
+		return func() {}
+	}
+	var merged map[string]string
+	if len(labels) == 1 {
+		merged = labels[0]
+	} else if len(labels) > 1 {
+		merged = make(map[string]string)
+		for _, m := range labels {
+			for k, v := range m {
+				merged[k] = v
+			}
+		}
+	}
+	return g.impl.PushAnnotationScope(scope, merged)
+}
+
 // IsBuilding returns whether the Graph already started building a computation.
 func (g *Graph) IsBuilding() bool {
 	return g.impl.IsBuilding()
