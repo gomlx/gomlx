@@ -10,7 +10,7 @@ require (
 	github.com/go-gota/gota v0.12.0
 	github.com/gomlx/compute v0.1.43-0.20261214141208-8f724d01bb40
 	github.com/gomlx/go-huggingface v0.4.50
-	github.com/gomlx/gomlx v0.28.49
+	github.com/gomlx/gomlx v0.28.50-0.20261214153949-7ac74fde0f32
 	github.com/gomlx/onnx-gomlx v0.5.46
 	github.com/janpfeifer/gonb v0.11.5
 	github.com/janpfeifer/must v0.2.0
