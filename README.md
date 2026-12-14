@@ -61,6 +61,10 @@ and error messages are useful (always with a stack-trace) and try to make it eas
 
 ## News
 
+- **🚀 NEW 🚀** **Built-in Profiling & Perfetto / `pprof` Visualization *(Experimental)*** ([Profiling Guide](https://gomlx.github.io/docs/profiling/)):
+  - **Deterministic & sampling modes**: Capture exact per-operation timing and chronological timelines for a single post-warmup step (`-profile=ops` / `-profile=intra_op`) or run 100 Hz Go CPU sampling during normal training (`-profile=cpu`) with model-scope and Go source `file:line` stack rewriting.
+  - **Zero-dependency reports & Perfetto UI integration**: Exports Markdown summaries, standard `go tool pprof` profiles (organized by model scope, source line, or op), and Perfetto / Chrome Trace `.json.gz` timelines—pass `-profile_serve` to open traces directly in [ui.perfetto.dev](https://ui.perfetto.dev/).
+  - **Multi-backend & end-to-end instrumentation**: Full per-op, parallel worker, and GoMLX host/runtime spans on `"go"`, per-op GPU stream timing on `"cuda"`, execution-level profiling on `"onnx"`, `"xla"`, `"mps"`, and `"mlx"`, plus opt-in annotations across GoMLX layers, `autodiff`, `onnx-gomlx`, and `go-huggingface`. See [gomlx.github.io/docs/profiling/](https://gomlx.github.io/docs/profiling/) for details and CLI flags.
 - **🚀 NEW 🚀** **Pure-Go (`CGO_ENABLED=0`) Direct `"cuda"` GPU Backend *(Experimental)*** ([`github.com/gomlx/compute-cuda`](https://github.com/gomlx/compute-cuda)):
   - **Zero CGo & zero build-time CUDA Toolkit**: Dynamically loads NVIDIA's Driver API (`libcuda.so.1` / `nvcuda.dll`) and cuBLAS (`libcublas.so.*` / `cublas64_*.dll`) at runtime in Pure Go, launching embedded `compute_75` PTX kernels (Turing RTX 2080 Ti through Blackwell RTX 5090).
   - **Native dynamic shapes (`DynamicShapesNative`) & full `FusedOps`**: Runs variable-length batches with zero JIT recompilation stalls, including FlashAttention-style online-softmax SDPA, fused LayerNorm/Softmax/Activations/Dense, and all 12 GGML/GGUF quantized formats (`Q4_0`–`Q8_0`, `IQ4_NL`, `Q2_K`–`Q8_K`, with GPU dequantization + cuBLAS Tensor Core prefill).
