@@ -178,6 +178,9 @@ func (builder *BatchNormBuilder) Done() *Node {
 	if builder.newScope {
 		builder.scope = builder.scope.In("batch_normalization")
 	}
+	if g.AnnotationsEnabled() {
+		defer builder.scope.PushProfileScope(g)()
+	}
 	scope := builder.scope
 
 	featureAxis := MustAdjustAxis(builder.featureAxis, x)

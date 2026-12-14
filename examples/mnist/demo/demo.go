@@ -46,10 +46,14 @@ var (
 func main() {
 	store := mnist.CreateStore()
 	settings := commandline.CreateSettingsFlag(store, "")
+	profFlags := commandline.CreateProfileFlags()
 	klog.InitFlags(nil)
 	flag.Parse()
 	paramsSet, err := commandline.ParseSettings(store, *settings)
 	if err != nil {
+		klog.Fatal(err)
+	}
+	if err := profFlags.ApplyToStore(store); err != nil {
 		klog.Fatal(err)
 	}
 	if *flagDownload {

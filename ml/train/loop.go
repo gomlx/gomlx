@@ -10,6 +10,7 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/distributed"
+	"github.com/gomlx/compute/profile"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/core/tensors"
@@ -158,12 +159,20 @@ func (loop *Loop) step(batch Batch) (metrics []*tensors.Tensor, err error) {
 		loop.TrainStepDurations = append(loop.TrainStepDurations, elapsed)
 	}()
 
+	endTrainStep := profile.BeginHostSpan(loop.Trainer.Backend(), "Trainer.TrainStep", "train")
 	metrics, err = loop.Trainer.TrainStep(batch)
+	if endTrainStep != nil {
+		endTrainStep()
+	}
 	if err != nil {
 		return nil, err
 	}
 
+	endPostStep := profile.BeginHostSpan(loop.Trainer.Backend(), "Loop.postStep", "train")
 	err = loop.postStep(metrics)
+	if endPostStep != nil {
+		endPostStep()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -182,12 +191,20 @@ func (loop *Loop) distributedStep(
 		loop.TrainStepDurations = append(loop.TrainStepDurations, elapsed)
 	}()
 
+	endTrainStep := profile.BeginHostSpan(loop.Trainer.Backend(), "Trainer.DistributedTrainStep", "train")
 	metrics, err = loop.Trainer.DistributedTrainStep(strategy, deviceAssignment, batch)
+	if endTrainStep != nil {
+		endTrainStep()
+	}
 	if err != nil {
 		return nil, err
 	}
 
+	endPostStep := profile.BeginHostSpan(loop.Trainer.Backend(), "Loop.postStep", "train")
 	err = loop.postStep(metrics)
+	if endPostStep != nil {
+		endPostStep()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +388,11 @@ func (loop *Loop) runStepsSingleDevice(ds Dataset, steps int) (metrics []*tensor
 	next, stop := iter.Pull2(ds.Iter())
 	defer stop()
 	for loop.LoopStep = loop.StartStep; loop.LoopStep < loop.EndStep; loop.LoopStep++ {
+		endNext := profile.BeginHostSpan(loop.Trainer.Backend(), "dataset.NextBatch", "dataset")
 		batch, err, ok := next()
+		if endNext != nil {
+			endNext()
+		}
 		if !ok {
 			return nil, errors.Errorf(
 				"reached Dataset end after %d steps (requested %d steps) -- did you mean to use "+
@@ -411,7 +432,11 @@ func (loop *Loop) runStepsDistributed(ds DistributedDataset, steps int) (metrics
 	next, stop := iter.Pull2(ds.DistributedIter())
 	defer stop()
 	for loop.LoopStep = loop.StartStep; loop.LoopStep < loop.EndStep; loop.LoopStep++ {
+		endNext := profile.BeginHostSpan(loop.Trainer.Backend(), "dataset.NextBatch", "dataset")
 		batch, err, ok := next()
+		if endNext != nil {
+			endNext()
+		}
 		if !ok {
 			return nil, errors.Errorf(
 				"reached Dataset end after %d steps (requested %d steps) -- did you mean to use "+

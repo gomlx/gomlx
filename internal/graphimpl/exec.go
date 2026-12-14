@@ -60,6 +60,9 @@ type ExecImpl struct {
 	maxCacheSize int
 	dynamicAxes  [][]string
 
+	// annotationsMode: 0 = inherit DefaultAnnotations(), 1 = disabled, 2 = enabled.
+	annotationsMode int8
+
 	setSideParams SideParamsFn
 	loggerFn      LoggerFn
 
@@ -543,9 +546,28 @@ func (e *ExecImpl) compileAndExecute(execute bool, defaultDevice compute.DeviceN
 	return graphFnOutputs, g, nil
 }
 
+// WithAnnotations explicitly enables or disables build-time profiling annotations on
+// graphs compiled by this ExecImpl (overriding DefaultAnnotations()).
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (e *ExecImpl) WithAnnotations(enabled bool) *ExecImpl {
+	if enabled {
+		e.annotationsMode = 2
+	} else {
+		e.annotationsMode = 1
+	}
+	return e
+}
+
 func (e *ExecImpl) buildAndCompileGraph(argsShapes []shapes.Shape, cacheIndex int) (*execGraphCacheEntry, error) {
 	entry := &execGraphCacheEntry{graph: NewGraphImpl(e.backend, fmt.Sprintf("%s#%d", e.name, cacheIndex))}
 	g := entry.graph
+	switch e.annotationsMode {
+	case 1:
+		g.WithAnnotations(false)
+	case 2:
+		g.WithAnnotations(true)
+	}
 	switch e.distStrategy {
 	case distributed.AutoSharding:
 		if err := g.SetAutoSharding(e.meshes...); err != nil {

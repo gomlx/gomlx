@@ -222,6 +222,9 @@ func (b *DenseBuilder) Done() *Node {
 		scope = scope.In("dense")
 	}
 	g := b.input.Graph()
+	if g.AnnotationsEnabled() {
+		defer scope.PushProfileScope(g)()
+	}
 	reg := b.regularizer
 	if !b.regularizerSet {
 		reg = regularizer.FromScope(scope)
@@ -376,6 +379,9 @@ func Embedding(scope *model.Scope, input *Node, dtype dtypes.DType, vocabSize, d
 		input = InsertAxes(input, -1)
 	}
 	g := input.Graph()
+	if g.AnnotationsEnabled() {
+		defer scope.PushProfileScope(g, "embedding")()
+	}
 	if existing := scope.GetVariable("embeddings"); existing != nil {
 		if existing.Quantization() != nil || existing.DType().IsPacked() {
 			var quant *Quantization

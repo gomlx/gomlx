@@ -32,9 +32,11 @@ var (
 func main() {
 	store := fm.CreateStore()
 	settings := commandline.CreateSettingsFlag(store, "")
+	profFlags := commandline.CreateProfileFlags()
 	klog.InitFlags(nil)
 	flag.Parse()
 	paramsSet := check1(commandline.ParseSettings(store, *settings))
+	check(profFlags.ApplyToStore(store))
 	if *flagVerbosity >= 1 {
 		fmt.Printf("Backend: %s\n\t%s\n", backend.Name(), backend.Description())
 		fmt.Println(commandline.SprintSettings(store))

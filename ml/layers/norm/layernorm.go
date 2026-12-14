@@ -199,6 +199,9 @@ func (builder *LayerNormBuilder) WithNormalizationDType(dtype dtypes.DType) *Lay
 // Done finishes configuring the LayerNorm and generates the graph computation to normalize the input.
 func (builder *LayerNormBuilder) Done() *Node {
 	x := builder.x
+	if g := x.Graph(); g.AnnotationsEnabled() && builder.scope != nil {
+		defer builder.scope.PushProfileScope(g, "layer_norm")()
+	}
 	gamma, beta := builder.createVariables()
 
 	// Convert to normalization dtype if needed (ConvertDType is a no-op if same dtype).

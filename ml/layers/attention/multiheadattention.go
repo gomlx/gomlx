@@ -422,6 +422,9 @@ func (b *MultiHeadAttentionBuilder) Done() (output *Node) {
 // When wantCoefficients is true the decomposed path is used so that coefficients are
 // available; when false the fused SDPA op is attempted and coefficients is nil.
 func (b *MultiHeadAttentionBuilder) doneInternal(wantCoefficients bool) (attentionOutput, attentionCoefficients *Node) {
+	if g := b.query.Graph(); g.AnnotationsEnabled() && b.scope != nil {
+		defer b.scope.PushProfileScope(g, "attention")()
+	}
 	if b.layout != LayoutBSHD {
 		Panicf("MultiHeadAttention only supports LayoutBSHD, got %s", b.layout)
 	}

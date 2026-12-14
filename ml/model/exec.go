@@ -110,6 +110,15 @@ func NewExecCanonical(backend compute.Backend, store *Store, modelGraphFn Canoni
 	return e, nil
 }
 
+// WithAnnotations enables or disables build-time profiling annotations on graphs
+// compiled by this model.Exec (must be called before warmup/compilation).
+//
+// EXPERIMENTAL: This API is experimental and may change in future releases.
+func (e *Exec) WithAnnotations(enabled bool) *Exec {
+	e.exec.WithAnnotations(enabled)
+	return e
+}
+
 // buildGraphFn constructs a function graphFn that can be passed to the wrapped Exec.
 // This function is a closure that will call the modelGraphFn provided by the user with the
 // extra *model.Scope argument, plus it prepends the output with the updated values --

@@ -70,6 +70,19 @@ func GraphImpl(g *graph.Graph) *graphimpl.GraphImpl {
 	return graphimpl.UnwrapGraphHook(g)
 }
 
+// NodeAnnotationScopes returns the profiling scope path recorded on node when it was built,
+// or "" if annotations were disabled.
+func NodeAnnotationScopes(n *graph.Node) string {
+	impl := NodeImpl(n)
+	if impl == nil {
+		return ""
+	}
+	if ctx := impl.OpContext(); ctx != nil {
+		return ctx.String()
+	}
+	return ""
+}
+
 // Function converts an internal *graphimpl.FunctionImpl to its public *graph.Function wrapper.
 func Function(impl *graphimpl.FunctionImpl) *graph.Function {
 	if impl == nil {
