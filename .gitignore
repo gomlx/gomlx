@@ -18,6 +18,7 @@ go.work.sum
 reconstructed.png
 gomlx_profile_trace.json.gz
 gomlx_profile_cpu.pb.gz
+gomlx_profile_ops.pb.gz
 
 # Jupyter tmp files
 .ipynb_checkpoints
