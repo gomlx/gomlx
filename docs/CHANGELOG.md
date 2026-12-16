@@ -1,6 +1,9 @@
 ## Unreleased
 
 - 2026-12-16:
+  - `ml/layers/activation`:
+    - Fixed `HardSigmoidWith` and `LeakyReluWith` default-parameter dispatch (`activation.go`) to use a float32-safe tolerance (`1e-6`) when comparing against the ONNX/fused defaults (`alpha=0.2, beta=0.5` and `alpha=0.3`), so `float64(float32(0.2))` / `float64(float32(0.3))` attributes parsed from ONNX models dispatch to `FusedActivation` instead of decomposing.
+    - Updated `hardSigmoidDecomposed` (`activation.go`) to use `graph.Clamp(ScalarZero, ..., ScalarOne)` instead of `Min(Max(...))` so backends with native `Clamp`/`Clip` kernels emit a single op for non-default `HardSigmoid` parameters (e.g. `alpha=1/6, beta=0.5`). Added `TestFloat32DefaultParamDispatch` in `activation_test.go`.
   - `core/graph`, `core/autodiff`:
     - Added `GatherAxis(params, indices *Node, axis int, indicesAreSorted ...bool) *Node` in `core/graph/ops_sparse.go` to gather slices along an arbitrary single axis (replacing that axis with `indices`'s shape, matching `np.take` / `tf.gather(axis=...)` / ONNX `Gather(axis=...)`) without transposing `params`, and generalized `gatherVJP` in `core/autodiff/rev_autodiff.go` so arbitrary `BackendGather` configurations (including `GatherAxis` and dynamic shapes) have reverse-mode autodiff. Added `TestGatherAxis` forward and gradient tests in `ops_sparse_test.go`.
   - `core/graph`:
