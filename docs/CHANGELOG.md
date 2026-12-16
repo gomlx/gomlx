@@ -1,6 +1,8 @@
 ## Unreleased
 
 - 2026-12-16:
+  - `core/graph`, `core/autodiff`:
+    - Added `GatherAxis(params, indices *Node, axis int, indicesAreSorted ...bool) *Node` in `core/graph/ops_sparse.go` to gather slices along an arbitrary single axis (replacing that axis with `indices`'s shape, matching `np.take` / `tf.gather(axis=...)` / ONNX `Gather(axis=...)`) without transposing `params`, and generalized `gatherVJP` in `core/autodiff/rev_autodiff.go` so arbitrary `BackendGather` configurations (including `GatherAxis` and dynamic shapes) have reverse-mode autodiff. Added `TestGatherAxis` forward and gradient tests in `ops_sparse_test.go`.
   - `core/graph`:
     - Added `ConvTranspose(x, kernel *Node) *ConvolutionBuilder` (and `ConvolutionBuilder.OutputPadding` / `OutputPaddingPerAxis`) in `ops_convolve.go` as a PyTorch/ONNX-style transposed convolution alias for `Convolve` / `ConvGeneral` with `inputDilations = strides`, spatial kernel reversal, channel-axis adaptation (including grouped convolutions and both `ChannelsLast` and `ChannelsFirst` layouts), and transposed-conv padding conversion. Added forward, grouped, adjoint-identity, and autodiff gradient tests in `ops_convolve_test.go`.
 

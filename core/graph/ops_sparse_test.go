@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/gomlx/core/autodiff"
@@ -503,4 +504,73 @@ func TestScatterMinGradient(t *testing.T) {
 	require.Equal(t, float32(1+13+100), loss)
 	require.Equal(t, []float32{1, 0, 0, 0, 0, 1}, gradFlat)
 	require.Equal(t, []float32{0, 0, 0, 0, 1}, gradOperand)
+}
+
+func TestGatherAxis(t *testing.T) {
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		// 3D tensor [2, 3, 2]:
+		// [[[0,1], [2,3], [4,5]], [[6,7], [8,9], [10,11]]]
+		testFuncOneInput(t, backend, "GatherAxis(axis=1, 1D indices)",
+			func(g *Graph) (input, output *Node) {
+				input = IotaFull(g, MakeShape(dtypes.Float32, 2, 3, 2))
+				indices := Const(g, []int32{2, 0, 2})
+				output = GatherAxis(input, indices, 1)
+				return
+			}, [][][]float32{
+				{{4, 5}, {0, 1}, {4, 5}},
+				{{10, 11}, {6, 7}, {10, 11}},
+			})
+
+		testFuncOneInput(t, backend, "GatherAxis(axis=-1, scalar index)",
+			func(g *Graph) (input, output *Node) {
+				input = IotaFull(g, MakeShape(dtypes.Float32, 2, 3, 2))
+				indices := Const(g, int32(1))
+				output = GatherAxis(input, indices, -1)
+				return
+			}, [][]float32{
+				{1, 3, 5},
+				{7, 9, 11},
+			})
+
+		testFuncOneInput(t, backend, "GatherAxis(axis=1, 2D indices)",
+			func(g *Graph) (input, output *Node) {
+				input = IotaFull(g, MakeShape(dtypes.Float32, 2, 3, 2))
+				indices := Const(g, [][]int32{{0, 2}, {1, 1}})
+				output = GatherAxis(input, indices, 1)
+				return
+			}, [][][][]float32{
+				{{{0, 1}, {4, 5}}, {{2, 3}, {2, 3}}},
+				{{{6, 7}, {10, 11}}, {{8, 9}, {8, 9}}},
+			})
+
+		testFuncOneInput(t, backend, "GatherAxis(axis=0, 1D indices)",
+			func(g *Graph) (input, output *Node) {
+				input = IotaFull(g, MakeShape(dtypes.Float32, 2, 3, 2))
+				indices := Const(g, []int32{1, 0})
+				output = GatherAxis(input, indices, 0)
+				return
+			}, [][][]float32{
+				{{6, 7}, {8, 9}, {10, 11}},
+				{{0, 1}, {2, 3}, {4, 5}},
+			})
+	})
+
+	t.Run("Gradient", func(t *testing.T) {
+		testGradients(t, "GatherAxis(axis=1, 1D repeated indices)",
+			func(g *Graph) (output *Node, nodesForGrad []*Node) {
+				x := IotaFull(g, MakeShape(dtypes.Float32, 2, 3, 2))
+				indices := Const(g, []int32{2, 0, 2})
+				gathered := GatherAxis(x, indices, 1)
+				weights := Add(IotaFull(g, gathered.Shape()), Const(g, float32(1)))
+				output = ReduceAllSum(Mul(gathered, weights))
+				return output, []*Node{x}
+			}, []any{
+				// Batch 0 weights: idx2 gets [1,2]+[5,6]=[6,8], idx0 gets [3,4], idx1 gets [0,0].
+				// Batch 1 weights: idx2 gets [7,8]+[11,12]=[18,20], idx0 gets [9,10], idx1 gets [0,0].
+				[][][]float32{
+					{{3, 4}, {0, 0}, {6, 8}},
+					{{9, 10}, {0, 0}, {18, 20}},
+				},
+			})
+	})
 }

@@ -64,7 +64,7 @@ exec.WithDynamicAxes(
 - `NonZero(operand, config...)`: Returns indices of non-zero elements with a data-dependent dynamic count dimension (available only on backends supporting dynamic shapes; prefer boolean masking with `NotEqual` / `Where` on static-shape backends).
 
 ### Polymorphic Structural & Attention Ops
-`ExpandAxes`, `InsertAxes`, `ExpandLeftToRank`, `Squeeze`, `Slice`, `Gather`, `ScatterSum`, `ScatterMax`, `ScatterMin`, `ScatterUpdate` (indices' last indexed-rank dimension must remain static), `Convolve`, `ConvTranspose`, `Concatenate`, `Dot`, `Where`, `TopK`, `BottomK`, and `TopKMask` transparently handle both static and dynamic shapes. Higher-level `attention.MultiHeadAttention`, `pos.DynamicSequentialPositions`, `attention/linear`, `ml/zoo/transformer`, and `generate.Generator` (dynamic prompt prefill) also support dynamic batch/sequence axes.
+`ExpandAxes`, `InsertAxes`, `ExpandLeftToRank`, `Squeeze`, `Slice`, `Gather`, `GatherAxis`, `ScatterSum`, `ScatterMax`, `ScatterMin`, `ScatterUpdate` (indices' last indexed-rank dimension must remain static), `Convolve`, `ConvTranspose`, `Concatenate`, `Dot`, `Where`, `TopK`, `BottomK`, and `TopKMask` transparently handle both static and dynamic shapes. Higher-level `attention.MultiHeadAttention`, `pos.DynamicSequentialPositions`, `attention/linear`, `ml/zoo/transformer`, and `generate.Generator` (dynamic prompt prefill) also support dynamic batch/sequence axes.
 
 ---
 

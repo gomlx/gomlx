@@ -1221,37 +1221,30 @@ func gatherVJP(node, v *graph.Node, _ shapes.Shape) []*graph.Node {
 	}
 	if isSimpleGather {
 		return []*graph.Node{
-			graph.ScatterSum(graph.Zeros(node.Graph(), inputShape), indices, v, params.IndicesAreSorted, false),
+			graph.ScatterSum(graph.ZerosLike(input), indices, v, params.IndicesAreSorted, false),
 			nil, // No gradients for indices.
 		}
 	}
 
-	// GatherSlices(): params.SliceSizes are variable, but there are no paramsCollapsedSliceDims.
-	//fmt.Printf("\tgatherVJP: operand=%s, start=%s, paramsIndexVectorAxis=%d, offsetDims=%v, paramsCollapsedSliceDims=%v, params.StartIndexMap=%v, params.SliceSizes=%v\n",
-	//	input.Shape(), indices.Shape(), paramsIndexVectorAxis, offsetDims, paramsCollapsedSliceDims, params.StartIndexMap, params.SliceSizes)
-	isGatherSlices := len(params.CollapsedSliceAxes) == 0
-	if !isGatherSlices {
-		Panicf("xlaGather operation for which no gradient was defined. Please use only Gather() or GatherSlices().")
-	}
-
-	// Find scatterXLA parameters to reverse the GatherSlice:
+	// General Gather (including GatherAxis and GatherSlices):
+	// The adjoint of BackendGather(input, indices, indexVectorAxis, offsetOutputAxes,
+	// collapsedSliceAxes, startIndexMap, ...) is BackendScatterSum with:
+	//   updateWindowAxes         = params.OffsetOutputAxes
+	//   insertedWindowAxes       = params.CollapsedSliceAxes
+	//   scatterAxesToOperandAxes = params.StartIndexMap
 	operand := graph.ZerosLike(input)
-	startIndices := indices
-	outputPrefixRank := startIndices.Rank() - 1 // Prefix dimensions of the output of the GatherSlice.
-	updates := v
-	//fmt.Printf("\tgatherVJP: updates=%s\n", updates.Shape())
-
-	// updateWindowsDims: one per every dimension of the input, offset by the initial outputPrefixRank.
-	updateWindowsDims := make([]int, 0, inputShape.Rank())
-	for ii := 0; ii < inputShape.Rank(); ii++ {
-		updateWindowsDims = append(updateWindowsDims, ii+outputPrefixRank)
-	}
-	var insertedWindowDims []int                     // Empty, since the original GatherSlice don's have any paramsCollapsedSliceDims.
-	scatterDimsToOperandDims := params.StartIndexMap // Same map used in GatherSlice.
-	// We don't make any assumptions on uniqueness or sortedness of the indices. Likely the slices will overlap.
 	return []*graph.Node{
-		graphbridge.Node(graphimpl.BackendScatterSum(graphbridge.NodeImpl(operand), graphbridge.NodeImpl(startIndices), graphbridge.NodeImpl(updates), params.IndexVectorAxis, updateWindowsDims, insertedWindowDims, scatterDimsToOperandDims,
-			params.IndicesAreSorted, false)),
+		graphbridge.Node(graphimpl.BackendScatterSum(
+			graphbridge.NodeImpl(operand),
+			graphbridge.NodeImpl(indices),
+			graphbridge.NodeImpl(v),
+			params.IndexVectorAxis,
+			params.OffsetOutputAxes,
+			params.CollapsedSliceAxes,
+			params.StartIndexMap,
+			params.IndicesAreSorted,
+			false,
+		)),
 		nil, // No gradients for indices.
 	}
 }
