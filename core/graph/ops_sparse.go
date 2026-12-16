@@ -160,6 +160,67 @@ func Gather(params, indices *Node, indicesAreSorted ...bool) *Node {
 		len(indicesAreSorted) == 1 && indicesAreSorted[0]))
 }
 
+// GatherAxis gathers slices from params along a single axis using integer indices,
+// replacing the gathered axis with the shape of indices (matching NumPy's np.take,
+// TensorFlow's tf.gather(axis=axis), PyTorch's torch.index_select for 1D indices, and
+// ONNX's Gather(axis=axis)).
+//
+// Unlike [Gather], which indexes the leading N axes of params using a trailing
+// coordinate-vector dimension of size N, GatherAxis takes indices of arbitrary shape
+// [I_0, ..., I_{K-1}] (including scalars, K=0) directly indexing a single axis of params
+// without transposing params:
+//
+//   - params has shape [D_0, ..., D_{axis-1}, D_{axis}, D_{axis+1}, ..., D_{R-1}].
+//   - indices has integer dtype and shape [I_0, ..., I_{K-1}] (scalar if K=0).
+//   - output has shape [D_0, ..., D_{axis-1}, I_0, ..., I_{K-1}, D_{axis+1}, ..., D_{R-1}].
+//
+// Negative axis values count from the end of params (e.g. -1 is the last axis).
+// Out-of-bounds indices are clamped to [0, D_{axis}-1] (following [Gather] / XLA semantics;
+// call [NormalizeIndices] first if negative indices should wrap around from the end).
+func GatherAxis(params, indices *Node, axis int, indicesAreSorted ...bool) *Node {
+	_ = validateBuildingGraphFromInputs(params, indices)
+	if params.IsScalar() || params.Shape().IsTuple() {
+		Panicf("GatherAxis: cannot gather from scalar or tuple, params shape is %s", params.Shape())
+	}
+	if !indices.DType().IsInt() {
+		Panicf("GatherAxis: indices must have an integer dtype, got %s", indices.Shape())
+	}
+	if len(indicesAreSorted) > 1 {
+		Panicf("GatherAxis: optional indicesAreSorted takes at most one value, got %d", len(indicesAreSorted))
+	}
+
+	axis = MustAdjustAxis(axis, params)
+	paramsRank := params.Rank()
+	indicesRank := indices.Rank()
+
+	// Append a trailing size-1 coordinate-vector axis so indexVectorAxis == expandedIndices.Rank()-1.
+	expandedIndices := ExpandAxes(indices, -1)
+	indexVectorAxis := indicesRank
+
+	// Full slice on every axis except the gathered axis, which has slice size 1 and is collapsed.
+	sliceSizes := make([]int, paramsRank)
+	copy(sliceSizes, params.Shape().Dimensions)
+	sliceSizes[axis] = 1
+	collapsedSliceAxes := []int{axis}
+	startIndexMap := []int{axis}
+
+	// Output places indices' dimensions at `axis`, shifting subsequent params axes by indicesRank.
+	offsetOutputAxes := make([]int, 0, paramsRank-1)
+	for a := range paramsRank {
+		if a < axis {
+			offsetOutputAxes = append(offsetOutputAxes, a)
+		} else if a > axis {
+			offsetOutputAxes = append(offsetOutputAxes, a-1+indicesRank)
+		}
+	}
+
+	return wrapNode(graphimpl.BackendGather(
+		unwrapNode(params), unwrapNode(expandedIndices),
+		indexVectorAxis, offsetOutputAxes, collapsedSliceAxes, startIndexMap, sliceSizes,
+		len(indicesAreSorted) == 1 && indicesAreSorted[0],
+	))
+}
+
 // GatherSlices from inputNodes. Each axis listed in slicedAxes have corresponding start position and size for each
 // slice indexed by `start` (a graph Node, can be dynamically generated in the graph) and `sizes`, which will
 // define the output final shapes, and must be statically given.

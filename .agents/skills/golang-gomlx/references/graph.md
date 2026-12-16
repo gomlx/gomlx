@@ -31,6 +31,7 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `Squeeze(x, axes...)` | Removes dimensions of size 1 at the specified axes. | `torch.squeeze(x, axis)` |
 | `Slice(x, axisSpecs...)` | Slices a tensor. Uses `AxisElem(i)`, `AxisRange(start, end)`, or `AxisRangeFromStart()` for specs. *(Does not support packed sub-byte dtypes directly; use `nn.QuantizedGather` or `Bitcast`/`ConvertDType` first.)* | `x[start:end]` |
 | `Gather(x, indices)` | Gathers slices from `x` at `indices`. *(For packed sub-byte or quantized embedding tables, use `nn.QuantizedGather`.)* | `torch.gather` / indexing |
+| `GatherAxis(x, indices, axis)` | Gathers slices from `x` along a single `axis` (negative axes supported), replacing `axis` with `indices`'s shape without transposing `x`. | `torch.index_select` / `np.take` |
 | `Concatenate(nodes, axis)` | Concatenates a list of nodes along the specified axis. | `torch.cat(nodes, dim=axis)` |
 | `Stack(axis, nodes...)` | Stacks a list of nodes along a new axis. | `torch.stack(nodes, dim=axis)` |
 | `BroadcastToShape(x, shape)` | Broadcasts a node to a target shape. | `x.expand(shape)` |
