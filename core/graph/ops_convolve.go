@@ -19,8 +19,11 @@ type ConvolutionBuilder struct {
 	graph                              *Graph
 	x, kernel                          *Node
 	numSpatialDims                     int
+	isTranspose                        bool
+	customAxes                         bool
 	strides                            []int
 	paddings                           [][2]int
+	outputPaddings                     []int
 	padSame                            bool
 	inputDilations, kernelDilations    []int
 	channelGroupCount, batchGroupCount int
@@ -86,6 +89,64 @@ func Convolve(x, kernel *Node) *ConvolutionBuilder {
 	return conv.ChannelsAxis(timage.ChannelsLast).NoPadding()
 }
 
+// ConvTranspose prepares a transposed convolution (also known as deconvolution or
+// fractionally-strided convolution, analogous to PyTorch's F.conv_transpose{1,2,3}d
+// and ONNX's ConvTranspose) on x with the given kernel for an arbitrary number of
+// spatial dimensions (1D, 2D, 3D, etc.).
+//
+// It is a convenience alias for [Convolve] with appropriate settings: [ConvolutionBuilder.Done]
+// lowers it to [ConvGeneral] by setting inputDilations = strides, spatially reversing the
+// kernel, rearranging the kernel channel axes (including grouped convolutions), and converting
+// padding and output padding into the corresponding ConvGeneral paddings
+// (effectiveKernel - 1 - padBefore, effectiveKernel - 1 - padAfter + outputPadding).
+//
+// It returns a [ConvolutionBuilder] that can be configured with [ConvolutionBuilder.Strides],
+// [ConvolutionBuilder.StridePerAxis], [ConvolutionBuilder.Dilations],
+// [ConvolutionBuilder.DilationPerAxis], [ConvolutionBuilder.PaddingPerDim],
+// [ConvolutionBuilder.PadSame], [ConvolutionBuilder.NoPadding],
+// [ConvolutionBuilder.OutputPadding], [ConvolutionBuilder.OutputPaddingPerAxis],
+// [ConvolutionBuilder.ChannelGroupCount], [ConvolutionBuilder.ChannelsAxis], and
+// [ConvolutionBuilder.AxesConfig], and finalized with [ConvolutionBuilder.Done].
+//
+// * Shapes:
+//
+// By default (timage.ChannelsLast, matching [Convolve]):
+//   - x has shape [batch, <spatial_dimensions...>, input_channels].
+//   - kernel has shape [<spatial_dimensions...>, input_channels, output_channels/groups].
+//   - output has shape [batch, <out_spatial_dimensions...>, output_channels].
+//
+// With ChannelsAxis(timage.ChannelsFirst) (matching PyTorch and ONNX ConvTranspose):
+//   - x has shape [batch, input_channels, <spatial_dimensions...>].
+//   - kernel has shape [input_channels, output_channels/groups, <spatial_dimensions...>].
+//   - output has shape [batch, output_channels, <out_spatial_dimensions...>].
+//
+// For each spatial axis i:
+//
+//	effective_kernel = (kernel_size - 1) * dilation + 1
+//	out_dim = (in_dim - 1) * stride - pad_before - pad_after + effective_kernel + output_padding
+func ConvTranspose(x, kernel *Node) *ConvolutionBuilder {
+	conv := &ConvolutionBuilder{
+		graph:             validateBuildingGraphFromInputs(x, kernel),
+		x:                 x,
+		kernel:            kernel,
+		isTranspose:       true,
+		channelGroupCount: 1,
+		batchGroupCount:   1,
+	}
+
+	conv.numSpatialDims = x.Rank() - 2
+	if conv.numSpatialDims < 0 {
+		Panicf("ConvTranspose: input x must have rank >= 3, shaped by default as [batch, <spatial_dimensions...>, channels], "+
+			"but x rank is %d", x.Rank())
+	}
+
+	if kernel.Rank() != x.Rank() {
+		Panicf("ConvTranspose: kernel (rank %d) must have the same rank as input x (rank %d)", kernel.Rank(), x.Rank())
+	}
+
+	return conv.ChannelsAxis(timage.ChannelsLast).NoPadding()
+}
+
 // gatherSlice returns a slice of int values by gathering values from the params slices indexed by indices.
 // Eg: gatherSlice([]int{1,3}, []int{10, 20, 30, 40, 50}) -> []int{20, 40}
 func gatherSlice(indices, params []int) (slice []int) {
@@ -106,14 +167,20 @@ func gatherSlice(indices, params []int) (slice []int) {
 // It returns the modified Config object, so calls can be cascaded.
 func (conv *ConvolutionBuilder) ChannelsAxis(channelsAxisConfig timage.ChannelsAxisConfig) *ConvolutionBuilder {
 	conv.channelsAxisConfig = channelsAxisConfig
+	conv.customAxes = false
 	switch channelsAxisConfig {
 	case timage.ChannelsFirst:
 		conv.axes.InputBatch = 0
 		conv.axes.InputChannels = 1
 		conv.axes.InputSpatial = xslices.Iota(2, conv.numSpatialDims)
 
-		conv.axes.KernelOutputChannels = 0
-		conv.axes.KernelInputChannels = 1
+		if conv.isTranspose {
+			conv.axes.KernelInputChannels = 0
+			conv.axes.KernelOutputChannels = 1
+		} else {
+			conv.axes.KernelOutputChannels = 0
+			conv.axes.KernelInputChannels = 1
+		}
 		conv.axes.KernelSpatial = xslices.Iota(2, conv.numSpatialDims)
 
 		conv.axes.OutputBatch = 0
@@ -143,6 +210,7 @@ func (conv *ConvolutionBuilder) ChannelsAxis(channelsAxisConfig timage.ChannelsA
 // The default is `ChannelsAxis(timage.ChannelsLast)`.
 func (conv *ConvolutionBuilder) AxesConfig(axes ConvolveAxesConfig) *ConvolutionBuilder {
 	conv.axes = axes
+	conv.customAxes = true
 	return conv
 }
 
@@ -330,6 +398,34 @@ func (conv *ConvolutionBuilder) DilationPerDim(dilations ...int) *ConvolutionBui
 	return conv.DilationPerAxis(dilations...)
 }
 
+// OutputPadding sets the additional output padding added to the end of each spatial dimension
+// for [ConvTranspose] (analogous to PyTorch's output_padding and ONNX ConvTranspose's output_padding).
+//
+// It resolves the ambiguity when stride > 1 maps multiple input sizes to the same output size.
+// Each value must satisfy 0 <= outputPadding < max(stride, dilation).
+// Only valid on builders created with [ConvTranspose].
+func (conv *ConvolutionBuilder) OutputPadding(outputPadding int) *ConvolutionBuilder {
+	return conv.OutputPaddingPerAxis(xslices.SliceWithValue(conv.numSpatialDims, outputPadding)...)
+}
+
+// OutputPaddingPerAxis sets per-spatial-axis additional output padding added to the end of each
+// spatial dimension for [ConvTranspose] (analogous to PyTorch's output_padding and ONNX's output_padding).
+//
+// Each value must satisfy 0 <= outputPaddings[i] < max(stride[i], dilation[i]).
+// Only valid on builders created with [ConvTranspose].
+func (conv *ConvolutionBuilder) OutputPaddingPerAxis(outputPaddings ...int) *ConvolutionBuilder {
+	if len(outputPaddings) == 0 {
+		conv.outputPaddings = nil
+		return conv
+	}
+	if len(outputPaddings) != conv.numSpatialDims {
+		Panicf("received %d output paddings in OutputPaddingPerAxis, but x has %d spatial dimensions",
+			len(outputPaddings), conv.numSpatialDims)
+	}
+	conv.outputPaddings = outputPaddings
+	return conv
+}
+
 // InputDilationPerAxis virtually inserts zeros between input values, making the input effectively larger.
 func (conv *ConvolutionBuilder) InputDilationPerAxis(dilations ...int) *ConvolutionBuilder {
 	if len(dilations) == 0 {
@@ -348,6 +444,15 @@ func (conv *ConvolutionBuilder) InputDilationPerAxis(dilations ...int) *Convolut
 // it updates the computation graph with convolution and returns the resulting
 // Node.
 func (conv *ConvolutionBuilder) Done() *Node {
+	if conv.isTranspose {
+		return conv.doneTranspose()
+	}
+	for _, op := range conv.outputPaddings {
+		if op != 0 {
+			Panicf("OutputPadding (%v) is only supported for ConvTranspose, not Convolve", conv.outputPaddings)
+		}
+	}
+
 	// Select the kernel spatial dimensions.
 	kernelSpatialDims := gatherSlice(conv.axes.KernelSpatial, conv.kernel.Shape().Dimensions)
 
@@ -420,6 +525,136 @@ func (conv *ConvolutionBuilder) Done() *Node {
 		conv.axes, conv.strides,
 		paddings, conv.inputDilations, conv.kernelDilations,
 		conv.channelGroupCount, conv.batchGroupCount)
+}
+
+func (conv *ConvolutionBuilder) doneTranspose() *Node {
+	if conv.batchGroupCount > 1 {
+		Panicf("ConvTranspose: BatchGroupCount (%d) > 1 is not supported", conv.batchGroupCount)
+	}
+	if len(conv.inputDilations) > 0 {
+		Panicf("ConvTranspose: InputDilationPerAxis cannot be set directly; use Strides or StridePerAxis instead")
+	}
+
+	groups := conv.channelGroupCount
+	inAxis := conv.axes.KernelInputChannels
+	outAxis := conv.axes.KernelOutputChannels
+	kernelInChannels := conv.kernel.Shape().Dim(inAxis)
+	kernelOutPerGroup := conv.kernel.Shape().Dim(outAxis)
+	if kernelInChannels <= 0 || kernelInChannels%groups != 0 {
+		Panicf("ConvTranspose: kernel input channels (%d) must be positive and divisible by ChannelGroupCount (%d)",
+			kernelInChannels, groups)
+	}
+	if inChannels := conv.x.Shape().Dim(conv.axes.InputChannels); inChannels >= 0 && inChannels != kernelInChannels {
+		Panicf("ConvTranspose: input channels (%d) must equal kernel input channels (%d)",
+			inChannels, kernelInChannels)
+	}
+
+	kernelSpatialDims := gatherSlice(conv.axes.KernelSpatial, conv.kernel.Shape().Dimensions)
+	steps := make([]int, conv.numSpatialDims)
+	rates := make([]int, conv.numSpatialDims)
+	convPaddings := make([][2]int, conv.numSpatialDims)
+
+	for i := range conv.numSpatialDims {
+		step, rate := 1, 1
+		if conv.strides != nil {
+			step = conv.strides[i]
+		}
+		if conv.kernelDilations != nil {
+			rate = conv.kernelDilations[i]
+		}
+		if step < 1 || rate < 1 {
+			Panicf("ConvTranspose: strides (%d) and dilations (%d) must be >= 1", step, rate)
+		}
+		steps[i], rates[i] = step, rate
+
+		extra := 0
+		if conv.outputPaddings != nil {
+			extra = conv.outputPaddings[i]
+		}
+		if extra < 0 || (extra > 0 && extra >= step && extra >= rate) {
+			Panicf("ConvTranspose: invalid output_padding %d for stride=%d, dilation=%d (must satisfy 0 <= output_padding < max(stride, dilation))",
+				extra, step, rate)
+		}
+
+		effective := (kernelSpatialDims[i]-1)*rate + 1
+		before, after := 0, 0
+		if conv.paddings != nil {
+			before, after = conv.paddings[i][0], conv.paddings[i][1]
+		} else if conv.padSame {
+			total := effective + extra - step
+			before = total / 2
+			after = total - before
+		}
+		convPaddings[i] = [2]int{effective - 1 - before, effective - 1 - after + extra}
+	}
+
+	// Reverse kernel along spatial dimensions and adapt channel layout to ConvGeneral's convention:
+	// ConvGeneral expects KernelOutputChannels = groups * (C_out/groups) and KernelInputChannels = C_in/groups.
+	w := Reverse(conv.kernel, conv.axes.KernelSpatial...)
+	convAxes := conv.axes
+
+	if !conv.customAxes && conv.channelsAxisConfig == timage.ChannelsFirst {
+		// ChannelsFirst ConvTranspose kernel is [C_in, C_out/g, spatial...];
+		// convert to canonical ConvGeneral OIHW [C_out, C_in/g, spatial...].
+		if groups == 1 {
+			w = Transpose(w, 0, 1)
+		} else {
+			dims := append([]int{groups, kernelInChannels / groups, kernelOutPerGroup}, w.Shape().Dimensions[2:]...)
+			w = Transpose(Reshape(w, dims...), 1, 2)
+			w = Reshape(w, append([]int{groups * kernelOutPerGroup, kernelInChannels / groups}, dims[3:]...)...)
+		}
+		convAxes.KernelOutputChannels = 0
+		convAxes.KernelInputChannels = 1
+	} else if !conv.customAxes && conv.channelsAxisConfig == timage.ChannelsLast {
+		// ChannelsLast ConvTranspose kernel is [spatial..., C_in, C_out/g];
+		// ConvGeneral expects [spatial..., C_in/g, C_out] (no-op when groups == 1).
+		if groups > 1 {
+			s := conv.numSpatialDims
+			dims := make([]int, 0, s+3)
+			dims = append(dims, w.Shape().Dimensions[:s]...)
+			dims = append(dims, groups, kernelInChannels/groups, kernelOutPerGroup)
+			w = Transpose(Reshape(w, dims...), s, s+1)
+			outDims := make([]int, 0, s+2)
+			outDims = append(outDims, dims[:s]...)
+			outDims = append(outDims, kernelInChannels/groups, groups*kernelOutPerGroup)
+			w = Reshape(w, outDims...)
+		}
+	} else if groups > 1 {
+		// Generic custom AxesConfig with groups > 1:
+		// bring (inAxis, outAxis) to (0, 1), swap group factor from C_in to C_out, and restore axis order.
+		rank := w.Rank()
+		toFront := make([]int, 0, rank)
+		toFront = append(toFront, inAxis, outAxis)
+		for a := range rank {
+			if a != inAxis && a != outAxis {
+				toFront = append(toFront, a)
+			}
+		}
+		wFront := TransposeAllAxes(w, toFront...)
+		frontDims := wFront.Shape().Dimensions
+		splitDims := append([]int{groups, kernelInChannels / groups, kernelOutPerGroup}, frontDims[2:]...)
+		wFront = Transpose(Reshape(wFront, splitDims...), 1, 2)
+		// Now wFront has shape [C_out, C_in/g, rest...] (axis 0 = out, axis 1 = in).
+		wFront = Reshape(wFront, append([]int{groups * kernelOutPerGroup, kernelInChannels / groups}, frontDims[2:]...)...)
+
+		// Restore axes so outAxis gets axis 0 (C_out) and inAxis gets axis 1 (C_in/g).
+		backPerm := make([]int, rank)
+		backPerm[outAxis] = 0
+		backPerm[inAxis] = 1
+		restIdx := 2
+		for a := range rank {
+			if a != inAxis && a != outAxis {
+				backPerm[a] = restIdx
+				restIdx++
+			}
+		}
+		w = TransposeAllAxes(wFront, backPerm...)
+	}
+
+	return ConvGeneral(conv.x, w,
+		convAxes, nil,
+		convPaddings, steps, conv.kernelDilations,
+		groups, 1)
 }
 
 // ConvolveAxesConfig defines the interpretation of the input/kernel/output tensor axes.
