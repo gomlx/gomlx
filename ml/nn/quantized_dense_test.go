@@ -495,6 +495,16 @@ func TestQuantizedDense_PreQuantizedLinear_And_OutputQuantization(t *testing.T) 
 	gotDecompQ, err := tensors.CopyFlatData[uint8](decompQuant)
 	require.NoError(t, err)
 	assert.Equal(t, gotDecompQ, gotFusedQ)
+
+	// Verify decomposed path with integer zero points does not emit float round-to-even ops (Floor/Rem).
+	g := NewGraph(backend, "decomposed_int_zp_check")
+	out := buildFloatOut(g)
+	g.Compile(out)
+	for _, n := range g.Nodes() {
+		if n.Type() == NodeTypeFloor || n.Type() == NodeTypeRem {
+			t.Errorf("unexpected %s node in decomposed pre-quantized QuantizedDense with integer zero points", n.Type())
+		}
+	}
 }
 
 // TestQuantizedDense_GGML_SharedPreQuantizedX tests ggml.Quantize (for both GGMLQ8_0 and GGMLQ8_K)

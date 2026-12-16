@@ -1,6 +1,8 @@
 ## Unreleased
 
 - 2026-12-16:
+  - `ml/nn`:
+    - Updated `quantizedDenseDecomposedPreQuantizedLinear` (`quantized_dense.go`) so integer zero points (`Int8`/`Uint8`/etc.) convert directly to `Int32` instead of casting through `Float32` and emitting a 10-op `roundToEvenNode` subgraph. Verified in `TestQuantizedDense_PreQuantizedLinear_And_OutputQuantization`.
   - `ml/layers/activation`:
     - Fixed `HardSigmoidWith` and `LeakyReluWith` default-parameter dispatch (`activation.go`) to use a float32-safe tolerance (`1e-6`) when comparing against the ONNX/fused defaults (`alpha=0.2, beta=0.5` and `alpha=0.3`), so `float64(float32(0.2))` / `float64(float32(0.3))` attributes parsed from ONNX models dispatch to `FusedActivation` instead of decomposing.
     - Updated `hardSigmoidDecomposed` (`activation.go`) to use `graph.Clamp(ScalarZero, ..., ScalarOne)` instead of `Min(Max(...))` so backends with native `Clamp`/`Clip` kernels emit a single op for non-default `HardSigmoid` parameters (e.g. `alpha=1/6, beta=0.5`). Added `TestFloat32DefaultParamDispatch` in `activation_test.go`.
