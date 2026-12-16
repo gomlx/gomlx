@@ -55,6 +55,7 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `Dot(a, b).General(aContAxes, aBatchAxes, bContAxes, bBatchAxes)` | Generalized dot product / tensor contraction. Uses the `Dot` builder pattern. | `torch.tensordot(a, b, dims)` |
 | `Einsum(equation, operands...)` | Einstein summation convention. | `torch.einsum(equation, operands)` |
 | `Convolve(x, kernel).Done()` | General convolution operation using a builder API. Chain methods like `Strides`, `PadSame`, then `Done()`. | `torch.nn.functional.conv1d`, `conv2d`, `conv3d` |
+| `ConvTranspose(x, kernel).Done()` | Transposed convolution (deconvolution) builder alias for `Convolve` with `InputDilationPerAxis`, spatial kernel reversal, and transposed padding. Chain `Strides`, `PaddingPerDim`, `OutputPadding`, `Dilations`, `ChannelGroupCount`, `ChannelsAxis`, then `Done()`. | `torch.nn.functional.conv_transpose1d`, `conv_transpose2d`, `conv_transpose3d` |
 | `MaxPool(x).Done()` | Max pooling operation using a builder API. Chain methods like `Window`, `Strides`, then `Done()`. | `torch.nn.functional.max_pool1d`, `max_pool2d`, `max_pool3d` |
 | `MeanPool(x).Done()` | Average pooling operation using a builder API. Chain methods like `Window`, `Strides`, then `Done()`. | `torch.nn.functional.avg_pool1d`, `avg_pool2d`, `avg_pool3d` |
 | `Softmax(logits, axes...)` | Computes Softmax over the specified axes (dimensions). | `torch.softmax(logits, dim=axes)` |

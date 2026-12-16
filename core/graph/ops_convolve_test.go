@@ -482,3 +482,127 @@ func TestConvolveInputDilationTrainingStep(t *testing.T) {
 	require.NotNil(t, kernel)
 	require.NotEqual(t, [][][]float32{{{0}}, {{0}}, {{0}}}, kernel.MustValue().Value())
 }
+
+func TestConvTranspose(t *testing.T) {
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		// 1D ChannelsLast (default), stride=2, kernel=[1,2,3], input=[1,2]:
+		// Scatter: 1*[1,2,3] at pos 0 + 2*[1,2,3] at pos 2 = [1, 2, 3+2, 4, 6] = [1, 2, 5, 4, 6].
+		testFuncOneInput(t, backend, "ConvTranspose 1D ChannelsLast stride=2",
+			func(g *Graph) (input, output *Node) {
+				input = Const(g, [][][]float32{{{1}, {2}}})
+				kernel := Const(g, [][][]float32{{{1}}, {{2}}, {{3}}})
+				output = ConvTranspose(input, kernel).Strides(2).Done()
+				return
+			}, [][][]float32{{{1}, {2}, {5}, {4}, {6}}})
+
+		// 1D ChannelsFirst (PyTorch/ONNX convention), stride=2, padding=1, output_padding=1:
+		// Without padding: [1, 2, 5, 4, 6]; pad=[1,1] crops 1 on each side -> [2, 5, 4]; output_padding=1 appends 6 -> [2, 5, 4, 6].
+		testFuncOneInput(t, backend, "ConvTranspose 1D ChannelsFirst stride=2 pad=1 outPad=1",
+			func(g *Graph) (input, output *Node) {
+				input = Const(g, [][][]float32{{{1, 2}}})
+				kernel := Const(g, [][][]float32{{{1, 2, 3}}})
+				output = ConvTranspose(input, kernel).
+					ChannelsAxis(images.ChannelsFirst).
+					Strides(2).
+					PaddingPerDim([][2]int{{1, 1}}).
+					OutputPadding(1).
+					Done()
+				return
+			}, [][][]float32{{{2, 5, 4, 6}}})
+
+		// 1D ChannelsFirst with dilation=2, stride=2:
+		// kernel [1, 2] with dilation=2 -> effective kernel [1, 0, 2].
+		// input [1, 3] at stride 2: 1*[1,0,2] at 0 + 3*[1,0,2] at 2 = [1, 0, 2+3, 0, 6] = [1, 0, 5, 0, 6].
+		testFuncOneInput(t, backend, "ConvTranspose 1D ChannelsFirst stride=2 dilation=2",
+			func(g *Graph) (input, output *Node) {
+				input = Const(g, [][][]float32{{{1, 3}}})
+				kernel := Const(g, [][][]float32{{{1, 2}}})
+				output = ConvTranspose(input, kernel).
+					ChannelsAxis(images.ChannelsFirst).
+					Strides(2).
+					Dilations(2).
+					Done()
+				return
+			}, [][][]float32{{{1, 0, 5, 0, 6}}})
+
+		// 2D ChannelsFirst, stride=2, 2x2 kernel (non-overlapping upsampling, as in PP-OCRv6):
+		testFuncOneInput(t, backend, "ConvTranspose 2D ChannelsFirst stride=2 2x2",
+			func(g *Graph) (input, output *Node) {
+				input = Const(g, [][][][]float32{{{{1, 2}, {3, 4}}}})
+				kernel := Const(g, [][][][]float32{{{{1, 2}, {3, 4}}}})
+				output = ConvTranspose(input, kernel).
+					ChannelsAxis(images.ChannelsFirst).
+					Strides(2).
+					Done()
+				return
+			}, [][][][]float32{{{{1, 2, 2, 4}, {3, 4, 6, 8}, {3, 6, 4, 8}, {9, 12, 12, 16}}}})
+
+		// 1D grouped ConvTranspose (groups=2) in ChannelsFirst:
+		// input [1, 2, 2]: group0=[1, 2], group1=[3, 4].
+		// kernel [C_in=2, C_out/g=1, K=2]: group0=[1, 10], group1=[2, 20].
+		// output [1, 2, 3]: group0=[1, 12, 20], group1=[6, 68, 80].
+		testFuncOneInput(t, backend, "ConvTranspose 1D ChannelsFirst groups=2",
+			func(g *Graph) (input, output *Node) {
+				input = Const(g, [][][]float32{{{1, 2}, {3, 4}}})
+				kernel := Const(g, [][][]float32{{{1, 10}}, {{2, 20}}})
+				output = ConvTranspose(input, kernel).
+					ChannelsAxis(images.ChannelsFirst).
+					ChannelGroupCount(2).
+					Done()
+				return
+			}, [][][]float32{{{1, 12, 20}, {6, 68, 80}}})
+
+		// 1D grouped ConvTranspose (groups=2) in ChannelsLast:
+		// Same values as above, transposed to [B, L, C] and [K, C_in, C_out/g].
+		testFuncOneInput(t, backend, "ConvTranspose 1D ChannelsLast groups=2",
+			func(g *Graph) (input, output *Node) {
+				input = Const(g, [][][]float32{{{1, 3}, {2, 4}}})
+				kernel := Const(g, [][][]float32{{{1}, {2}}, {{10}, {20}}})
+				output = ConvTranspose(input, kernel).
+					ChannelsAxis(images.ChannelsLast).
+					ChannelGroupCount(2).
+					Done()
+				return
+			}, [][][]float32{{{1, 6}, {12, 68}, {20, 80}}})
+
+		// Adjoint (linear transpose) identity check: <Convolve(x, w), y> == <x, ConvTranspose(y, w)>.
+		// For ChannelsFirst, Convolve uses w=[C_out, C_in, kH, kW] and ConvTranspose uses the exact
+		// same w=[C_in_ct=C_out, C_out_ct=C_in, kH, kW] to map back from C_out -> C_in.
+		// Small integer values ensure exact arithmetic across Float32, TF32, and Float64 backends.
+		testFuncOneInput(t, backend, "ConvTranspose adjoint identity",
+			func(g *Graph) (input, output *Node) {
+				x := ConvertDType(Add(Mod(IotaFull(g, MakeShape(dtypes.Int32, 1, 2, 5, 5)), Const(g, int32(4))), Const(g, int32(1))), dtypes.Float32)
+				y := ConvertDType(Add(Mod(IotaFull(g, MakeShape(dtypes.Int32, 1, 3, 2, 2)), Const(g, int32(3))), Const(g, int32(1))), dtypes.Float32)
+				w := ConvertDType(Add(Mod(IotaFull(g, MakeShape(dtypes.Int32, 3, 2, 3, 3)), Const(g, int32(5))), Const(g, int32(1))), dtypes.Float32)
+				convOut := Convolve(x, w).ChannelsAxis(images.ChannelsFirst).Strides(2).NoPadding().Done()
+				ctOut := ConvTranspose(y, w).ChannelsAxis(images.ChannelsFirst).Strides(2).NoPadding().Done()
+				lhs := ReduceAllSum(Mul(convOut, y))
+				rhs := ReduceAllSum(Mul(x, ctOut))
+				input = x
+				output = Sub(lhs, rhs)
+				return
+			}, float32(0))
+	})
+}
+
+func TestGradientConvTranspose(t *testing.T) {
+	// y = ConvTranspose(x=[1,2], k=[1,2,3], stride=2) = [1, 2, 5, 4, 6].
+	// Weighted loss = sum(y * [1, 2, 3, 4, 5]) = 1*1 + 2*2 + 5*3 + 4*4 + 6*5 = 66.
+	// dL/dx[0] = 1*1 + 2*2 + 3*3 = 14
+	// dL/dx[1] = 1*3 + 2*4 + 3*5 = 26
+	// dL/dk[0] = x[0]*1 + x[1]*3 = 1 + 6 = 7
+	// dL/dk[1] = x[0]*2 + x[1]*4 = 2 + 8 = 10
+	// dL/dk[2] = x[0]*3 + x[1]*5 = 3 + 10 = 13
+	testGradients(t, "ConvTranspose 1D ChannelsFirst stride=2",
+		func(g *Graph) (output *Node, nodesForGrad []*Node) {
+			input := Const(g, [][][]float64{{{1, 2}}})
+			kernel := Const(g, [][][]float64{{{1, 2, 3}}})
+			out := ConvTranspose(input, kernel).ChannelsAxis(images.ChannelsFirst).Strides(2).Done()
+			scale := Add(IotaFull(g, out.Shape()), Const(g, 1.0))
+			output = ReduceAllSum(Mul(out, scale))
+			return output, []*Node{input, kernel}
+		}, []any{
+			[][][]float64{{{14, 26}}},
+			[][][]float64{{{7, 10, 13}}},
+		})
+}
