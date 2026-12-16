@@ -65,6 +65,7 @@ Pass `GOMLX_BACKEND="go:help"` to print all supported options at runtime. Key op
 - `dependency_order` / `creation_order`: Topological scheduling strategy (default: `dependency_order`).
 - `quantized_cache=<always|balanced|never>`: Constant weight/scale/zero-point/bias caching policy for `FusedQuantizedDense` (default: `balanced`, caching weights $\le 4\text{ MiB}$ with $\le 2\times$ extra memory; aliases `true`/`1` for `always`, `false`/`none`/`0` for `never`).
 - `constant_arena=<true|false>`: Allocate cached/pre-packed constants in 2 MiB-aligned off-heap `mmap` chunks (`MADV_HUGEPAGE` on Linux), reference-counted per `Builder`/`Executable` and unmapped on finalization (default: `true`; also configurable via `GOMLX_GO_CONSTANT_ARENA`).
+- `activation_arena=<true|false>`: Allocate transient execution activations and op scratch buffers (`>= 64 KiB`) from a dynamic coalescing 2 MiB-aligned off-heap `mmap` (`MADV_HUGEPAGE`) arena instead of per-size-bucket Go-heap pools (default: `true`; also configurable via `GOMLX_GO_ACTIVATION_ARENA`).
 - `no_ops`: Skip kernel math for scheduling/framework overhead benchmarking.
 
 ---
