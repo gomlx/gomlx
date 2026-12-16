@@ -1,5 +1,9 @@
 ## Unreleased
 
+- 2026-12-17:
+  - `ml/nn`:
+    - Added `WeightQuantization.PackedDType` (`Int2`/`Uint2`/`Int4`/`Uint4` packed in `Uint8`) unpacking support in `quantizedDenseDecomposedWeightOnly` and `quantizedDenseDecomposedPreQuantizedLinear` (`quantized_dense.go`, `unpackPackedUint8Matrix`) so `nn.QuantizedDense` falls back cleanly on backends that do not implement `PackedDType`. Added `TestQuantizedDense_PackedDType_FusedVsDecomposed` in `quantized_dense_test.go`.
+
 - 2026-12-16:
   - `ml/nn`:
     - Updated `quantizedDenseDecomposedPreQuantizedLinear` (`quantized_dense.go`) so integer zero points (`Int8`/`Uint8`/etc.) convert directly to `Int32` instead of casting through `Float32` and emitting a 10-op `roundToEvenNode` subgraph. Verified in `TestQuantizedDense_PreQuantizedLinear_And_OutputQuantization`.

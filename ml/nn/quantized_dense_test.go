@@ -507,6 +507,66 @@ func TestQuantizedDense_PreQuantizedLinear_And_OutputQuantization(t *testing.T) 
 	}
 }
 
+func TestQuantizedDense_PackedDType_FusedVsDecomposed(t *testing.T) {
+	backend := gobackend.GetBackend()
+
+	// [M=2, K=8] Float32, [N=4, K/2=4] packed Uint8 (logical [4, 8] Uint4).
+	xData := [][]float32{
+		{0.5, -0.25, 1.0, 0.75, -0.5, 0.25, 0.1, -0.8},
+		{-0.3, 0.6, -0.1, 0.4, 0.9, -0.7, 0.2, 0.5},
+	}
+	packedW := [][]uint8{
+		{0x31, 0xF7, 0xA2, 0x0E},
+		{0x84, 0x5C, 0x91, 0x6B},
+		{0x2D, 0x73, 0xE0, 0x49},
+		{0xF8, 0x16, 0x3A, 0xC5},
+	}
+	scales := [][]float32{{0.1, 0.2}, {0.15, 0.05}, {0.25, 0.12}, {0.08, 0.18}}
+	zps := [][]uint8{{7, 8}, {6, 9}, {8, 7}, {5, 10}}
+	bias := []float32{0.1, -0.2, 0.3, -0.1}
+
+	for _, tc := range []struct {
+		name   string
+		scheme compute.QuantizationScheme
+		subDT  dtypes.DType
+		useZP  bool
+	}{
+		{"QuantLinear_Uint4", compute.QuantLinear, dtypes.Uint4, true},
+		{"QuantLinear_Int4", compute.QuantLinear, dtypes.Int4, false},
+		{"QuantNF4_Uint4", compute.QuantNF4, dtypes.Uint4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			build := func(g *Graph) *Node {
+				wq := &Quantization{
+					Scheme:      tc.scheme,
+					Scale:       Const(g, scales),
+					BlockAxis:   1,
+					BlockSize:   4,
+					PackedDType: tc.subDT,
+				}
+				if tc.useZP {
+					wq.ZeroPoint = Const(g, zps)
+				}
+				return nn.QuantizedDense(Const(g, xData), Const(g, packedW), Const(g, bias), QuantizedDenseConfig{
+					WeightQuantization: wq,
+					WeightLayout:       compute.DenseLayoutOutputsInput,
+				})
+			}
+
+			t.Setenv(FusionEnv, "1")
+			fused := MustExecOnce(backend, build)
+			t.Setenv(FusionEnv, "0")
+			decomp := MustExecOnce(backend, build)
+
+			gotFused, err := tensors.CopyFlatData[float32](fused)
+			require.NoError(t, err)
+			gotDecomp, err := tensors.CopyFlatData[float32](decomp)
+			require.NoError(t, err)
+			assert.InDeltaSlice(t, gotDecomp, gotFused, 1e-4)
+		})
+	}
+}
+
 // TestQuantizedDense_GGML_SharedPreQuantizedX tests ggml.Quantize (for both GGMLQ8_0 and GGMLQ8_K)
 // shared across multiple nn.QuantizedDense projections (Q/K-style) in both fused and decomposed modes.
 func TestQuantizedDense_GGML_SharedPreQuantizedX(t *testing.T) {
