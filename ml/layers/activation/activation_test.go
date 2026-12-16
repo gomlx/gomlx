@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/xslices"
 	_ "github.com/gomlx/gomlx/backends/default"
 	"github.com/gomlx/gomlx/core/autodiff"
@@ -255,6 +257,28 @@ func TestActivationGradients(t *testing.T) {
 			}, []any{
 				[]float32{sigmoidF32(-5.0), 0.5, sigmoidF32(5.0)},
 			}, 1e-5)
+	})
+}
+
+func TestFloat32DefaultParamDispatch(t *testing.T) {
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		if !backend.Capabilities().Operations[compute.OpTypeFusedActivation] {
+			t.Skip("backend does not support OpTypeFusedActivation")
+		}
+		g := NewGraph(backend, t.Name())
+		defer g.Finalize()
+		x := Parameter(g, "x", shapes.Make(dtypes.Float32, 4))
+
+		// float64(float32(0.2)) != 0.2 and float64(float32(0.3)) != 0.3; both must still dispatch to FusedActivation.
+		hs := activation.HardSigmoidWith(x, float64(float32(0.2)), float64(float32(0.5)))
+		assert.Equal(t, NodeTypeFusedActivation, hs.Type(), "HardSigmoidWith(float32(0.2), float32(0.5)) should emit FusedActivation")
+
+		lr := activation.LeakyReluWith(x, float64(float32(0.3)))
+		assert.Equal(t, NodeTypeFusedActivation, lr.Type(), "LeakyReluWith(float32(0.3)) should emit FusedActivation")
+
+		// Custom HardSigmoid (e.g. PyTorch alpha=1/6, beta=0.5) should decompose using Clamp (not Min+Max).
+		hsCustom := activation.HardSigmoidWith(x, float64(float32(1.0/6.0)), 0.5)
+		assert.Equal(t, NodeTypeClamp, hsCustom.Type(), "HardSigmoidWith(1/6, 0.5) should decompose via Clamp")
 	})
 }
 

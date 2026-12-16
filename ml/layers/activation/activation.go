@@ -237,7 +237,7 @@ func LeakyRelu(x *graph.Node) *graph.Node {
 //
 // It returns `x if x >= 0; alpha*x if x < 0`.
 func LeakyReluWith(x *graph.Node, alpha float64) *graph.Node {
-	if alpha == 0.3 {
+	if math.Abs(alpha-0.3) < 1e-6 {
 		return LeakyRelu(x)
 	}
 	return leakyReluDecomposed(x, alpha)
@@ -281,7 +281,7 @@ func HardSigmoid(x *graph.Node) *graph.Node {
 //
 // It returns max(0, min(1, alpha*x + beta)).
 func HardSigmoidWith(x *graph.Node, alpha, beta float64) *graph.Node {
-	if alpha == 0.2 && beta == 0.5 {
+	if math.Abs(alpha-0.2) < 1e-6 && math.Abs(beta-0.5) < 1e-6 {
 		return HardSigmoid(x)
 	}
 	return hardSigmoidDecomposed(x, alpha, beta)
@@ -290,7 +290,7 @@ func HardSigmoidWith(x *graph.Node, alpha, beta float64) *graph.Node {
 func hardSigmoidDecomposed(x *graph.Node, alpha, beta float64) *graph.Node {
 	g := x.Graph()
 	result := graph.AddScalar(graph.MulScalar(x, alpha), beta)
-	return graph.Min(graph.Max(result, graph.ScalarZero(g, x.DType())), graph.ScalarOne(g, x.DType()))
+	return graph.Clamp(graph.ScalarZero(g, x.DType()), result, graph.ScalarOne(g, x.DType()))
 }
 
 // HardSwish activation function.
