@@ -253,6 +253,9 @@ func quantizedDenseDecomposedWeightOnly(
 ) *Node {
 	g := x.Graph()
 	wq := cfg.WeightQuantization
+	if wq.PackedDType != dtypes.InvalidDType {
+		weight = unpackPackedUint8Matrix(weight, wq.PackedDType)
+	}
 	wShape := weight.Shape()
 	d0, d1 := wShape.Dimensions[0], wShape.Dimensions[1]
 
@@ -298,6 +301,9 @@ func quantizedDenseDecomposedPreQuantizedLinear(
 ) *Node {
 	xq := cfg.XQuantization
 	wq := cfg.WeightQuantization
+	if wq.PackedDType != dtypes.InvalidDType {
+		weight = unpackPackedUint8Matrix(weight, wq.PackedDType)
+	}
 	wShape := weight.Shape()
 	d0, d1 := wShape.Dimensions[0], wShape.Dimensions[1]
 	K, N := info.K, info.N
@@ -314,13 +320,13 @@ func quantizedDenseDecomposedPreQuantizedLinear(
 	if info.XScaleLayout.ColBlockSize == K && wKBlockSize == K {
 		xI32 := ConvertDType(x2d, dtypes.Int32)
 		if xq.ZeroPoint != nil {
-			xZPI32 := zeroPointToInt32(expandActivationParam2D(xq.ZeroPoint, info.XZeroPointLayout, x2d, K))
+			xZPI32 := zeroPointToInt32(xq.ZeroPoint, expandActivationParam2DAs(xq.ZeroPoint, info.XZeroPointLayout, x2d, K, zeroPointExpandDType(xq.ZeroPoint)))
 			xI32 = Sub(xI32, xZPI32)
 		}
 
 		wI32 := ConvertDType(weight, dtypes.Int32)
 		if wq.ZeroPoint != nil {
-			wZPI32 := zeroPointToInt32(expandWeightParam(wq.ZeroPoint, info.WeightZeroPointLayout, d0, d1))
+			wZPI32 := zeroPointToInt32(wq.ZeroPoint, expandWeightParamAs(wq.ZeroPoint, info.WeightZeroPointLayout, d0, d1, zeroPointExpandDType(wq.ZeroPoint)))
 			wI32 = Sub(wI32, wZPI32)
 		}
 
@@ -424,7 +430,11 @@ func flattenLastAxisTo2D(t *Node, lastDim int) (t2d *Node, unflatten func(res2d 
 }
 
 func expandWeightParam(param *Node, layout shapeinference.BlockParamLayout, d0, d1 int) *Node {
-	p := ConvertDType(param, dtypes.Float32)
+	return expandWeightParamAs(param, layout, d0, d1, dtypes.Float32)
+}
+
+func expandWeightParamAs(param *Node, layout shapeinference.BlockParamLayout, d0, d1 int, targetDType dtypes.DType) *Node {
+	p := ConvertDType(param, targetDType)
 	pShape := p.Shape()
 	if pShape.Rank() == 2 && pShape.Dimensions[0] == d0 && pShape.Dimensions[1] == d1 {
 		return p
@@ -458,7 +468,11 @@ func expandActivationScalePerRowOrScalar(param *Node, layout shapeinference.Acti
 }
 
 func expandActivationParam2D(param *Node, layout shapeinference.ActivationParamLayout, ref2d *Node, features int) *Node {
-	p := ConvertDType(param, dtypes.Float32)
+	return expandActivationParam2DAs(param, layout, ref2d, features, dtypes.Float32)
+}
+
+func expandActivationParam2DAs(param *Node, layout shapeinference.ActivationParamLayout, ref2d *Node, features int, targetDType dtypes.DType) *Node {
+	p := ConvertDType(param, targetDType)
 	switch layout.Kind {
 	case shapeinference.ActParamPerTensor:
 		return Reshape(p, 1, 1)
@@ -494,8 +508,18 @@ func expandActivationParam2D(param *Node, layout shapeinference.ActivationParamL
 	}
 }
 
-func zeroPointToInt32(zpFloat *Node) *Node {
-	return ConvertDType(roundToEvenNode(zpFloat), dtypes.Int32)
+func zeroPointExpandDType(origZP *Node) dtypes.DType {
+	if origZP.DType().IsFloat() {
+		return dtypes.Float32
+	}
+	return dtypes.Int32
+}
+
+func zeroPointToInt32(origZP, expanded *Node) *Node {
+	if !origZP.DType().IsFloat() {
+		return expanded
+	}
+	return ConvertDType(roundToEvenNode(expanded), dtypes.Int32)
 }
 
 func roundIfFloatZeroPoint(origZP, expandedFloat *Node) *Node {
@@ -550,6 +574,40 @@ func applyBackendActivationConfig(x *Node, cfg compute.ActivationConfig) *Node {
 		Panicf("nn.QuantizedDense: unsupported activation %v", cfg.Type)
 		return nil
 	}
+}
+
+// unpackPackedUint8Matrix unpacks a 2D [d0, d1/vpb] Uint8 matrix with logical sub-byte dtype
+// subDT (Int2, Uint2, Int4, or Uint4) into [d0, d1] Int8 (signed) or Uint8 (unsigned) using
+// low-bits-first order.
+func unpackPackedUint8Matrix(packed *Node, subDT dtypes.DType) *Node {
+	g := packed.Graph()
+	d0, d1Packed := packed.Shape().Dimensions[0], packed.Shape().Dimensions[1]
+	vpb := subDT.ValuesPerStorageUnit()
+	bits := 8 / vpb
+	x := ConvertDType(packed, dtypes.Int32)
+	mask := Scalar(g, dtypes.Int32, int32((1<<bits)-1))
+	isSigned := subDT.IsInt() && !subDT.IsUnsigned()
+	var signBit *Node
+	if isSigned {
+		signBit = Scalar(g, dtypes.Int32, int32(1<<(bits-1)))
+	}
+	parts := make([]*Node, vpb)
+	for i := range parts {
+		part := x
+		if i > 0 {
+			part = BitwiseShiftRightLogicalScalar(x, i*bits)
+		}
+		part = BitwiseAnd(part, mask)
+		if isSigned {
+			part = Sub(BitwiseXor(part, signBit), signBit)
+		}
+		parts[i] = ExpandAxes(part, -1)
+	}
+	unpacked := Reshape(Concatenate(parts, -1), d0, d1Packed*vpb)
+	if isSigned {
+		return ConvertDType(unpacked, dtypes.Int8)
+	}
+	return ConvertDType(unpacked, dtypes.Uint8)
 }
 
 // dequantNF4FromTyped dequantizes NF4 weights (Uint4/Int4/Uint8/Int8) to [d0, d1] Float32
