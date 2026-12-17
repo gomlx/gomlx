@@ -7,7 +7,7 @@ require (
 	github.com/charmbracelet/lipgloss v1.1.0
 	github.com/erkkah/margaid v0.3.0
 	github.com/gomlx/bsplines v0.2.0
-	github.com/gomlx/compute v0.1.44
+	github.com/gomlx/compute v0.1.45-0.20261217004112-edb6b46d6a3f
 	github.com/gomlx/compute-cuda v0.1.9
 	github.com/gomlx/compute-onnx v0.1.45
 	github.com/gomlx/go-darwinml v0.1.22
