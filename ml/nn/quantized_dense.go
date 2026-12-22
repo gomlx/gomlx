@@ -262,7 +262,9 @@ func quantizedDenseDecomposedWeightOnly(
 	var dequant *Node
 	switch wq.Scheme {
 	case compute.QuantNF4:
-		dequant = dequantNF4FromTyped(g, weight, d0, d1)
+		dequant = dequantLUT4FromTyped(g, weight, d0, d1, compute.NF4LookupTable[:])
+	case compute.QuantFP4:
+		dequant = dequantLUT4FromTyped(g, weight, d0, d1, compute.FP4E2M1LookupTable[:])
 	case compute.QuantLinear:
 		dequant = ConvertDType(weight, dtypes.Float32)
 		if wq.ZeroPoint != nil {
@@ -610,9 +612,9 @@ func unpackPackedUint8Matrix(packed *Node, subDT dtypes.DType) *Node {
 	return ConvertDType(unpacked, dtypes.Uint8)
 }
 
-// dequantNF4FromTyped dequantizes NF4 weights (Uint4/Int4/Uint8/Int8) to [d0, d1] Float32
-// using the QLoRA lookup table. Nibble indices are masked to [0..15].
-func dequantNF4FromTyped(g *Graph, weights *Node, d0, d1 int) *Node {
+// dequantLUT4FromTyped dequantizes 4-bit LUT weights (NF4 / FP4 E2M1) to [d0, d1] Float32.
+// Nibble indices are masked to [0..15].
+func dequantLUT4FromTyped(g *Graph, weights *Node, d0, d1 int, lut []float32) *Node {
 	wDType := weights.Shape().DType
 	var indices *Node
 	switch wDType {
@@ -621,9 +623,9 @@ func dequantNF4FromTyped(g *Graph, weights *Node, d0, d1 int) *Node {
 	case dtypes.Int4, dtypes.Uint8, dtypes.Int8:
 		indices = BitwiseAnd(ConvertDType(weights, dtypes.Int32), Scalar(g, dtypes.Int32, int32(0x0F)))
 	default:
-		Panicf("dequantNF4FromTyped: expected Int4/Uint4/Int8/Uint8 weights, got %s", wDType)
+		Panicf("dequantLUT4FromTyped: expected Int4/Uint4/Int8/Uint8 weights, got %s", wDType)
 	}
-	nf4Table := Const(g, compute.NF4LookupTable[:]) // [16] Float32
+	table := Const(g, lut)                          // [16] Float32
 	indicesForGather := Reshape(indices, d0, d1, 1) // [d0, d1, 1]
-	return Gather(nf4Table, indicesForGather)       // [d0, d1] Float32
+	return Gather(table, indicesForGather)          // [d0, d1] Float32
 }

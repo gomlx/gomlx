@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 2026-12-22:
+  - `ml/nn`, `ml/zoo/transformer`:
+    - Added `compute.QuantFP4` (FP4 E2M1 / NVFP4) support to decomposed `nn.QuantizedDense` and `nn.QuantizedGather`.
+    - Added `ArchitectureMuseGlimmer` to `ml/zoo/transformer` supporting Meta's Muse Glimmer architecture: scaleless embedding RMSNorm (`WithEmbedNormScaleless`), distinct post-norm epsilon (`WithPostNormEpsilon`), weightless or scaled QK-norm (`WithQKNormScaleless`), separate per-head sigmoid attention output gate projection (`self_attn/MultiHeadAttention/gate`), iRoPE (per-layer sliding RoPE / global NoPE), configurable final norm offset (`WithFinalNormOffset`), and final logit pre-scaling (`WithFinalLogitScale`) before `FinalLogitSoftCap`.
+
 - 2026-12-17:
   - `ml/nn`:
     - Added `WeightQuantization.PackedDType` (`Int2`/`Uint2`/`Int4`/`Uint4` packed in `Uint8`) unpacking support in `quantizedDenseDecomposedWeightOnly` and `quantizedDenseDecomposedPreQuantizedLinear` (`quantized_dense.go`, `unpackPackedUint8Matrix`) so `nn.QuantizedDense` falls back cleanly on backends that do not implement `PackedDType`. Added `TestQuantizedDense_PackedDType_FusedVsDecomposed` in `quantized_dense_test.go`.

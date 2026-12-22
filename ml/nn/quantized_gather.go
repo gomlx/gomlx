@@ -56,7 +56,7 @@ func QuantizedGather(table, indices *Node, quant *Quantization) *Node {
 		decomposed = func() *Node {
 			return ggml.GatherDecomposed(table, indices, quant.GGMLType)
 		}
-	case quant.Scheme == compute.QuantLinear, quant.Scheme == compute.QuantNF4:
+	case quant.Scheme == compute.QuantLinear, quant.Scheme == compute.QuantNF4, quant.Scheme == compute.QuantFP4:
 		decomposed = func() *Node {
 			return quantizedGatherLinearOrNF4Decomposed(table, indices, quant)
 		}
@@ -117,13 +117,17 @@ func quantizedGatherLinearOrNF4Decomposed(table, indices *Node, quant *Quantizat
 
 	var dequant *Node
 	switch quant.Scheme {
-	case compute.QuantNF4:
+	case compute.QuantNF4, compute.QuantFP4:
 		nibbles := ConvertDType(gathered, dtypes.Int32)
 		if gathered.DType() == dtypes.Int4 || gathered.DType() == dtypes.Int8 {
 			nibbles = BitwiseAnd(nibbles, Scalar(g, dtypes.Int32, int32(0x0F)))
 		}
-		nf4Table := Const(g, compute.NF4LookupTable[:])
-		dequant = Gather(nf4Table, ExpandAxes(nibbles, -1))
+		lutSlice := compute.NF4LookupTable[:]
+		if quant.Scheme == compute.QuantFP4 {
+			lutSlice = compute.FP4E2M1LookupTable[:]
+		}
+		lutTable := Const(g, lutSlice)
+		dequant = Gather(lutTable, ExpandAxes(nibbles, -1))
 	case compute.QuantLinear:
 		dequant = ConvertDType(gathered, dtypes.Float32)
 		if quant.ZeroPoint != nil {
