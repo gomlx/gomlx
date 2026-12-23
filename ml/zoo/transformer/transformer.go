@@ -116,6 +116,12 @@ type CallOptions struct {
 	// This avoids projecting all prompt tokens during autoregressive prefill when only the next-token
 	// logits are needed.
 	OnlyLastTokenLogits bool
+
+	// CaptureHiddenLayers optionally lists 0-based transformer layer indices (0 <= idx < NumLayers)
+	// whose pre-FinalNormalization outputs should be captured and concatenated along the feature axis
+	// (axis -1) by [Model.ForwardWithHiddenStates]. Used by hidden-state-conditioned speculative
+	// drafters such as DFlash / DFlash2 (e.g., [1, 13, 25, 37, 49] for Muse Glimmer 1.5).
+	CaptureHiddenLayers []int
 }
 
 // Model configures a cached transformer model.
@@ -824,7 +830,41 @@ func (m *Model) Forward(
 	tokens *Node,
 	options CallOptions,
 ) (logits *Node, updatedCache KVCacheNodes) {
-	embeddings, _, updatedCache := m.AllLayers(tokens, options)
+	logits, _, updatedCache = m.ForwardWithHiddenStates(tokens, options)
+	return logits, updatedCache
+}
+
+// ForwardWithHiddenStates is like [Model.Forward], additionally returning the concatenated
+// intermediate hidden states of the 0-based transformer layers listed in
+// options.CaptureHiddenLayers (shaped [batchSize, seqLen, len(CaptureHiddenLayers)*EmbedDim],
+// captured prior to FinalNormalization).
+//
+// If options.CaptureHiddenLayers is empty, capturedHidden is nil.
+// Note that options.OnlyLastTokenLogits only slices the final hidden states fed into lm_head;
+// capturedHidden always spans the full input sequence length so prefill hidden states can be
+// passed directly to speculative drafters such as DFlash / DFlash2.
+func (m *Model) ForwardWithHiddenStates(
+	tokens *Node,
+	options CallOptions,
+) (logits *Node, capturedHidden *Node, updatedCache KVCacheNodes) {
+	embeddings, layerOutputs, updatedCache := m.allLayersWithRawOutputs(tokens, options)
+
+	if len(options.CaptureHiddenLayers) > 0 {
+		captured := make([]*Node, len(options.CaptureHiddenLayers))
+		for i, layerIdx := range options.CaptureHiddenLayers {
+			if layerIdx < 0 || layerIdx >= m.NumLayers {
+				exceptions.Panicf("CaptureHiddenLayers[%d]=%d out of range [0, %d)", i, layerIdx, m.NumLayers)
+			}
+			// layerOutputs[0] is the post-embed input; layerOutputs[layerIdx+1] is the pre-final-norm output of layer layerIdx.
+			captured[i] = layerOutputs[layerIdx+1]
+		}
+		if len(captured) == 1 {
+			capturedHidden = captured[0]
+		} else {
+			capturedHidden = Concatenate(captured, -1)
+		}
+	}
+
 	if options.OnlyLastTokenLogits {
 		if options.SeqLen != nil {
 			// Extract the last valid token per sequence: index seqLen - 1.
@@ -864,7 +904,7 @@ func (m *Model) Forward(
 			embeddings = Slice(embeddings, AxisRange(), AxisRange(-1), AxisRange())
 		}
 	}
-	return m.LogitsFromEmbeddings(embeddings), updatedCache
+	return m.LogitsFromEmbeddings(embeddings), capturedHidden, updatedCache
 }
 
 // LogitsWithKVCache returns the forward path for the newTokens sequence, using the KV cache.
@@ -893,6 +933,28 @@ func MakeKVCacheModelFn(m *Model) generate.KVCacheModelFn {
 	}
 }
 
+// MakeKVCacheHiddenModelFn returns a [generate.KVCacheHiddenModelFn] for KV-cached generation
+// that also captures and concatenates the pre-FinalNormalization hidden states of captureLayers
+// (0-based transformer layer indices) for speculative drafters such as DFlash / DFlash2.
+//
+// The onlyLastTokenLogits flag is honored so prompt prefill projects only the final token through
+// lm_head while multi-token draft verification projects all block positions.
+func MakeKVCacheHiddenModelFn(m *Model, captureLayers []int) generate.KVCacheHiddenModelFn {
+	layersCopy := append([]int(nil), captureLayers...)
+	return func(scope *model.Scope, newTokens *Node, position *Node, cache KVCacheNodes, onlyLastTokenLogits bool) (*Node, *Node, KVCacheNodes) {
+		if scope.Store() != m.Scope.Store() {
+			exceptions.Panicf("KVCacheHiddenModelFn called with a scope from a different Store")
+		}
+		m.Scope = m.Scope.ResetVisited()
+		return m.ForwardWithHiddenStates(newTokens, CallOptions{
+			PositionIds:         position,
+			Cache:               cache,
+			OnlyLastTokenLogits: onlyLastTokenLogits,
+			CaptureHiddenLayers: layersCopy,
+		})
+	}
+}
+
 // AllLayers takes the input tokens and creates the forward graph for the transformer model,
 // returning the last layer and all the intermediate layers.
 //
@@ -905,6 +967,17 @@ func MakeKVCacheModelFn(m *Model) generate.KVCacheModelFn {
 //   - allLayers: the input to the first layer and the output of each layer.
 //   - updatedCache: the updated KVCacheNodes map.
 func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, allLayers []*Node, updatedCache KVCacheNodes) {
+	lastLayer, allLayers, updatedCache = m.allLayersWithRawOutputs(tokens, options)
+	if m.FinalNormalization != layers.NormalizationNone && len(allLayers) > 0 {
+		allLayers[len(allLayers)-1] = lastLayer
+	}
+	return lastLayer, allLayers, updatedCache
+}
+
+// allLayersWithRawOutputs runs all transformer layers and FinalNormalization, returning
+// the final normalized hidden state alongside rawLayers where rawLayers[0] is the post-embed
+// input and rawLayers[i+1] is the pre-FinalNormalization output of layer i.
+func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions) (lastLayer *Node, rawLayers []*Node, updatedCache KVCacheNodes) {
 	m.validate(options)
 
 	if tokens == nil {
@@ -930,7 +1003,7 @@ func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, a
 		}
 	}
 
-	allLayers = make([]*Node, 0, m.NumLayers+1)
+	allLayers := make([]*Node, 0, m.NumLayers+1)
 	x := m.EmbedTokens(tokens)
 
 	if m.posEncoder != nil {
@@ -1021,9 +1094,6 @@ func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, a
 			finalOffset = *m.FinalNormOffset
 		}
 		x = m.normalizeWithParams(m.Scope.In("final_norm"), x, m.FinalNormalization, m.NormEpsilon, finalOffset)
-		if len(allLayers) > 0 {
-			allLayers[len(allLayers)-1] = x
-		}
 	}
 	return x, allLayers, updatedCache
 }

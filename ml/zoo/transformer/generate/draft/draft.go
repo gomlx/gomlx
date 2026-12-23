@@ -1,0 +1,93 @@
+// Copyright 2023-2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+// Package draft defines the model-agnostic speculative (draft) decoding interface,
+// lossless block verification / rejection sampling, and telemetry statistics used by
+// [github.com/gomlx/gomlx/ml/zoo/transformer/generate.Generator].
+//
+// Concrete drafter architectures — such as DFlash / DFlash2 block-diffusion drafters in
+// [github.com/gomlx/gomlx/ml/zoo/transformer/dflash] — implement [Drafter] and plug into
+// [github.com/gomlx/gomlx/ml/zoo/transformer/generate.Generator.WithDrafter].
+package draft
+
+import (
+	"github.com/gomlx/compute"
+	"github.com/gomlx/gomlx/core/tensors"
+)
+
+// Drafter proposes multi-token continuation blocks for speculative decoding.
+//
+// Implementations may be standalone small autoregressive models, hidden-state-conditioned
+// block-diffusion models (such as DFlash / DFlash2), or prompt-lookup / n-gram drafters.
+//
+// Contract with the verification loop:
+//   - On each speculative step, the target model has already committed tokens at positions
+//     [0, position) in its KV cache, and anchorToken is the last verified token sitting at
+//     0-based sequence index position (not yet fed into the target model).
+//   - contextHidden (if non-nil) contains the target model's captured intermediate hidden states
+//     for the newly committed tokens strictly preceding position (shape [1, newContextLen, hiddenDim]):
+//     on the first call after prefill it holds the prompt hidden states; on subsequent calls it
+//     holds the hidden states of the newly accepted tokens from the immediately preceding
+//     verification pass.
+//   - Propose returns a candidateBlock of length BlockSize() where candidateBlock[0] == anchorToken
+//     and candidateBlock[1:] are the BlockSize()-1 speculated continuation tokens.
+type Drafter interface {
+	// BlockSize returns the total number of tokens verified in each target forward pass:
+	// 1 anchor token followed by BlockSize()-1 speculated tokens. Must be >= 2.
+	BlockSize() int
+
+	// Reset clears any sequence-specific state (such as draft KV caches) before starting
+	// a new generation sequence.
+	Reset()
+
+	// Propose produces a candidate block of length BlockSize() starting with anchorToken at index 0.
+	//
+	// Parameters:
+	//   - backend: compute backend used to execute any draft model graphs.
+	//   - anchorToken: the last verified token ID (batch size 1).
+	//   - position: 0-based sequence position of anchorToken (number of preceding verified tokens).
+	//   - contextHidden: newly committed target-model hidden states strictly preceding position
+	//     (shape [1, newContextLen, hiddenDim]), or nil if the target model does not capture hidden
+	//     states. The caller retains ownership of contextHidden and may finalize it after Propose returns.
+	//
+	// Returns:
+	//   - candidateBlock: slice of length BlockSize() with candidateBlock[0] == anchorToken.
+	//   - draftProbs: optional per-position draft probability distributions of length BlockSize()-1
+	//     (each slice of length vocabSize) for stochastic rejection sampling. May be nil (for greedy
+	//     verification or deterministic block proposals such as DFlash2, which still preserve the exact
+	//     target distribution under point-mass rejection sampling).
+	Propose(
+		backend compute.Backend,
+		anchorToken int32,
+		position int,
+		contextHidden *tensors.Tensor,
+	) (candidateBlock []int32, draftProbs [][]float32, err error)
+}
+
+// Stats records speculative decoding efficiency metrics for the most recent generation call.
+type Stats struct {
+	// DraftSteps is the number of draft+verify iterations executed.
+	DraftSteps int
+	// TokensProposed is the total number of speculated tokens proposed (excluding anchor tokens).
+	TokensProposed int
+	// TokensAccepted is the total number of speculated tokens accepted by the target model
+	// (excluding the mandatory correction/bonus token emitted at every verification step).
+	TokensAccepted int
+}
+
+// AcceptanceRate returns the fraction of proposed draft tokens accepted by the target model
+// (in [0, 1]), or 0 if no draft tokens were proposed.
+func (s Stats) AcceptanceRate() float64 {
+	if s.TokensProposed <= 0 {
+		return 0
+	}
+	return float64(s.TokensAccepted) / float64(s.TokensProposed)
+}
+
+// MeanAcceptedLength returns the average number of tokens committed per target verify step
+// (including the mandatory correction/bonus token, so always >= 1.0 when DraftSteps > 0).
+func (s Stats) MeanAcceptedLength() float64 {
+	if s.DraftSteps <= 0 {
+		return 0
+	}
+	return float64(s.TokensAccepted+s.DraftSteps) / float64(s.DraftSteps)
+}

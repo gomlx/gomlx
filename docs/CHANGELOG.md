@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- 2026-12-23:
+  - `ml/zoo/transformer`, `ml/zoo/transformer/generate`, `ml/zoo/transformer/generate/draft`, `ml/zoo/transformer/dflash`:
+    - Added intermediate hidden-state capture (`CallOptions.CaptureHiddenLayers`, `Model.ForwardWithHiddenStates`, `MakeKVCacheHiddenModelFn`) to `ml/zoo/transformer` so target models can emit concatenated pre-`FinalNormalization` layer features alongside KV-cached logits.
+    - Added model-agnostic speculative (draft) decoding package `ml/zoo/transformer/generate/draft` defining the `Drafter` interface, `VerifyGreedy`, lossless `VerifyStochastic` (both Leviathan et al. with `draftProbs` and exact point-mass rejection sampling when `draftProbs == nil`), and `Stats` telemetry, wired into `generate.Generator` via `KVCacheHiddenModelFn`, `WithDrafter`, `WithDraftSeed`, and `LastDraftStats` (including sliding-window ring-buffer rollback on partial rejections).
+    - Added `ml/zoo/transformer/dflash` implementing DFlash and DFlash2 block-diffusion draft models (`Model`, target hidden-state `fc` + `hidden_norm` fusion and persistent target-context KV injection, DFlash2 `GroupedDynamicCausalConv` around attention/MLP, DFlash2 low-rank `CandidateSelector`, optional shared target embeddings/LM head, and stateful `dflash.Drafter` adapter).
+
 - 2026-12-22:
   - `ml/nn`, `ml/model`, `ml/zoo/transformer`:
     - Added `compute.QuantFP4` (FP4 E2M1 / NVFP4) support to decomposed `nn.QuantizedDense` and `nn.QuantizedGather` (including low-nibble masking for `Uint8` inputs in decomposed `nn.QuantizedGather`), updated `model.Quantization` docstrings, and added unit tests covering fused vs. decomposed forward, gather, and VJP paths.

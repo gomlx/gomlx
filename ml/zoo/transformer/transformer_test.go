@@ -953,3 +953,63 @@ func TestArchitectureMuseGlimmer(t *testing.T) {
 		assert.InDeltaSlice(t, wantOffset1, offset1, 1e-4)
 	})
 }
+
+func TestForwardWithHiddenStates(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+	store := model.NewStore()
+	store.SetParam(model.ParamInitialSeed, int64(42))
+
+	buildModel := func(scope *model.Scope) *Model {
+		return New(scope).
+			WithArchitecture(ArchitectureMuseGlimmer).
+			WithVocabSize(32).
+			WithEmbedDim(16).
+			WithNumLayers(3).
+			WithNumHeads(2).
+			WithHeadDim(8).
+			WithFFNDim(32).
+			WithNormalization(layers.NormalizationRMSNorm).
+			WithFinalNormalization(layers.NormalizationRMSNorm).
+			WithFinalNormOffset(0.0).
+			WithRMSNormOffset(1.0).
+			WithBias(false)
+	}
+
+	exec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) []*Node {
+		m := buildModel(scope)
+		_, allLayers, _ := m.AllLayers(tokens, CallOptions{})
+
+		m2 := buildModel(scope.ResetVisited())
+		logits, captured, _ := m2.ForwardWithHiddenStates(tokens, CallOptions{
+			OnlyLastTokenLogits: true,
+			CaptureHiddenLayers: []int{0, 2},
+		})
+		// allLayers[1] is layer 0 output; allLayers[3] was overwritten by FinalNormalization so compare layer 0 directly
+		// and verify captured shape spans full sequence length even with OnlyLastTokenLogits=true.
+		return []*Node{logits, captured, allLayers[1], allLayers[3]}
+	})
+
+	outs := exec.MustCall([][]int32{{1, 2, 3, 4}})
+	logits, captured, layer0Out, finalNormOut := outs[0], outs[1], outs[2], outs[3]
+
+	require.Equal(t, []int{1, 1, 32}, logits.Shape().Dimensions)
+	require.Equal(t, []int{1, 4, 32}, captured.Shape().Dimensions) // full seqLen=4, 2*embedDim=32
+
+	// First 16 channels of captured must equal layer 0 output exactly.
+	capVals := captured.Value().([][][]float32)[0]
+	l0Vals := layer0Out.Value().([][][]float32)[0]
+	fnVals := finalNormOut.Value().([][][]float32)[0]
+	for posIdx := range 4 {
+		assert.InDeltaSlice(t, l0Vals[posIdx], capVals[posIdx][:16], 1e-5)
+		// Last 16 channels are pre-FinalNormalization layer 2 output, distinct from post-FinalNormalization.
+		assert.NotEqual(t, fnVals[posIdx], capVals[posIdx][16:])
+	}
+
+	// Out-of-range layer index must panic.
+	badExec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) *Node {
+		m := buildModel(scope)
+		_, captured, _ := m.ForwardWithHiddenStates(tokens, CallOptions{CaptureHiddenLayers: []int{3}})
+		return captured
+	})
+	require.Panics(t, func() { badExec.MustCall([][]int32{{1, 2}}) })
+}

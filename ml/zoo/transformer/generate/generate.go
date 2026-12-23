@@ -23,6 +23,7 @@ import (
 	"github.com/gomlx/gomlx/ml/layers/attention"
 	"github.com/gomlx/gomlx/ml/layers/attention/kvcache"
 	"github.com/gomlx/gomlx/ml/model"
+	"github.com/gomlx/gomlx/ml/zoo/transformer/generate/draft"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/generate/sample"
 	"github.com/pkg/errors"
 	"k8s.io/klog/v2"
@@ -74,18 +75,42 @@ type NaiveModelFn func(scope *model.Scope, tokens *Node, seqLen *Node) *Node
 //   - updatedCache: Updated KVCache nodes
 type KVCacheModelFn func(scope *model.Scope, newTokens *Node, position *Node, cache kvcache.KVCacheNodes) (logits *Node, updatedCache kvcache.KVCacheNodes)
 
+// KVCacheHiddenModelFn is like [KVCacheModelFn], additionally returning captured intermediate
+// target-layer hidden states (shaped [batch, newLen, capturedHiddenDim], or nil) for
+// hidden-state-conditioned speculative drafters such as DFlash / DFlash2.
+//
+// The onlyLastTokenLogits flag is true during prompt prefill (allowing the target model to skip
+// projecting earlier prompt tokens through lm_head while still returning full-sequence hiddenStates)
+// and false during multi-token speculative verification (where logits for every token in the
+// candidate block are required).
+type KVCacheHiddenModelFn func(
+	scope *model.Scope,
+	newTokens *Node,
+	position *Node,
+	cache kvcache.KVCacheNodes,
+	onlyLastTokenLogits bool,
+) (logits *Node, hiddenStates *Node, updatedCache kvcache.KVCacheNodes)
+
 // Generator configures and executes autoregressive text generation.
-// Supports multiple sampling strategies (greedy, temperature, top-k, nucleus, beam search)
+// Supports multiple sampling strategies (greedy, temperature, top-k, nucleus, beam search),
+// optional speculative (draft) decoding via [Generator.WithDrafter],
 // and incremental models, usually using some form of cache (e.g.: a "KV-cache").
 type Generator struct {
 	// Model functions (exactly one should be set)
-	naiveModelFn NaiveModelFn   // Standard model for non-cached generation
-	cacheModelFn KVCacheModelFn // Incremental model for KV-cached generation
+	naiveModelFn       NaiveModelFn         // Standard model for non-cached generation
+	cacheModelFn       KVCacheModelFn       // Incremental model for KV-cached generation
+	cacheHiddenModelFn KVCacheHiddenModelFn // Incremental model returning KV cache + captured target hidden states
 
 	KVCache    *kvcache.KVCache
 	numKVHeads int
 	headDim    int
 	dtype      dtypes.DType
+
+	// Speculative (draft) decoding configuration and last-run telemetry.
+	Drafter        draft.Drafter
+	draftSeed      uint64
+	draftSeedSet   bool
+	lastDraftStats draft.Stats
 
 	// Generation parameters
 	MaxLength         int
@@ -109,6 +134,11 @@ type Generator struct {
 	promptExec                *model.Exec // Cached static-shape executor for processing initial prompt in incremental generation
 	promptExecDynamic         *model.Exec // Cached dynamic-seq_len executor for processing initial prompt without per-length recompilation
 	genExec                   *model.Exec // Cached executor for each position in incremental generation
+	draftPromptExec           *model.Exec // Cached static-shape prefill executor for speculative decoding
+	draftPromptExecDynamic    *model.Exec // Cached dynamic-seq_len prefill executor for speculative decoding
+	draftPromptHasHidden      bool        // Whether draftPromptExec outputs captured hidden states at index 1
+	draftVerifyExec           *model.Exec // Cached block verification executor for speculative decoding
+	draftVerifyHasHidden      bool        // Whether draftVerifyExec outputs captured hidden states at index 1
 	naiveExec                 *model.Exec // Cached executor for non-cached full sequence generation
 	beamExec                  *model.Exec // Cached executor for non-cached beam search
 	beamKVCacheExec           *model.Exec // Cached executor for beam search with KV cache
@@ -122,11 +152,12 @@ type Generator struct {
 }
 
 // New creates a generator for autoregressive text generation.
-// Accepts either ModelFn (non-cached, full sequence) or IncrementalModelFn (KV-cached).
+// Accepts [NaiveModelFn] (non-cached, full sequence), [KVCacheModelFn] (KV-cached), or
+// [KVCacheHiddenModelFn] (KV-cached with captured target hidden states for draft decoding).
 // The generator automatically detects which type is provided and configures itself accordingly.
 //
 // Parameters:
-//   - modelFn: Either ModelFn for full-sequence processing or IncrementalModelFn for cached generation
+//   - modelFn: Model function to wrap for generation
 //
 // Returns:
 //   - Generator with default generation parameters (greedy sampling, maxLength=100)
@@ -137,7 +168,7 @@ type Generator struct {
 //		WithStrategy(sample.StrategyTemperature).WithTemperature(0.8)
 //	output, err := generator.Decode(prompt)
 func New[M interface {
-	NaiveModelFn | KVCacheModelFn
+	NaiveModelFn | KVCacheModelFn | KVCacheHiddenModelFn
 }](modelFn M) *Generator {
 	var generator *Generator
 	switch typedModelFn := any(modelFn).(type) {
@@ -149,6 +180,10 @@ func New[M interface {
 	case KVCacheModelFn:
 		generator = &Generator{
 			cacheModelFn: typedModelFn,
+		}
+	case KVCacheHiddenModelFn:
+		generator = &Generator{
+			cacheHiddenModelFn: typedModelFn,
 		}
 	}
 
@@ -181,7 +216,10 @@ func (gen *Generator) WithKVCache(kvCache *kvcache.KVCache, numKVHeads, headDim 
 }
 
 func (gen *Generator) wasUsed() bool {
-	return gen.promptExec != nil || gen.promptExecDynamic != nil || gen.genExec != nil || gen.naiveExec != nil || gen.beamExec != nil || gen.beamKVCacheExec != nil || gen.updateCurrentSeqExec != nil || gen.growCurrentSeqExec != nil || gen.growCurrentSeqDynamicExec != nil
+	return gen.promptExec != nil || gen.promptExecDynamic != nil || gen.genExec != nil ||
+		gen.draftPromptExec != nil || gen.draftPromptExecDynamic != nil || gen.draftVerifyExec != nil ||
+		gen.naiveExec != nil || gen.beamExec != nil || gen.beamKVCacheExec != nil ||
+		gen.updateCurrentSeqExec != nil || gen.growCurrentSeqExec != nil || gen.growCurrentSeqDynamicExec != nil
 }
 
 // FromScope configures the generator with hyperparameters from the model.
@@ -246,7 +284,7 @@ func (gen *Generator) getPromptExec(backend compute.Backend, scope *model.Scope,
 		cache := gen.KVCache.DeserializeNodes(cacheNodes)
 		g := tokens.Graph()
 		positionNode := Const(g, int32(0))
-		logits, updatedCache := gen.cacheModelFn(scope, tokens, positionNode, cache)
+		logits, updatedCache := gen.callCacheModel(scope, tokens, positionNode, cache, true)
 		serializedUpdatedCache, err := gen.KVCache.SerializeNodes(updatedCache)
 		if err != nil {
 			panic(err)
@@ -489,7 +527,16 @@ func (gen *Generator) WithStopTokens(tokenIds ...int) *Generator {
 
 // isCached returns true if this generator uses KV caching.
 func (gen *Generator) isCached() bool {
-	return gen.cacheModelFn != nil
+	return gen.cacheModelFn != nil || gen.cacheHiddenModelFn != nil
+}
+
+// callCacheModel invokes the configured KV-cached model function, ignoring any captured hidden states.
+func (gen *Generator) callCacheModel(scope *model.Scope, newTokens, position *Node, cache kvcache.KVCacheNodes, onlyLastTokenLogits bool) (*Node, kvcache.KVCacheNodes) {
+	if gen.cacheHiddenModelFn != nil {
+		logits, _, updatedCache := gen.cacheHiddenModelFn(scope, newTokens, position, cache, onlyLastTokenLogits)
+		return logits, updatedCache
+	}
+	return gen.cacheModelFn(scope, newTokens, position, cache)
 }
 
 // validate checks that the generator configuration is valid.
@@ -502,14 +549,35 @@ func (gen *Generator) validate() error {
 		gen.Temperature = 1.0
 	}
 	// Exactly one model function must be set
-	if gen.naiveModelFn != nil && gen.cacheModelFn != nil {
-		return errors.Errorf("cannot set both ModelFn and IncrementalModelFn")
+	setCount := 0
+	if gen.naiveModelFn != nil {
+		setCount++
 	}
-	if gen.naiveModelFn == nil && gen.cacheModelFn == nil {
-		return errors.Errorf("must set either ModelFn or IncrementalModelFn")
+	if gen.cacheModelFn != nil {
+		setCount++
 	}
-	if gen.cacheModelFn != nil && gen.KVCache == nil {
-		return errors.Errorf("must set KVCache configuration when using IncrementalModelFn")
+	if gen.cacheHiddenModelFn != nil {
+		setCount++
+	}
+	if setCount == 0 {
+		return errors.Errorf("must set either NaiveModelFn, KVCacheModelFn, or KVCacheHiddenModelFn")
+	}
+	if setCount > 1 {
+		return errors.Errorf("cannot set multiple model functions on Generator")
+	}
+	if gen.isCached() && gen.KVCache == nil {
+		return errors.Errorf("must set KVCache configuration when using a KV-cached model function")
+	}
+	if gen.Drafter != nil {
+		if !gen.isCached() {
+			return errors.Errorf("speculative draft decoding requires a KV-cached model function")
+		}
+		if gen.Strategy == sample.StrategyBeamSearch {
+			return errors.Errorf("speculative draft decoding is not supported with beam search")
+		}
+		if gen.Drafter.BlockSize() < 2 {
+			return errors.Errorf("drafter BlockSize() must be >= 2, got %d", gen.Drafter.BlockSize())
+		}
 	}
 
 	return nil
@@ -915,6 +983,9 @@ func (gen *Generator) generateSamplingWithKVCache(
 	batchSize, promptLen int,
 	callback func(token int) bool,
 ) (*tensors.Tensor, error) {
+	if gen.Drafter != nil {
+		return gen.generateSamplingWithDraft(backend, scope, prompt, batchSize, promptLen, callback)
+	}
 	// Initialize cache
 	// Pre-allocate KV cache up to MaxLength (capped at 4096 to avoid excessive upfront memory for
 	// huge context limits) so decode avoids repeated PadTensors copies and graph recompilations.
@@ -1069,7 +1140,7 @@ func (gen *Generator) generateSamplingWithKVCache(
 				cacheNodes := inputs[2:]
 				tokenReshaped := ExpandDims(token, -1)
 				cache := gen.KVCache.DeserializeNodes(cacheNodes)
-				logits, updatedCache := gen.cacheModelFn(scope, tokenReshaped, positionNode, cache)
+				logits, updatedCache := gen.callCacheModel(scope, tokenReshaped, positionNode, cache, true)
 				serializedUpdatedCache, err := gen.KVCache.SerializeNodes(updatedCache)
 				if err != nil {
 					panic(err)
@@ -1560,7 +1631,7 @@ func (gen *Generator) generateBeamSearchWithKVCache(
 
 				// Process with incremental model
 				cache := gen.KVCache.DeserializeNodes(cacheNodes)
-				logits, updatedCache := gen.cacheModelFn(scope, tokensReshaped, positionNode, cache)
+				logits, updatedCache := gen.callCacheModel(scope, tokensReshaped, positionNode, cache, true)
 				logits = Squeeze(logits, 1) // [batch_beam_size, vocab_size]
 
 				// Beam search step
