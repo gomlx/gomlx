@@ -35,7 +35,7 @@ The XLA backend only support static shapes (known in "graph building time"). Cur
     used variables as "side inputs" and changed variaables as "side outputs" of the execution.
   - `ml/layers`: standard ML layers (Dense, Convolution, MultiHeadAttention, linear attention / Gated DeltaNet in `ml/layers/attention/linear`, FNN, KAN, Norm, etc.) and post-linear lifecycle hooks (`PostLinearHook`).
   - `ml/layers/peft`: Parameter-Efficient Fine-Tuning (LoRA) implemented as a meta-layer via post-linear hooks.
-  - `ml/zoo/transformer`: configurable transformer models (incl. `ArchitectureMuseGlimmer` and `ForwardWithHiddenStates`), autoregressive & speculative text generation (`ml/zoo/transformer/generate`, `generate/sample`, `generate/draft`), and DFlash/DFlash2 block-diffusion drafters (`ml/zoo/transformer/dflash`).
+  - `ml/zoo/transformer`: configurable transformer models (incl. `ArchitectureMuseGlimmer` and `ForwardWithHiddenStates`), autoregressive & speculative text generation (`ml/zoo/transformer/generate`, `generate/sample`, `generate/draft`, incl. `WithTeacherTokens` / `VerifyTeacherForced*` teacher-forced verification), and DFlash/DFlash2 block-diffusion drafters (`ml/zoo/transformer/dflash`).
 - `support`: support libraries, including xsync, xerrors, etc.
 - `internal`: internal libraries and generators.
   - `internal/graphimpl`: core computation graph implementation (`GraphImpl`, `NodeImpl`, `FunctionImpl`, `ExecImpl`),

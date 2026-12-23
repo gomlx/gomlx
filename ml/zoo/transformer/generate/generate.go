@@ -112,6 +112,13 @@ type Generator struct {
 	draftSeedSet   bool
 	lastDraftStats draft.Stats
 
+	// Optional teacher-forcing reference tokens (side input for parity & benchmark evaluation).
+	// May be updated between Decode / GenerateStreaming calls without recompiling executors.
+	teacherTokens      []int32
+	lastTeacherPreds   []int32
+	lastTeacherMatched int
+	lastTeacherTotal   int
+
 	// Generation parameters
 	MaxLength         int
 	Strategy          sample.Strategy
@@ -496,6 +503,50 @@ func (gen *Generator) WithBeamSize(beamSize int) *Generator {
 		gen.Strategy = sample.StrategyBeamSearch
 	}
 	return gen
+}
+
+// WithTeacherTokens sets an optional side input of reference teacher-model continuation tokens
+// (excluding the prompt) for subsequent [Generator.Decode] or [Generator.GenerateStreaming] calls.
+//
+// When set (non-empty):
+//   - Under speculative decoding (with a [draft.Drafter]), each proposed draft block is verified
+//     directly against the teacher token sequence via [draft.VerifyTeacherForced], while recording
+//     exact target-model agreement against the teacher tokens at every committed position.
+//   - Under standard KV-cache decoding, each decode step feeds the teacher token into the next step
+//     while recording the target model's prediction and agreement counts.
+//
+// Unlike graph-shaping options, WithTeacherTokens may be called between Decode / GenerateStreaming
+// calls on an already-compiled Generator (pass nil or an empty slice to disable teacher forcing).
+// Teacher-forced decoding currently requires batchSize == 1.
+func (gen *Generator) WithTeacherTokens(tokens []int32) *Generator {
+	gen.mu.Lock()
+	defer gen.mu.Unlock()
+	if len(tokens) == 0 {
+		gen.teacherTokens = nil
+	} else {
+		gen.teacherTokens = slices.Clone(tokens)
+	}
+	return gen
+}
+
+// LastTeacherPredictions returns a copy of the target model's predicted token IDs at each
+// teacher-checked step from the most recent [Generator.Decode] or [Generator.GenerateStreaming]
+// call (nil if teacher forcing was not enabled).
+func (gen *Generator) LastTeacherPredictions() []int32 {
+	gen.mu.Lock()
+	defer gen.mu.Unlock()
+	if len(gen.lastTeacherPreds) == 0 {
+		return nil
+	}
+	return slices.Clone(gen.lastTeacherPreds)
+}
+
+// LastTeacherStats returns (matched, total) counts of teacher-checked steps where the target
+// model's prediction equaled the teacher token during the most recent generation call.
+func (gen *Generator) LastTeacherStats() (matched, total int) {
+	gen.mu.Lock()
+	defer gen.mu.Unlock()
+	return gen.lastTeacherMatched, gen.lastTeacherTotal
 }
 
 // WithEOS sets the end-of-sequence token ID and enables early stopping.
@@ -986,6 +1037,13 @@ func (gen *Generator) generateSamplingWithKVCache(
 	if gen.Drafter != nil {
 		return gen.generateSamplingWithDraft(backend, scope, prompt, batchSize, promptLen, callback)
 	}
+	gen.lastTeacherPreds = nil
+	gen.lastTeacherMatched = 0
+	gen.lastTeacherTotal = 0
+	useTeacher := len(gen.teacherTokens) > 0
+	if useTeacher && batchSize != 1 {
+		return nil, errors.Errorf("teacher-forced decoding currently supports batchSize=1, got %d", batchSize)
+	}
 	// Initialize cache
 	// Pre-allocate KV cache up to MaxLength (capped at 4096 to avoid excessive upfront memory for
 	// huge context limits) so decode avoids repeated PadTensors copies and graph recompilations.
@@ -1054,7 +1112,7 @@ func (gen *Generator) generateSamplingWithKVCache(
 		}
 	}()
 
-	if gen.StopOnEOS && gen.checkEOS(firstToken) {
+	if !useTeacher && gen.StopOnEOS && gen.checkEOS(firstToken) {
 		concatExec, _ := NewExec(backend, func(seq, token *Node) *Node {
 			tokenReshaped := ExpandDims(token, -1)
 			return Concatenate([]*Node{seq, tokenReshaped}, 1)
@@ -1092,13 +1150,26 @@ func (gen *Generator) generateSamplingWithKVCache(
 	if err != nil {
 		return nil, err
 	}
-	for i := range batchSize {
-		outputTokens[i] = append(outputTokens[i], firstTokenValues[i])
-	}
-
-	if callback != nil {
-		if !callback(int(firstTokenValues[0])) {
+	if useTeacher {
+		pred0 := firstTokenValues[0]
+		want0 := gen.teacherTokens[0]
+		gen.lastTeacherPreds = append(gen.lastTeacherPreds, pred0)
+		gen.lastTeacherTotal++
+		if pred0 == want0 {
+			gen.lastTeacherMatched++
+		}
+		outputTokens[0] = append(outputTokens[0], want0)
+		if callback != nil && !callback(int(want0)) {
 			return tensors.FromValue(outputTokens), nil
+		}
+	} else {
+		for i := range batchSize {
+			outputTokens[i] = append(outputTokens[i], firstTokenValues[i])
+		}
+		if callback != nil {
+			if !callback(int(firstTokenValues[0])) {
+				return tensors.FromValue(outputTokens), nil
+			}
 		}
 	}
 
@@ -1199,6 +1270,22 @@ func (gen *Generator) generateSamplingWithKVCache(
 		}
 
 		// Check for EOS and append tokens
+		genIdx := step + 1
+		if useTeacher && genIdx < len(gen.teacherTokens) {
+			pred := nextTokenValues[0]
+			want := gen.teacherTokens[genIdx]
+			gen.lastTeacherPreds = append(gen.lastTeacherPreds, pred)
+			gen.lastTeacherTotal++
+			if pred == want {
+				gen.lastTeacherMatched++
+			}
+			outputTokens[0] = append(outputTokens[0], want)
+			if callback != nil && !callback(int(want)) {
+				break
+			}
+			continue
+		}
+
 		allEOS := true
 		for i := range batchSize {
 			outputTokens[i] = append(outputTokens[i], nextTokenValues[i])

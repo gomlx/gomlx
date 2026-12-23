@@ -174,6 +174,12 @@ func (d *Drafter) getExecNoCtx(backend compute.Backend) (*model.Exec, error) {
 }
 
 // Propose implements [draft.Drafter].
+//
+// Under teacher-forced speculative decoding (configured via
+// [github.com/gomlx/gomlx/ml/zoo/transformer/generate.Generator.WithTeacherTokens]),
+// anchorToken and contextHidden come from the teacher-forced prefix while Propose remains
+// strictly blind to future teacher tokens; the returned candidate block is then verified
+// against the teacher token sequence by [draft.VerifyTeacherForced] / [draft.VerifyTeacherForcedPreds].
 func (d *Drafter) Propose(
 	backend compute.Backend,
 	anchorToken int32,

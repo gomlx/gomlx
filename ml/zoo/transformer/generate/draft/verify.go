@@ -11,19 +11,75 @@ import (
 )
 
 // VerifyResult holds the outcome of verifying a single proposed draft block against
-// the target model's logits.
+// the target model's logits (or against a teacher token sequence during teacher-forced
+// speculative decoding).
 type VerifyResult struct {
 	// AcceptedTokens contains the accepted continuation tokens AFTER the anchor token,
-	// terminated by the target model's correction or bonus token.
+	// terminated by the correction or bonus token.
 	//
-	// Length is always in [1, len(draftBlock)]:
+	// Length is always in [1, len(draftBlock)] (when len(draftBlock) >= 1):
 	//   - AcceptedTokens[:NumDraftAccepted] matches draftBlock[1 : 1+NumDraftAccepted]
 	//   - AcceptedTokens[NumDraftAccepted] is the correction token (if a draft token was rejected)
 	//     or the bonus token predicted from draftBlock[len(draftBlock)-1] (if all draft tokens matched).
+	//
+	// Under teacher-forced verification ([VerifyTeacherForced], [VerifyTeacherForcedPreds]),
+	// AcceptedTokens contains the teacher tokens to commit into the sequence/KV-cache (falling
+	// back to targetPreds at the post-teacher boundary if teacherNext is exhausted mid-block).
 	AcceptedTokens []int32
 
 	// NumDraftAccepted is the number of proposed tokens from draftBlock[1:] accepted (0..len(draftBlock)-1).
 	NumDraftAccepted int
+
+	// TargetPredictions holds the target model's greedy next-token predictions for the
+	// len(AcceptedTokens) committed positions (each conditioned strictly on the verified or
+	// teacher-forced prefix). Populated by [VerifyGreedy], [VerifyGreedyPreds],
+	// [VerifyTeacherForced], and [VerifyTeacherForcedPreds].
+	TargetPredictions []int32
+
+	// NumTeacherMatched is the number of teacher-checked positions in this block where
+	// TargetPredictions[i] == teacherNext[i].
+	NumTeacherMatched int
+
+	// NumTeacherChecked is the number of positions in this block that had a teacher token
+	// available in teacherNext (0..len(AcceptedTokens)).
+	NumTeacherChecked int
+}
+
+// VerifyGreedyPreds verifies draftBlock (length B >= 1) against precomputed greedy target
+// predictions targetPreds (length >= B, where targetPreds[i] = argmax(targetLogits[i])).
+//
+// This avoids transferring full [B, vocabSize] float32 logits to the host when ArgMax is
+// computed on-device during greedy speculative verification.
+func VerifyGreedyPreds(draftBlock []int32, targetPreds []int32) VerifyResult {
+	blockSize := len(draftBlock)
+	if blockSize == 0 || len(targetPreds) < blockSize {
+		return VerifyResult{}
+	}
+
+	accepted := make([]int32, 0, blockSize)
+	numDraftAccepted := 0
+	for i := range blockSize - 1 {
+		pred := targetPreds[i]
+		accepted = append(accepted, pred)
+		if pred == draftBlock[i+1] {
+			numDraftAccepted++
+		} else {
+			return VerifyResult{
+				AcceptedTokens:    accepted,
+				NumDraftAccepted:  numDraftAccepted,
+				TargetPredictions: accepted,
+			}
+		}
+	}
+
+	// All blockSize-1 draft tokens matched: also emit the bonus token from the last position.
+	bonus := targetPreds[blockSize-1]
+	accepted = append(accepted, bonus)
+	return VerifyResult{
+		AcceptedTokens:    accepted,
+		NumDraftAccepted:  numDraftAccepted,
+		TargetPredictions: accepted,
+	}
 }
 
 // VerifyGreedy verifies draftBlock (length B >= 1) against targetLogits (shape [B][vocabSize])
@@ -37,30 +93,123 @@ func VerifyGreedy(draftBlock []int32, targetLogits [][]float32) VerifyResult {
 	if blockSize == 0 || len(targetLogits) < blockSize {
 		return VerifyResult{}
 	}
+	preds := make([]int32, blockSize)
+	for i := range blockSize {
+		preds[i] = argmaxFloat32(targetLogits[i])
+	}
+	return VerifyGreedyPreds(draftBlock, preds)
+}
+
+// VerifyTeacherForcedPreds verifies draftBlock (length B >= 1) directly against a reference
+// teacher token sequence teacherNext while recording exact target-model agreement against
+// precomputed greedy predictions targetPreds (length >= B).
+//
+// Contract:
+//   - draftBlock[0] is the teacher-forced anchor token sitting at sequence index s.
+//   - teacherNext[i] is the expected teacher token at sequence index s + 1 + i.
+//   - targetPreds[i] is the target model's greedy prediction conditioned on draftBlock[0..i].
+//
+// For each draft position i in [0, B-1) with a teacher token want = teacherNext[i]:
+//   - targetPreds[i] is conditioned on draftBlock[0..i] == teacher[s..s+i], so comparing
+//     targetPreds[i] == want measures exact single-token teacher-forced parity.
+//   - If draftBlock[i+1] == want, the draft token is accepted (NumDraftAccepted++): the target
+//     KV cache and captured hidden states at slot s+1+i already hold the exact teacher token,
+//     even if targetPreds[i] differed from want due to a floating-point tie-break.
+//   - Otherwise (draftBlock[i+1] != want), verification stops at i and emits want as the
+//     correction/next-anchor token so the KV cache and hidden states remain exact for the
+//     teacher prefix [s..s+i].
+//
+// If all available draft tokens match teacherNext:
+//   - When len(teacherNext) >= B, position B-1 is also checked against teacherNext[B-1] and
+//     teacherNext[B-1] is emitted as the next anchor.
+//   - When len(teacherNext) < B (including len(teacherNext) == 0, e.g. checking a trailing EOS),
+//     targetPreds[len(teacherNext)] is appended as the post-teacher bonus/EOS prediction.
+//
+// In all non-empty cases, len(AcceptedTokens) == len(TargetPredictions) == 1 + NumDraftAccepted.
+func VerifyTeacherForcedPreds(draftBlock []int32, targetPreds []int32, teacherNext []int32) VerifyResult {
+	blockSize := len(draftBlock)
+	if blockSize == 0 || len(targetPreds) < blockSize {
+		return VerifyResult{}
+	}
+
+	if len(teacherNext) == 0 {
+		pred := targetPreds[0]
+		return VerifyResult{
+			AcceptedTokens:    []int32{pred},
+			NumDraftAccepted:  0,
+			TargetPredictions: []int32{pred},
+		}
+	}
 
 	accepted := make([]int32, 0, blockSize)
+	preds := make([]int32, 0, blockSize)
 	numDraftAccepted := 0
-	for i := range blockSize - 1 {
-		pred := argmaxFloat32(targetLogits[i])
-		if pred == draftBlock[i+1] {
-			accepted = append(accepted, pred)
+	numTeacherMatched := 0
+	numTeacherChecked := 0
+
+	limit := min(blockSize-1, len(teacherNext))
+	for i := range limit {
+		want := teacherNext[i]
+		pred := targetPreds[i]
+		preds = append(preds, pred)
+		numTeacherChecked++
+		if pred == want {
+			numTeacherMatched++
+		}
+		accepted = append(accepted, want)
+		if draftBlock[i+1] == want {
 			numDraftAccepted++
 		} else {
-			accepted = append(accepted, pred)
 			return VerifyResult{
-				AcceptedTokens:   accepted,
-				NumDraftAccepted: numDraftAccepted,
+				AcceptedTokens:    accepted,
+				NumDraftAccepted:  numDraftAccepted,
+				TargetPredictions: preds,
+				NumTeacherMatched: numTeacherMatched,
+				NumTeacherChecked: numTeacherChecked,
 			}
 		}
 	}
 
-	// All blockSize-1 draft tokens matched: also emit the bonus token from the last position.
-	bonus := argmaxFloat32(targetLogits[blockSize-1])
-	accepted = append(accepted, bonus)
-	return VerifyResult{
-		AcceptedTokens:   accepted,
-		NumDraftAccepted: numDraftAccepted,
+	// All checked draft positions matched teacherNext.
+	if len(teacherNext) >= blockSize {
+		want := teacherNext[blockSize-1]
+		pred := targetPreds[blockSize-1]
+		preds = append(preds, pred)
+		numTeacherChecked++
+		if pred == want {
+			numTeacherMatched++
+		}
+		accepted = append(accepted, want)
+	} else {
+		// Reached the end of teacherNext inside this block: emit the target model's
+		// post-teacher prediction (e.g., for trailing EOS verification).
+		bonusPred := targetPreds[len(teacherNext)]
+		preds = append(preds, bonusPred)
+		accepted = append(accepted, bonusPred)
 	}
+
+	return VerifyResult{
+		AcceptedTokens:    accepted,
+		NumDraftAccepted:  numDraftAccepted,
+		TargetPredictions: preds,
+		NumTeacherMatched: numTeacherMatched,
+		NumTeacherChecked: numTeacherChecked,
+	}
+}
+
+// VerifyTeacherForced verifies draftBlock (length B >= 1) against teacherNext while recording
+// target model agreement from targetLogits (shape [B][vocabSize]).
+// See [VerifyTeacherForcedPreds] for the exact verification contract.
+func VerifyTeacherForced(draftBlock []int32, targetLogits [][]float32, teacherNext []int32) VerifyResult {
+	blockSize := len(draftBlock)
+	if blockSize == 0 || len(targetLogits) < blockSize {
+		return VerifyResult{}
+	}
+	preds := make([]int32, blockSize)
+	for i := range blockSize {
+		preds[i] = argmaxFloat32(targetLogits[i])
+	}
+	return VerifyTeacherForcedPreds(draftBlock, preds, teacherNext)
 }
 
 // VerifyStochastic performs lossless speculative rejection sampling (Leviathan et al., 2023)

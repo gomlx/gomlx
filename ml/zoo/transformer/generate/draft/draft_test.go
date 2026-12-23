@@ -126,13 +126,109 @@ func TestStats(t *testing.T) {
 	var zero Stats
 	assert.Equal(t, 0.0, zero.AcceptanceRate())
 	assert.Equal(t, 0.0, zero.MeanAcceptedLength())
+	assert.Equal(t, 0.0, zero.TeacherMatchRate())
 
 	s := Stats{
-		DraftSteps:     4,
-		TokensProposed: 60, // 4 * 15
-		TokensAccepted: 18,
+		DraftSteps:           4,
+		TokensProposed:       60, // 4 * 15
+		TokensAccepted:       18,
+		TeacherTokensMatched: 15,
+		TeacherTokensTotal:   20,
 	}
 	assert.InDelta(t, 0.3, s.AcceptanceRate(), 1e-9)
 	assert.InDelta(t, 5.5, s.MeanAcceptedLength(), 1e-9)
+	assert.InDelta(t, 0.75, s.TeacherMatchRate(), 1e-9)
 	assert.False(t, math.IsNaN(s.AcceptanceRate()))
+}
+
+func TestVerifyTeacherForced(t *testing.T) {
+	makeLogits := func(peaks ...int) [][]float32 {
+		out := make([][]float32, len(peaks))
+		for i, pk := range peaks {
+			row := make([]float32, 64)
+			row[pk] = 10.0
+			out[i] = row
+		}
+		return out
+	}
+
+	t.Run("DraftMatchesTeacherDespiteTargetDisagreement", func(t *testing.T) {
+		// Target predicts [10, 99, 30, 40], while teacher wants [10, 20, 30, 40].
+		// Draft correctly predicts all teacher tokens [10, 20, 30].
+		// Even though target disagreed at index 1 (99 != 20), draftBlock[2]==20 matches teacher,
+		// so all 3 draft tokens are accepted and NumTeacherMatched is 3/4.
+		draftBlock := []int32{5, 10, 20, 30}
+		targetPreds := []int32{10, 99, 30, 40}
+		teacherNext := []int32{10, 20, 30, 40, 50}
+
+		res := VerifyTeacherForcedPreds(draftBlock, targetPreds, teacherNext)
+		assert.Equal(t, 3, res.NumDraftAccepted)
+		assert.Equal(t, []int32{10, 20, 30, 40}, res.AcceptedTokens)
+		assert.Equal(t, []int32{10, 99, 30, 40}, res.TargetPredictions)
+		assert.Equal(t, 3, res.NumTeacherMatched)
+		assert.Equal(t, 4, res.NumTeacherChecked)
+
+		// Logits wrapper must produce identical result.
+		resLogits := VerifyTeacherForced(draftBlock, makeLogits(10, 49, 30, 40), teacherNext)
+		assert.Equal(t, 3, resLogits.NumDraftAccepted)
+		assert.Equal(t, []int32{10, 20, 30, 40}, resLogits.AcceptedTokens)
+		assert.Equal(t, []int32{10, 49, 30, 40}, resLogits.TargetPredictions)
+		assert.Equal(t, 3, resLogits.NumTeacherMatched)
+		assert.Equal(t, 4, resLogits.NumTeacherChecked)
+	})
+
+	t.Run("DraftMatchesTargetButMissesTeacher", func(t *testing.T) {
+		// Target & draft both guess 11 at pos 0, but teacher wants 10.
+		// Must reject draft[1] and emit teacher's 10 as correction/next-anchor.
+		draftBlock := []int32{5, 11, 20, 30}
+		targetPreds := []int32{11, 20, 30, 40}
+		teacherNext := []int32{10, 20, 30, 40}
+
+		res := VerifyTeacherForcedPreds(draftBlock, targetPreds, teacherNext)
+		assert.Equal(t, 0, res.NumDraftAccepted)
+		assert.Equal(t, []int32{10}, res.AcceptedTokens)
+		assert.Equal(t, []int32{11}, res.TargetPredictions)
+		assert.Equal(t, 0, res.NumTeacherMatched)
+		assert.Equal(t, 1, res.NumTeacherChecked)
+	})
+
+	t.Run("PartialMatchThenTeacherCorrection", func(t *testing.T) {
+		draftBlock := []int32{5, 10, 20, 99}
+		targetPreds := []int32{10, 20, 30, 40}
+		teacherNext := []int32{10, 20, 35, 40}
+
+		res := VerifyTeacherForcedPreds(draftBlock, targetPreds, teacherNext)
+		assert.Equal(t, 2, res.NumDraftAccepted)
+		assert.Equal(t, []int32{10, 20, 35}, res.AcceptedTokens)
+		assert.Equal(t, []int32{10, 20, 30}, res.TargetPredictions)
+		assert.Equal(t, 2, res.NumTeacherMatched)
+		assert.Equal(t, 3, res.NumTeacherChecked)
+	})
+
+	t.Run("TeacherEndsMidBlockAppendsPostTeacherBonus", func(t *testing.T) {
+		// Only 2 teacher tokens remain [10, 20], and draft matches both!
+		// Post-teacher target prediction targetPreds[2]=63 (e.g. EOS) is appended.
+		draftBlock := []int32{5, 10, 20, 30}
+		targetPreds := []int32{10, 20, 63, 40}
+		teacherNext := []int32{10, 20}
+
+		res := VerifyTeacherForcedPreds(draftBlock, targetPreds, teacherNext)
+		assert.Equal(t, 2, res.NumDraftAccepted)
+		assert.Equal(t, []int32{10, 20, 63}, res.AcceptedTokens)
+		assert.Equal(t, []int32{10, 20, 63}, res.TargetPredictions)
+		assert.Equal(t, 2, res.NumTeacherMatched)
+		assert.Equal(t, 2, res.NumTeacherChecked)
+	})
+
+	t.Run("EmptyTeacherNextChecksTrailingBonusOnly", func(t *testing.T) {
+		draftBlock := []int32{5, 10, 20, 30}
+		targetPreds := []int32{63, 20, 30, 40}
+
+		res := VerifyTeacherForcedPreds(draftBlock, targetPreds, nil)
+		assert.Equal(t, 0, res.NumDraftAccepted)
+		assert.Equal(t, []int32{63}, res.AcceptedTokens)
+		assert.Equal(t, []int32{63}, res.TargetPredictions)
+		assert.Equal(t, 0, res.NumTeacherMatched)
+		assert.Equal(t, 0, res.NumTeacherChecked)
+	})
 }

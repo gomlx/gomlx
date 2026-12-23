@@ -221,6 +221,54 @@ func TestGeneratorDraftDecoding_GreedyExactParity(t *testing.T) {
 // next-token logit strictly from the accumulated causal prefix in the KV cache (the sum of all
 // cached K entries at positions [0..p] modulo vocabSize). Any missing, overwritten, or stale
 // KV-cache entry immediately alters subsequent predictions.
+// buildKVCacheDependentTarget writes each token's value into the KV cache, then reads back
+// the entire causal KV prefix [0..pos+i] using kv.BuildAttentionMask and predicts
+// next_token(p) = (1 + sum_{j=0..p} K[j]) % vocabSize.
+func buildKVCacheDependentTarget(kv *kvcache.KVCache, vocabSize, hiddenDim int) (generate.KVCacheHiddenModelFn, *int) {
+	graphBuildCount := 0
+	fn := func(
+		scope *model.Scope,
+		newTokens *Node,
+		position *Node,
+		cache kvcache.KVCacheNodes,
+		onlyLastTokenLogits bool,
+	) (*Node, *Node, kvcache.KVCacheNodes) {
+		graphBuildCount++
+		batchSpec := DimensionSpecFor(newTokens, 0)
+		seqSpec := DimensionSpecFor(newTokens, 1)
+
+		// Store token IDs (as Float32) into the KV cache at [position .. position+S-1].
+		tokF32 := ConvertDType(newTokens, dtypes.Float32)
+		kVal := DynamicBroadcastInDim(tokF32, []int{0, 1}, batchSpec, seqSpec, StaticDim(1), StaticDim(4))
+		kv.Update(scope.At("layer_0"), cache, kVal, kVal, position)
+
+		// Read back the full K cache [1, cacheCap, 1, 4] and take channel 0 -> [1, cacheCap].
+		fullK, _ := kv.Get(cache, "/layer_0")
+		kScalar := Squeeze(Slice(fullK, AxisRange(), AxisRange(), AxisElem(0), AxisElem(0)), 2, 3) // [1, cacheCap]
+
+		// Apply the exact causal attention mask [1, S, cacheCap] so query i sums K[0..pos+i].
+		causalMask := kv.BuildAttentionMask(scope.At("layer_0"), cache, kVal, position, true, 0) // [1, S, cacheCap]
+		maskF32 := ConvertDType(causalMask, dtypes.Float32)
+		kExpanded := ExpandDims(kScalar, 1)                  // [1, 1, cacheCap]
+		prefixSum := ReduceSum(Mul(kExpanded, maskF32), -1) // [1, S]
+
+		if onlyLastTokenLogits {
+			if newTokens.Shape().Dimensions[1] != 1 {
+				seqLen := DimensionSize(newTokens, 1)
+				lastIdx := SubScalar(seqLen, 1)
+				flat := DynamicReshape(prefixSum, seqSpec)
+				prefixSum = ExpandAxes(Gather(flat, lastIdx), 0, 1)
+			}
+		}
+
+		nextTok := ModScalar(AddScalar(ConvertDType(Round(prefixSum), dtypes.Int32), 1), vocabSize)
+		logits := MulScalar(OneHot(nextTok, vocabSize, dtypes.Float32), 10.0)
+		hidden := DynamicBroadcastInDim(tokF32, []int{0, 1}, batchSpec, seqSpec, StaticDim(hiddenDim))
+		return logits, hidden, cache
+	}
+	return fn, &graphBuildCount
+}
+
 func TestGeneratorDraftDecoding_KVCacheUpdatedMultiTokenPerStep(t *testing.T) {
 	backend, err := gobackend.New("")
 	require.NoError(t, err)
@@ -244,58 +292,10 @@ func TestGeneratorDraftDecoding_KVCacheUpdatedMultiTokenPerStep(t *testing.T) {
 		return kv
 	}
 
-	// buildKVCacheDependentTarget writes each token's value into the KV cache, then reads back
-	// the entire causal KV prefix [0..pos+i] using kv.BuildAttentionMask and predicts
-	// next_token(p) = (1 + sum_{j=0..p} K[j]) % vocabSize.
-	buildKVCacheDependentTarget := func(kv *kvcache.KVCache) (generate.KVCacheHiddenModelFn, *int) {
-		graphBuildCount := 0
-		fn := func(
-			scope *model.Scope,
-			newTokens *Node,
-			position *Node,
-			cache kvcache.KVCacheNodes,
-			onlyLastTokenLogits bool,
-		) (*Node, *Node, kvcache.KVCacheNodes) {
-			graphBuildCount++
-			batchSpec := DimensionSpecFor(newTokens, 0)
-			seqSpec := DimensionSpecFor(newTokens, 1)
-
-			// Store token IDs (as Float32) into the KV cache at [position .. position+S-1].
-			tokF32 := ConvertDType(newTokens, dtypes.Float32)
-			kVal := DynamicBroadcastInDim(tokF32, []int{0, 1}, batchSpec, seqSpec, StaticDim(1), StaticDim(4))
-			kv.Update(scope.At("layer_0"), cache, kVal, kVal, position)
-
-			// Read back the full K cache [1, cacheCap, 1, 4] and take channel 0 -> [1, cacheCap].
-			fullK, _ := kv.Get(cache, "/layer_0")
-			kScalar := Squeeze(Slice(fullK, AxisRange(), AxisRange(), AxisElem(0), AxisElem(0)), 2, 3) // [1, cacheCap]
-
-			// Apply the exact causal attention mask [1, S, cacheCap] so query i sums K[0..pos+i].
-			causalMask := kv.BuildAttentionMask(scope.At("layer_0"), cache, kVal, position, true, 0) // [1, S, cacheCap]
-			maskF32 := ConvertDType(causalMask, dtypes.Float32)
-			kExpanded := ExpandDims(kScalar, 1) // [1, 1, cacheCap]
-			prefixSum := ReduceSum(Mul(kExpanded, maskF32), -1) // [1, S]
-
-			if onlyLastTokenLogits {
-				if newTokens.Shape().Dimensions[1] != 1 {
-					seqLen := DimensionSize(newTokens, 1)
-					lastIdx := SubScalar(seqLen, 1)
-					flat := DynamicReshape(prefixSum, seqSpec)
-					prefixSum = ExpandAxes(Gather(flat, lastIdx), 0, 1)
-				}
-			}
-
-			nextTok := ModScalar(AddScalar(ConvertDType(Round(prefixSum), dtypes.Int32), 1), vocabSize)
-			logits := MulScalar(OneHot(nextTok, vocabSize, dtypes.Float32), 10.0)
-			hidden := DynamicBroadcastInDim(tokF32, []int{0, 1}, batchSpec, seqSpec, StaticDim(hiddenDim))
-			return logits, hidden, cache
-		}
-		return fn, &graphBuildCount
-	}
-
 	// 1. Reference standard 1-token autoregressive decode (1 entry written to KV cache per step).
 	storeBase := model.NewStore()
 	kvBase := makeGlobalKV()
-	baseFn, _ := buildKVCacheDependentTarget(kvBase)
+	baseFn, _ := buildKVCacheDependentTarget(kvBase, vocabSize, hiddenDim)
 	baseGen := generate.New(baseFn).
 		WithKVCache(kvBase, 1, 4, dtypes.Float32).
 		WithMaxLength(maxLength).
@@ -318,7 +318,7 @@ func TestGeneratorDraftDecoding_KVCacheUpdatedMultiTokenPerStep(t *testing.T) {
 	t.Run("OracleDrafter_Commits4KVEntriesPerStep", func(t *testing.T) {
 		store := model.NewStore()
 		kv := makeGlobalKV()
-		specFn, _ := buildKVCacheDependentTarget(kv)
+		specFn, _ := buildKVCacheDependentTarget(kv, vocabSize, hiddenDim)
 		drafter := &mockDrafter{
 			blockSize: 4,
 			proposeFn: func(anchor int32, pos int, _ *tensors.Tensor) []int32 {
@@ -358,7 +358,7 @@ func TestGeneratorDraftDecoding_KVCacheUpdatedMultiTokenPerStep(t *testing.T) {
 	t.Run("PartialDrafter_Commits3KVEntriesAndOverwritesRejected", func(t *testing.T) {
 		store := model.NewStore()
 		kv := makeGlobalKV()
-		specFn, _ := buildKVCacheDependentTarget(kv)
+		specFn, _ := buildKVCacheDependentTarget(kv, vocabSize, hiddenDim)
 		drafter := &mockDrafter{
 			blockSize: 4,
 			proposeFn: func(anchor int32, pos int, _ *tensors.Tensor) []int32 {
@@ -388,5 +388,148 @@ func TestGeneratorDraftDecoding_KVCacheUpdatedMultiTokenPerStep(t *testing.T) {
 		// Position advances by +3 per step: 3 -> 6 -> 9 -> 12.
 		assert.Equal(t, []int{3, 6, 9, 12}, drafter.capturedPositions)
 		assert.Equal(t, []int{3, 3, 3, 3}, drafter.capturedLens)
+	})
+}
+
+func TestGeneratorWithTeacherTokens(t *testing.T) {
+	backend, err := gobackend.New("")
+	require.NoError(t, err)
+
+	prompt := [][]int32{{1, 2, 3}}
+	const promptLen = 3
+	// Teacher sequence deliberately differs from the target model's cumulative-sum predictions
+	// (target predicts tok[3]=7, then differs whenever teacher diverges).
+	teacherTokens := []int32{7, 2, 5, 1, 9, 4, 3, 8, 6, 2, 1, 4}
+	maxLength := promptLen + len(teacherTokens)
+
+	makeGlobalKV := func() *kvcache.KVCache {
+		kv := kvcache.NewKVCache().WithLayout(attention.LayoutBSHD)
+		kv.OrderedScopes = []string{"/layer_0"}
+		kv.LayerTypes = map[string]attention.LayerType{"/layer_0": attention.GlobalLayer}
+		return kv
+	}
+
+	// 1. Reference single-token teacher-forced decoding (no drafter).
+	const vocabSize = 32
+	const hiddenDim = 4
+	refStore := model.NewStore()
+	refKV := makeGlobalKV()
+	refFn, _ := buildKVCacheDependentTarget(refKV, vocabSize, hiddenDim)
+	refGen := generate.New(refFn).
+		WithKVCache(refKV, 1, 4, dtypes.Float32).
+		WithMaxLength(maxLength).
+		WithStrategy(sample.StrategyGreedy).
+		WithTeacherTokens(teacherTokens)
+
+	refOut, err := refGen.Decode(backend, refStore.RootScope(), prompt)
+	require.NoError(t, err)
+	defer refOut.FinalizeAll()
+
+	wantSeq := append([]int32{1, 2, 3}, teacherTokens...)
+	assert.Equal(t, wantSeq, refOut.Value().([][]int32)[0])
+	wantTargetPreds := refGen.LastTeacherPredictions()
+	wantMatched, wantTotal := refGen.LastTeacherStats()
+	require.Len(t, wantTargetPreds, len(teacherTokens))
+	require.Equal(t, len(teacherTokens), wantTotal)
+	// First token matches (sum(1,2,3)+1=7 == teacher[0]), later ones diverge.
+	assert.Equal(t, int32(7), wantTargetPreds[0])
+	assert.Less(t, wantMatched, wantTotal, "teacher sequence should deliberately disagree with target on some steps")
+
+	// 2. Speculative draft decoding with teacher tokens:
+	// Drafter predicts the teacher tokens (even where target disagrees!).
+	// Must commit all 4 teacher tokens per step (only 3 verify steps total) AND produce
+	// bit-for-bit identical target predictions and match stats as single-token teacher forcing.
+	t.Run("DraftMatchesTeacherWithoutTruncation", func(t *testing.T) {
+		store := model.NewStore()
+		kv := makeGlobalKV()
+		specFn, _ := buildKVCacheDependentTarget(kv, vocabSize, hiddenDim)
+		drafter := &mockDrafter{
+			blockSize: 4,
+			proposeFn: func(anchor int32, pos int, _ *tensors.Tensor) []int32 {
+				block := []int32{anchor, 0, 0, 0}
+				for i := 1; i < 4; i++ {
+					tIdx := pos + i - promptLen
+					if tIdx >= 0 && tIdx < len(teacherTokens) {
+						block[i] = teacherTokens[tIdx]
+					}
+				}
+				return block
+			},
+		}
+		gen := generate.New(specFn).
+			WithKVCache(kv, 1, 4, dtypes.Float32).
+			WithMaxLength(maxLength).
+			WithStrategy(sample.StrategyGreedy).
+			WithDrafter(drafter).
+			WithTeacherTokens(teacherTokens)
+
+		gotOut, err := gen.Decode(backend, store.RootScope(), prompt)
+		require.NoError(t, err)
+		defer gotOut.FinalizeAll()
+
+		assert.Equal(t, wantSeq, gotOut.Value().([][]int32)[0])
+		assert.Equal(t, wantTargetPreds, gen.LastTeacherPredictions())
+		gotMatched, gotTotal := gen.LastTeacherStats()
+		assert.Equal(t, wantMatched, gotMatched)
+		assert.Equal(t, wantTotal, gotTotal)
+
+		stats := gen.LastDraftStats()
+		assert.Equal(t, 3, stats.DraftSteps, "12 teacher tokens (1 prefill + 11 verify) at block=4 should take 3 steps without target-mismatch truncation")
+		assert.Equal(t, wantMatched, stats.TeacherTokensMatched)
+		assert.Equal(t, wantTotal, stats.TeacherTokensTotal)
+		assert.Equal(t, []int{3, 3, 3}, stats.AcceptedPerPos)
+
+		// Reusing the same compiled Generator with a new teacher sequence and then clearing it must succeed.
+		teacher2 := []int32{7, 14, 28, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+		out2, err := gen.WithTeacherTokens(teacher2).Decode(backend, store.RootScope(), prompt)
+		require.NoError(t, err)
+		defer out2.FinalizeAll()
+		assert.Equal(t, append([]int32{1, 2, 3}, teacher2...), out2.Value().([][]int32)[0])
+
+		// Clearing teacher tokens restores free-running greedy decoding.
+		outFree, err := gen.WithTeacherTokens(nil).Decode(backend, store.RootScope(), prompt)
+		require.NoError(t, err)
+		defer outFree.FinalizeAll()
+		assert.Nil(t, gen.LastTeacherPredictions())
+		freeMatched, freeTotal := gen.LastTeacherStats()
+		assert.Equal(t, 0, freeMatched)
+		assert.Equal(t, 0, freeTotal)
+	})
+
+	// 3. Partial drafter gets 1 teacher token right and guesses wrong on position 2:
+	// KV cache must stay exact for teacher prefix and target predictions must match single-token reference.
+	t.Run("PartialDraftWithTeacherCorrection", func(t *testing.T) {
+		store := model.NewStore()
+		kv := makeGlobalKV()
+		specFn, _ := buildKVCacheDependentTarget(kv, vocabSize, hiddenDim)
+		drafter := &mockDrafter{
+			blockSize: 4,
+			proposeFn: func(anchor int32, pos int, _ *tensors.Tensor) []int32 {
+				block := []int32{anchor, 0, 31, 31} // slot 2 intentionally wrong
+				tIdx := pos + 1 - promptLen
+				if tIdx >= 0 && tIdx < len(teacherTokens) {
+					block[1] = teacherTokens[tIdx]
+				}
+				return block
+			},
+		}
+		gen := generate.New(specFn).
+			WithKVCache(kv, 1, 4, dtypes.Float32).
+			WithMaxLength(maxLength).
+			WithStrategy(sample.StrategyGreedy).
+			WithDrafter(drafter).
+			WithTeacherTokens(teacherTokens)
+
+		gotOut, err := gen.Decode(backend, store.RootScope(), prompt)
+		require.NoError(t, err)
+		defer gotOut.FinalizeAll()
+
+		assert.Equal(t, wantSeq, gotOut.Value().([][]int32)[0])
+		assert.Equal(t, wantTargetPreds, gen.LastTeacherPredictions())
+		gotMatched, gotTotal := gen.LastTeacherStats()
+		assert.Equal(t, wantMatched, gotMatched)
+		assert.Equal(t, wantTotal, gotTotal)
+		stats := gen.LastDraftStats()
+		assert.Equal(t, 6, stats.DraftSteps) // 11 remaining tokens at 2 committed/step = 6 steps
 	})
 }

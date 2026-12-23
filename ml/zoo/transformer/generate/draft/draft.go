@@ -70,12 +70,22 @@ type Stats struct {
 	// TokensProposed is the total number of speculated tokens proposed (excluding anchor tokens).
 	TokensProposed int
 	// TokensAccepted is the total number of speculated tokens accepted by the target model
-	// (excluding the mandatory correction/bonus token emitted at every verification step).
+	// (or by the teacher sequence during teacher-forced speculative verification),
+	// excluding the mandatory correction/bonus token emitted at every verification step.
 	TokensAccepted int
+	// AcceptedPerPos records how many times draft position i (0-based, length BlockSize()-1)
+	// was accepted across all steps in the most recent generation call.
+	AcceptedPerPos []int
+	// TeacherTokensMatched is the number of teacher-forced positions where the target model's
+	// greedy prediction matched the teacher token (0 when teacher forcing is disabled).
+	TeacherTokensMatched int
+	// TeacherTokensTotal is the total number of teacher-forced positions checked against
+	// the teacher token sequence (0 when teacher forcing is disabled).
+	TeacherTokensTotal int
 }
 
-// AcceptanceRate returns the fraction of proposed draft tokens accepted by the target model
-// (in [0, 1]), or 0 if no draft tokens were proposed.
+// AcceptanceRate returns the fraction of proposed draft tokens accepted (in [0, 1]),
+// or 0 if no draft tokens were proposed.
 func (s Stats) AcceptanceRate() float64 {
 	if s.TokensProposed <= 0 {
 		return 0
@@ -90,4 +100,13 @@ func (s Stats) MeanAcceptedLength() float64 {
 		return 0
 	}
 	return float64(s.TokensAccepted+s.DraftSteps) / float64(s.DraftSteps)
+}
+
+// TeacherMatchRate returns the fraction of teacher-checked positions where the target model's
+// prediction matched the teacher token (in [0, 1]), or 0 if teacher forcing was not used.
+func (s Stats) TeacherMatchRate() float64 {
+	if s.TeacherTokensTotal <= 0 {
+		return 0
+	}
+	return float64(s.TeacherTokensMatched) / float64(s.TeacherTokensTotal)
 }

@@ -63,7 +63,11 @@ func (gen *Generator) WithDraftSeed(seed uint64) *Generator {
 func (gen *Generator) LastDraftStats() draft.Stats {
 	gen.mu.Lock()
 	defer gen.mu.Unlock()
-	return gen.lastDraftStats
+	stats := gen.lastDraftStats
+	if len(stats.AcceptedPerPos) > 0 {
+		stats.AcceptedPerPos = slices.Clone(stats.AcceptedPerPos)
+	}
+	return stats
 }
 
 func (gen *Generator) getDraftPromptExec(backend compute.Backend, scope *model.Scope, useDynamic bool) (*model.Exec, error) {
@@ -209,7 +213,13 @@ func (gen *Generator) generateSamplingWithDraft(
 	}
 
 	blockSize := gen.Drafter.BlockSize()
-	gen.lastDraftStats = draft.Stats{}
+	gen.lastDraftStats = draft.Stats{
+		AcceptedPerPos: make([]int, max(0, blockSize-1)),
+	}
+	gen.lastTeacherPreds = nil
+	gen.lastTeacherMatched = 0
+	gen.lastTeacherTotal = 0
+	useTeacher := len(gen.teacherTokens) > 0
 	gen.Drafter.Reset()
 
 	// Pre-allocate KV cache up to MaxLength (capped at 4096) with at least promptLen+blockSize slots.
@@ -287,14 +297,27 @@ func (gen *Generator) generateSamplingWithDraft(
 	outputTokens := make([][]int32, 1)
 	outputTokens[0] = make([]int32, 0, gen.MaxLength)
 	outputTokens[0] = append(outputTokens[0], promptValues[0]...)
-	outputTokens[0] = append(outputTokens[0], firstTokenValues[0])
+
+	firstEmit := firstTokenValues[0]
+	if useTeacher {
+		want0 := gen.teacherTokens[0]
+		gen.lastTeacherPreds = append(gen.lastTeacherPreds, firstTokenValues[0])
+		gen.lastTeacherTotal++
+		if firstTokenValues[0] == want0 {
+			gen.lastTeacherMatched++
+		}
+		gen.lastDraftStats.TeacherTokensMatched = gen.lastTeacherMatched
+		gen.lastDraftStats.TeacherTokensTotal = gen.lastTeacherTotal
+		firstEmit = want0
+	}
+	outputTokens[0] = append(outputTokens[0], firstEmit)
 
 	if callback != nil {
-		if !callback(int(firstTokenValues[0])) {
+		if !callback(int(firstEmit)) {
 			return tensors.FromValue(outputTokens), nil
 		}
 	}
-	if (gen.StopOnEOS && gen.isEOSToken(int(firstTokenValues[0]))) || len(outputTokens[0]) >= gen.MaxLength {
+	if (!useTeacher && gen.StopOnEOS && gen.isEOSToken(int(firstEmit))) || len(outputTokens[0]) >= gen.MaxLength {
 		return tensors.FromValue(outputTokens), nil
 	}
 
@@ -310,7 +333,7 @@ func (gen *Generator) generateSamplingWithDraft(
 		rng = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	}
 
-	anchorToken := firstTokenValues[0]
+	anchorToken := firstEmit
 	anchorPos := promptLen
 	seqAxis := 2
 	if gen.KVCache.Layout == attention.LayoutBSHD {
@@ -421,9 +444,13 @@ func (gen *Generator) generateSamplingWithDraft(
 			return nil, err
 		}
 
-		// 5. Verify proposed tokens against target logits.
+		// 5. Verify proposed tokens against teacher sequence (if configured) or target logits.
+		genIdx := len(outputTokens[0]) - promptLen
+		inTeacher := useTeacher && genIdx < len(gen.teacherTokens)
 		var verifyRes draft.VerifyResult
-		if gen.Strategy == sample.StrategyGreedy {
+		if inTeacher {
+			verifyRes = draft.VerifyTeacherForced(candidateBlock, logits2D, gen.teacherTokens[genIdx:])
+		} else if gen.Strategy == sample.StrategyGreedy {
 			verifyRes = draft.VerifyGreedy(candidateBlock, logits2D)
 		} else {
 			verifyRes = draft.VerifyStochastic(
@@ -435,6 +462,9 @@ func (gen *Generator) generateSamplingWithDraft(
 		gen.lastDraftStats.DraftSteps++
 		gen.lastDraftStats.TokensProposed += blockSize - 1
 		gen.lastDraftStats.TokensAccepted += verifyRes.NumDraftAccepted
+		for i := 0; i < verifyRes.NumDraftAccepted && i < len(gen.lastDraftStats.AcceptedPerPos); i++ {
+			gen.lastDraftStats.AcceptedPerPos[i]++
+		}
 
 		// Number of tokens from candidateBlock now committed in target KV cache:
 		// candidateBlock[0] (anchor) + candidateBlock[1..NumDraftAccepted].
@@ -456,17 +486,28 @@ func (gen *Generator) generateSamplingWithDraft(
 
 		// 6. Emit accepted tokens (up to MaxLength or EOS/callback stop).
 		stopped := false
-		for _, tok := range verifyRes.AcceptedTokens {
+		for k, tok := range verifyRes.AcceptedTokens {
 			if len(outputTokens[0]) >= gen.MaxLength {
 				stopped = true
 				break
+			}
+			isTeacherPos := inTeacher && k < verifyRes.NumTeacherChecked
+			if isTeacherPos {
+				pred := verifyRes.TargetPredictions[k]
+				gen.lastTeacherPreds = append(gen.lastTeacherPreds, pred)
+				gen.lastTeacherTotal++
+				if pred == tok {
+					gen.lastTeacherMatched++
+				}
+				gen.lastDraftStats.TeacherTokensMatched = gen.lastTeacherMatched
+				gen.lastDraftStats.TeacherTokensTotal = gen.lastTeacherTotal
 			}
 			outputTokens[0] = append(outputTokens[0], tok)
 			if callback != nil && !callback(int(tok)) {
 				stopped = true
 				break
 			}
-			if gen.StopOnEOS && gen.isEOSToken(int(tok)) {
+			if gen.StopOnEOS && !isTeacherPos && gen.isEOSToken(int(tok)) {
 				stopped = true
 				break
 			}
