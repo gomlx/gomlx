@@ -334,12 +334,17 @@ func (m *Model) PopulateKVCacheConfigs() {
 		m.KVCache.LayerTypes = layerTypes
 	}
 	if m.SlidingWindow > 0 {
+		// Reserve SlidingWindow + BlockSize slots for the persistent target-context ring buffer
+		// (providing BlockSize headroom so unsliced [1, BlockSize, D] verify hidden writes never
+		// overwrite live sliding-window tokens) plus BlockSize tail slots for the ephemeral draft
+		// block KVs written in-place via DynamicUpdateSlice (avoiding full-cache Concatenate copies).
+		totalCap := m.SlidingWindow + 2*m.BlockSize
 		if int(attention.LocalLayer) < len(m.KVCache.MaxSeqLenPerLayerType) {
-			m.KVCache.MaxSeqLenPerLayerType[int(attention.LocalLayer)] = m.SlidingWindow
+			m.KVCache.MaxSeqLenPerLayerType[int(attention.LocalLayer)] = totalCap
 		}
 		if int(attention.LocalLayer) < len(m.KVCache.MinSeqLenPerLayerType) &&
-			m.KVCache.MinSeqLenPerLayerType[int(attention.LocalLayer)] > m.SlidingWindow {
-			m.KVCache.MinSeqLenPerLayerType[int(attention.LocalLayer)] = m.SlidingWindow
+			m.KVCache.MinSeqLenPerLayerType[int(attention.LocalLayer)] > totalCap {
+			m.KVCache.MinSeqLenPerLayerType[int(attention.LocalLayer)] = totalCap
 		}
 	}
 }
@@ -682,19 +687,49 @@ func (m *Model) forwardAttention(
 
 	var fullK, fullV, attnMask *Node
 	if draftCache != nil {
+		path := selfAttnScope.Scope()
+		kKey := path + kvcache.KeySuffix
+		vKey := path + kvcache.ValueSuffix
+		isBSHD := m.KVCache.Layout == attention.LayoutBSHD
+		seqAxis := 2
+		if isBSHD {
+			seqAxis = 1
+		}
+		totalCap := draftCache[kKey].Shape().Dimensions[seqAxis]
+		ctxCap := totalCap - m.BlockSize
+		if ctxCap <= 0 {
+			exceptions.Panicf("dflash.Model: draft KV cache seq len %d must exceed BlockSize=%d (reserve BlockSize tail slots for ephemeral block KVs)",
+				totalCap, m.BlockSize)
+		}
 		if ctxK != nil {
-			m.updateDraftKVCache(selfAttnScope, draftCache, ctxK, ctxV, contextPosition, m.useWrappingScatter)
+			m.updateDraftKVCache(selfAttnScope, draftCache, ctxK, ctxV, contextPosition, ctxCap, m.useWrappingScatter)
 		}
-		cachedK, cachedV := m.KVCache.Get(draftCache, selfAttnScope.Scope())
-		if m.KVCache.Layout != attention.LayoutBSHD {
-			cachedK = TransposeAllDims(cachedK, 0, 2, 1, 3)
-			cachedV = TransposeAllDims(cachedV, 0, 2, 1, 3)
+		// Write ephemeral block KVs into the reserved tail [ctxCap .. ctxCap+BlockSize) of the
+		// donated KV cache tensor in-place via DynamicUpdateSlice, eliminating the O(cacheLen)
+		// Concatenate copy on every draft step. Storing the updated tensor back in draftCache keeps
+		// a linear single-consumer chain so the backend mutates the donated buffer in-place; the
+		// tail slots are never attended to as context and are overwritten on the next draft step.
+		g := x.Graph()
+		zeroIdx := Const(g, int32(0))
+		tailIdx := Const(g, int32(ctxCap))
+		if isBSHD {
+			idx := []*Node{zeroIdx, tailIdx, zeroIdx, zeroIdx}
+			fullK = DynamicUpdateSlice(draftCache[kKey], blkK, idx)
+			fullV = DynamicUpdateSlice(draftCache[vKey], blkV, idx)
+			draftCache[kKey] = fullK
+			draftCache[vKey] = fullV
+		} else {
+			blkKBHSD := TransposeAllDims(blkK, 0, 2, 1, 3)
+			blkVBHSD := TransposeAllDims(blkV, 0, 2, 1, 3)
+			idx := []*Node{zeroIdx, zeroIdx, tailIdx, zeroIdx}
+			updK := DynamicUpdateSlice(draftCache[kKey], blkKBHSD, idx)
+			updV := DynamicUpdateSlice(draftCache[vKey], blkVBHSD, idx)
+			draftCache[kKey] = updK
+			draftCache[vKey] = updV
+			fullK = TransposeAllDims(updK, 0, 2, 1, 3)
+			fullV = TransposeAllDims(updV, 0, 2, 1, 3)
 		}
-		// Concatenate persistent cached context KVs with ephemeral block KVs:
-		// [B, cacheSeqLen + blockSize, kvHeads, headDim].
-		fullK = Concatenate([]*Node{cachedK, blkK}, 1)
-		fullV = Concatenate([]*Node{cachedV, blkV}, 1)
-		attnMask = m.buildDraftAttentionMask(cachedK, x, anchorPosition)
+		attnMask = m.buildDraftAttentionMask(ctxCap, x, anchorPosition)
 	} else if ctxK != nil {
 		// Uncached mode (useful for unit tests): attend to [ctxK, blkK] directly.
 		fullK = Concatenate([]*Node{ctxK, blkK}, 1)
@@ -723,126 +758,122 @@ func (m *Model) forwardAttention(
 	return attnBuilder.Done()
 }
 
-// updateDraftKVCache inserts newly projected target context KVs into the draft layer's persistent
-// KV cache at contextPosition.
+// updateDraftKVCache inserts newly projected target context KVs into the persistent context
+// prefix [0 .. ctxCap) of the draft layer's KV cache starting at contextPosition (never writing
+// into the reserved ephemeral block tail [ctxCap .. ctxCap+BlockSize)).
 //
-// When dynamic shapes are active (ctxK seq dim is dynamic):
-//   - If the layer is a sliding-window ring buffer and the write wraps around cacheCap, it uses
-//     a single ScatterUpdate along the sequence axis (O(1) graph ops, handles any dynamic ctx_len).
-//   - Otherwise (contiguous write starting at contextPosition % cacheCap), it uses a single
-//     DynamicUpdateSlice.
-//
-// For static shapes, it falls back to KVCache.Update.
+//   - When wrapping is true (sliding-window ring buffer crossing ctxCap), uses a single
+//     ScatterUpdate modulo ctxCap (O(1) graph ops for both dynamic and static ctx_len).
+//   - Otherwise (contiguous non-wrapping write starting at contextPosition % ctxCap), uses a
+//     single in-place DynamicUpdateSlice.
 func (m *Model) updateDraftKVCache(
 	selfAttnScope *model.Scope,
 	draftCache kvcache.KVCacheNodes,
 	ctxK, ctxV *Node,
 	contextPosition *Node,
+	ctxCap int,
 	wrapping bool,
 ) {
-	if ctxK.Shape().Dimensions[1] == shapes.DynamicDim {
-		path := selfAttnScope.Scope()
-		kKey := path + kvcache.KeySuffix
-		vKey := path + kvcache.ValueSuffix
-		prevK := draftCache[kKey]
-		prevV := draftCache[vKey]
-		g := ctxK.Graph()
-		isBSHD := m.KVCache.Layout == attention.LayoutBSHD
-		seqAxis := 2
-		if isBSHD {
-			seqAxis = 1
-		}
-		cacheCap := prevK.Shape().Dimensions[seqAxis]
-		posI32 := ConvertDType(contextPosition, dtypes.Int32)
+	path := selfAttnScope.Scope()
+	kKey := path + kvcache.KeySuffix
+	vKey := path + kvcache.ValueSuffix
+	prevK := draftCache[kKey]
+	prevV := draftCache[vKey]
+	g := ctxK.Graph()
+	isBSHD := m.KVCache.Layout == attention.LayoutBSHD
+	posI32 := ConvertDType(contextPosition, dtypes.Int32)
 
-		if wrapping && prevK.Shape().Dimensions[0] == 1 {
-			// Circular ring-buffer write via ScatterUpdate along the sequence axis (O(1) graph ops
-			// for any dynamic context length <= cacheCap).
-			seqSpec := DimensionSpecFor(ctxK, 1)
-			slots := ModScalar(Add(DynamicIota(g, dtypes.Int32, 0, seqSpec), posI32), cacheCap)
-			indices := ExpandDims(slots, -1) // [S, 1]
-			if isBSHD {
-				prevK3 := Squeeze(prevK, 0) // [cacheCap, H, D]
-				prevV3 := Squeeze(prevV, 0)
-				ctxK3 := Squeeze(ctxK, 0) // [S, H, D]
-				ctxV3 := Squeeze(ctxV, 0)
-				draftCache[kKey] = ExpandDims(ScatterUpdate(prevK3, indices, ctxK3, false, true), 0)
-				draftCache[vKey] = ExpandDims(ScatterUpdate(prevV3, indices, ctxV3, false, true), 0)
-			} else {
-				// BHSD: [1, H, cacheCap, D] -> transpose to [cacheCap, H, D] for axis-0 scatter.
-				prevK3 := Transpose(Squeeze(prevK, 0), 0, 1)
-				prevV3 := Transpose(Squeeze(prevV, 0), 0, 1)
-				ctxK3 := Squeeze(ctxK, 0) // [S, H, D] (ctxK is BSHD)
-				ctxV3 := Squeeze(ctxV, 0)
-				updK := Transpose(ScatterUpdate(prevK3, indices, ctxK3, false, true), 0, 1)
-				updV := Transpose(ScatterUpdate(prevV3, indices, ctxV3, false, true), 0, 1)
-				draftCache[kKey] = ExpandDims(updK, 0)
-				draftCache[vKey] = ExpandDims(updV, 0)
-			}
-			return
-		}
-
-		// Contiguous write fast path (non-wrapping). Take modulo cacheCap for sliding-window caches
-		// so positions >= cacheCap that don't cross the boundary still write in-place cleanly.
-		zeroIdx := Const(g, int32(0))
-		writePos := posI32
-		if m.SlidingWindow > 0 {
-			writePos = ModScalar(posI32, cacheCap)
-		}
+	if wrapping && prevK.Shape().Dimensions[0] == 1 {
+		// Circular ring-buffer write via ScatterUpdate along the sequence axis strictly within [0 .. ctxCap).
+		seqSpec := DimensionSpecFor(ctxK, 1)
+		slots := ModScalar(Add(DynamicIota(g, dtypes.Int32, 0, seqSpec), posI32), ctxCap)
+		indices := ExpandDims(slots, -1) // [S, 1]
 		if isBSHD {
-			idx := []*Node{zeroIdx, writePos, zeroIdx, zeroIdx}
-			draftCache[kKey] = DynamicUpdateSlice(prevK, ctxK, idx)
-			draftCache[vKey] = DynamicUpdateSlice(prevV, ctxV, idx)
+			prevK3 := Squeeze(prevK, 0) // [totalCap, H, D]
+			prevV3 := Squeeze(prevV, 0)
+			ctxK3 := Squeeze(ctxK, 0) // [S, H, D]
+			ctxV3 := Squeeze(ctxV, 0)
+			draftCache[kKey] = ExpandDims(ScatterUpdate(prevK3, indices, ctxK3, false, true), 0)
+			draftCache[vKey] = ExpandDims(ScatterUpdate(prevV3, indices, ctxV3, false, true), 0)
 		} else {
-			ctxKBHSD := TransposeAllDims(ctxK, 0, 2, 1, 3)
-			ctxVBHSD := TransposeAllDims(ctxV, 0, 2, 1, 3)
-			idx := []*Node{zeroIdx, zeroIdx, writePos, zeroIdx}
-			draftCache[kKey] = DynamicUpdateSlice(prevK, ctxKBHSD, idx)
-			draftCache[vKey] = DynamicUpdateSlice(prevV, ctxVBHSD, idx)
+			// BHSD: [1, H, totalCap, D] -> transpose to [totalCap, H, D] for axis-0 scatter.
+			prevK3 := Transpose(Squeeze(prevK, 0), 0, 1)
+			prevV3 := Transpose(Squeeze(prevV, 0), 0, 1)
+			ctxK3 := Squeeze(ctxK, 0) // [S, H, D] (ctxK is BSHD)
+			ctxV3 := Squeeze(ctxV, 0)
+			updK := Transpose(ScatterUpdate(prevK3, indices, ctxK3, false, true), 0, 1)
+			updV := Transpose(ScatterUpdate(prevV3, indices, ctxV3, false, true), 0, 1)
+			draftCache[kKey] = ExpandDims(updK, 0)
+			draftCache[vKey] = ExpandDims(updV, 0)
 		}
 		return
 	}
-	m.KVCache.Update(selfAttnScope, draftCache, ctxK, ctxV, contextPosition)
+
+	// Contiguous write fast path (non-wrapping). Take modulo ctxCap for sliding-window caches
+	// so positions >= ctxCap that don't cross ctxCap still write in-place cleanly.
+	zeroIdx := Const(g, int32(0))
+	writePos := posI32
+	if m.SlidingWindow > 0 {
+		writePos = ModScalar(posI32, ctxCap)
+	}
+	if isBSHD {
+		idx := []*Node{zeroIdx, writePos, zeroIdx, zeroIdx}
+		draftCache[kKey] = DynamicUpdateSlice(prevK, ctxK, idx)
+		draftCache[vKey] = DynamicUpdateSlice(prevV, ctxV, idx)
+	} else {
+		ctxKBHSD := TransposeAllDims(ctxK, 0, 2, 1, 3)
+		ctxVBHSD := TransposeAllDims(ctxV, 0, 2, 1, 3)
+		idx := []*Node{zeroIdx, zeroIdx, writePos, zeroIdx}
+		draftCache[kKey] = DynamicUpdateSlice(prevK, ctxKBHSD, idx)
+		draftCache[vKey] = DynamicUpdateSlice(prevV, ctxVBHSD, idx)
+	}
 }
 
-// buildDraftAttentionMask builds the [B, blockSize, cacheSeqLen + blockSize] boolean attention
+// buildDraftAttentionMask builds the [B, blockSize, ctxCap + blockSize] boolean attention
 // mask for DFlash / DFlash2:
-//   - Cached context prefix [0 .. cacheSeqLen): valid slots (< min(anchorPosition, cacheSeqLen))
-//     that are within SlidingWindow of each query position (when SlidingWindow > 0).
-//   - Ephemeral block suffix [cacheSeqLen .. cacheSeqLen + blockSize): all true (non-causal
+//   - Persistent context prefix [0 .. ctxCap): valid committed positions strictly < anchorPosition
+//     (and within SlidingWindow of each query position when SlidingWindow > 0). Any uncommitted
+//     trailing slots written by unsliced [1, BlockSize, D] verify hidden states at positions
+//     >= anchorPosition are masked out automatically.
+//   - Ephemeral block suffix [ctxCap .. ctxCap + blockSize): all true (non-causal
 //     bidirectional attention across all positions of the draft block).
-func (m *Model) buildDraftAttentionMask(cachedK, blockX, anchorPosition *Node) *Node {
+func (m *Model) buildDraftAttentionMask(ctxCap int, blockX, anchorPosition *Node) *Node {
 	g := blockX.Graph()
-	cacheSeqLen := cachedK.Shape().Dimensions[1]
 	batchSpec := DimensionSpecFor(blockX, 0)
 	blockSeqSpec := DimensionSpecFor(blockX, 1)
-	cacheSeqSpec := DimensionSpecFor(cachedK, 1)
+	ctxCapSpec := StaticDim(ctxCap)
 
 	anchorPosI32 := ConvertDType(anchorPosition, dtypes.Int32)
-	validCount := MinScalar(anchorPosI32, cacheSeqLen)
+	linearSlots := Iota(g, shapes.Make(dtypes.Int32, ctxCap), 0) // [ctxCap]
 
-	linearSlots := Iota(g, shapes.Make(dtypes.Int32, cacheSeqLen), 0) // [cacheSeqLen]
-	validSlots := LessThan(linearSlots, validCount)                   // [cacheSeqLen]
-	cachedMask := DynamicBroadcastInDim(validSlots, []int{2}, batchSpec, blockSeqSpec, cacheSeqSpec)
-
+	var cachedMask *Node
 	if m.SlidingWindow > 0 {
-		// Compute absolute sequence position stored in each cache slot (handles ring-buffer wrap).
-		isWrapped := GreaterThan(anchorPosI32, Const(g, int32(cacheSeqLen)))
-		lastWriteIdx := ModScalar(SubScalar(anchorPosI32, 1), cacheSeqLen)
-		lastWriteExp := BroadcastToShape(lastWriteIdx, linearSlots.Shape())
-		anchorExp := BroadcastToShape(anchorPosI32, linearSlots.Shape())
-
-		diff := Sub(lastWriteExp, linearSlots)
-		valIfBelow := Sub(SubScalar(anchorExp, 1), diff)
-		valIfAbove := Sub(SubScalar(anchorExp, 1), AddScalar(diff, cacheSeqLen))
-		wrappedPos := Where(LessOrEqual(linearSlots, lastWriteExp), valIfBelow, valIfAbove)
-		absKPos := Where(isWrapped, wrappedPos, linearSlots) // [cacheSeqLen]
+		// Unified ring-buffer mask: for each slot s in [0 .. ctxCap), compute its distance
+		// (age in [0, ctxCap-1]) behind lastValid = anchorPosition - 1 modulo ctxCap:
+		//   age(s)     = ((lastValid % ctxCap) - s + ctxCap) % ctxCap
+		//   absKPos(s) = lastValid - age(s)
+		// Committed positions [max(0, anchorPosition-SlidingWindow) .. anchorPosition-1] have
+		// absKPos >= 0 and qPos - absKPos < SlidingWindow; both unwritten slots and any unused
+		// trailing verify slots written at [anchorPosition .. anchorPosition+BlockSize-1] have
+		// either absKPos < 0 (pre-wrap) or dist >= SlidingWindow (post-wrap, since
+		// ctxCap >= SlidingWindow + BlockSize) and are strictly masked out.
+		hasContext := GreaterThan(anchorPosI32, Const(g, int32(0)))
+		lastValid := MaxScalar(SubScalar(anchorPosI32, 1), int32(0))
+		lastValidSlot := ModScalar(lastValid, ctxCap)
+		age := ModScalar(AddScalar(Sub(BroadcastToShape(lastValidSlot, linearSlots.Shape()), linearSlots), ctxCap), ctxCap)
+		absKPos := Sub(BroadcastToShape(lastValid, linearSlots.Shape()), age) // [ctxCap]
 
 		qPos := Add(DynamicIota(g, dtypes.Int32, 0, blockSeqSpec), anchorPosI32) // [blockSize]
-		dist := Sub(ExpandDims(qPos, -1), ExpandDims(absKPos, 0))                // [blockSize, cacheSeqLen]
-		withinWindow := LessThan(dist, Const(g, int32(m.SlidingWindow)))
-		withinWindow3D := DynamicBroadcastInDim(withinWindow, []int{1, 2}, batchSpec, blockSeqSpec, cacheSeqSpec)
-		cachedMask = LogicalAnd(cachedMask, withinWindow3D)
+		dist := Sub(ExpandDims(qPos, -1), ExpandDims(absKPos, 0))                // [blockSize, ctxCap]
+		validK := LogicalAnd(GreaterOrEqual(absKPos, Const(g, int32(0))), hasContext)
+		withinWindow := LogicalAnd(
+			LessThan(dist, Const(g, int32(m.SlidingWindow))),
+			ExpandDims(validK, 0),
+		)
+		cachedMask = DynamicBroadcastInDim(withinWindow, []int{1, 2}, batchSpec, blockSeqSpec, ctxCapSpec)
+	} else {
+		validSlots := LessThan(linearSlots, anchorPosI32) // [ctxCap]
+		cachedMask = DynamicBroadcastInDim(validSlots, []int{2}, batchSpec, blockSeqSpec, ctxCapSpec)
 	}
 
 	blockMask := DynamicBroadcastInDim(Const(g, true), nil, batchSpec, blockSeqSpec, blockSeqSpec)

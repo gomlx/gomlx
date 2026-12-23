@@ -540,6 +540,103 @@ func TestDrafter_LongPromptSlidingWindowWrap(t *testing.T) {
 	assert.Equal(t, int32(9), blk3[0])
 }
 
+func TestDrafter_UnslicedHiddenMatchesSlicedExact(t *testing.T) {
+	backend, err := gobackend.New("")
+	require.NoError(t, err)
+	defer backend.Finalize()
+
+	const (
+		vocabSize  = 32
+		hiddenSize = 24
+		numLayers  = 2
+		numHeads   = 4
+		numKVHeads = 2
+		headDim    = 6
+		blockSize  = 4
+	)
+	targetLayers := []int{0, 1}
+	featDim := len(targetLayers) * hiddenSize
+
+	for _, tc := range []struct {
+		name       string
+		slidingWin int
+		promptLen  int
+	}{
+		{"SlidingWindow_PreAndPostWrap", 8, 5},
+		{"SlidingWindow_LongPromptWrap", 8, 13},
+		{"GlobalCache_NoSlidingWindow", 0, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := model.NewStore()
+			store.SetParam(model.ParamInitialSeed, int64(99))
+
+			newDM := func() *Model {
+				return New(store.RootScope().In("dflash")).
+					WithVocabSize(vocabSize).
+					WithHiddenSize(hiddenSize).
+					WithIntermediateSize(48).
+					WithNumLayers(numLayers).
+					WithNumHeads(numHeads).
+					WithNumKVHeads(numKVHeads).
+					WithHeadDim(headDim).
+					WithSlidingWindow(tc.slidingWin).
+					WithRoPE(10000).
+					WithQKNorm(true).
+					WithTransposedWeights(true).
+					WithBlockSize(blockSize).
+					WithMaskTokenID(31).
+					WithTargetLayerIDs(targetLayers).
+					WithConv(2, 6).
+					WithCandidateSelector(8, 4)
+			}
+
+			drafterSliced := NewDrafter(newDM())
+			defer drafterSliced.Finalize()
+			drafterUnsliced := NewDrafter(newDM())
+			defer drafterUnsliced.Finalize()
+			assert.True(t, drafterUnsliced.AcceptsUnslicedContextHidden())
+
+			// Step 0: identical initial prompt prefill hidden states.
+			promptH := makeHiddenTensor(1, tc.promptLen, featDim, 0.05)
+			defer promptH.FinalizeAll()
+			wantBlk0, _, err := drafterSliced.Propose(backend, 3, tc.promptLen, promptH)
+			require.NoError(t, err)
+			gotBlk0, _, err := drafterUnsliced.Propose(backend, 3, tc.promptLen, promptH)
+			require.NoError(t, err)
+			assert.Equal(t, wantBlk0, gotBlk0)
+
+			// Subsequent steps with varying numCommitted < blockSize (crossing ring-buffer wrap multiple times).
+			// Unsliced input places adversarial large values (+1e4) in all uncommitted rows [numCommitted..blockSize).
+			pos := tc.promptLen
+			for step, numCommitted := range []int{1, 3, 2, 1, 4, 2, 3, 1} {
+				validData := make([]float32, numCommitted*featDim)
+				for i := range validData {
+					validData[i] = float32((((step+1)*17+i*7)%19)-9) * 0.04
+				}
+				slicedT := tensors.FromFlatDataAndDimensions(validData, 1, numCommitted, featDim)
+
+				unslicedData := make([]float32, blockSize*featDim)
+				copy(unslicedData, validData)
+				for i := numCommitted * featDim; i < len(unslicedData); i++ {
+					unslicedData[i] = 1e4 // Adversarial garbage in uncommitted tail slots
+				}
+				unslicedT := tensors.FromFlatDataAndDimensions(unslicedData, 1, blockSize, featDim)
+
+				pos += numCommitted
+				anchor := int32((step + 5) % (vocabSize - 1))
+				wantBlk, _, err := drafterSliced.Propose(backend, anchor, pos, slicedT)
+				require.NoError(t, err)
+				gotBlk, _, err := drafterUnsliced.Propose(backend, anchor, pos, unslicedT)
+				require.NoError(t, err)
+				slicedT.FinalizeAll()
+				unslicedT.FinalizeAll()
+
+				assert.Equal(t, wantBlk, gotBlk, "step %d (pos=%d, numCommitted=%d): unsliced hidden with garbage tail diverged from sliced", step, pos, numCommitted)
+			}
+		})
+	}
+}
+
 func makeHiddenTensor(batch, seqLen, hiddenDim int, scale float32) *tensors.Tensor {
 	data := make([]float32, batch*seqLen*hiddenDim)
 	for i := range data {

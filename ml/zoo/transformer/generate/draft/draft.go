@@ -63,6 +63,18 @@ type Drafter interface {
 	) (candidateBlock []int32, draftProbs [][]float32, err error)
 }
 
+// FixedContextHiddenDrafter is an optional interface implemented by [Drafter]s (such as
+// [github.com/gomlx/gomlx/ml/zoo/transformer/dflash.Drafter]) that can consume unsliced
+// fixed-shape [1, BlockSize, hiddenDim] verify hidden states directly on-device and mask out
+// any trailing uncommitted slots beyond anchorPosition.
+//
+// When a Drafter implements this interface and returns true, the speculative decode loop skips
+// host-side hidden-state slicing (eliminating D2H+H2D copies and enabling a single fixed-shape
+// draft graph / CUDA Graph across all verify steps regardless of numCommitted).
+type FixedContextHiddenDrafter interface {
+	AcceptsUnslicedContextHidden() bool
+}
+
 // Stats records speculative decoding efficiency metrics for the most recent generation call.
 type Stats struct {
 	// DraftSteps is the number of draft+verify iterations executed.

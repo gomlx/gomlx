@@ -339,6 +339,10 @@ func (gen *Generator) generateSamplingWithDraft(
 	if gen.KVCache.Layout == attention.LayoutBSHD {
 		seqAxis = 1
 	}
+	acceptsUnslicedHidden := false
+	if fch, ok := gen.Drafter.(draft.FixedContextHiddenDrafter); ok && fch.AcceptsUnslicedContextHidden() {
+		acceptsUnslicedHidden = true
+	}
 
 	for len(outputTokens[0]) < gen.MaxLength {
 		// 1. Propose candidate block [anchorToken, d_1, ..., d_{B-1}] using drafter.
@@ -520,10 +524,13 @@ func (gen *Generator) generateSamplingWithDraft(
 			break
 		}
 
-		// 7. Slice committed target hidden states [1, numCommitted, hiddenDim] for next draft step,
-		// and advance anchor to the bonus/correction token (not yet in target KV cache).
+		// 7. Pass target hidden states for the next draft step and advance anchor to the
+		// bonus/correction token (not yet in target KV cache).
+		// Drafters implementing FixedContextHiddenDrafter consume the unsliced [1, blockSize, D]
+		// device tensor directly and mask out uncommitted slots beyond anchorPos, avoiding host
+		// D2H+H2D slicing and keeping a single fixed-shape draft graph across all verify steps.
 		if verifyHidden != nil {
-			if numCommitted == blockSize {
+			if numCommitted == blockSize || acceptsUnslicedHidden {
 				pendingHidden = verifyHidden
 			} else {
 				sliced, err := sliceSeqPrefix(verifyHidden, numCommitted)

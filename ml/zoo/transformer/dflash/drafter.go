@@ -14,8 +14,11 @@ import (
 	"github.com/pkg/errors"
 )
 
-// Compile-time check that *Drafter implements draft.Drafter.
-var _ draft.Drafter = (*Drafter)(nil)
+// Compile-time checks that *Drafter implements draft.Drafter and draft.FixedContextHiddenDrafter.
+var (
+	_ draft.Drafter                   = (*Drafter)(nil)
+	_ draft.FixedContextHiddenDrafter = (*Drafter)(nil)
+)
 
 // Drafter wraps a [Model] as a stateful [draft.Drafter] for use with
 // [github.com/gomlx/gomlx/ml/zoo/transformer/generate.Generator.WithDrafter].
@@ -33,7 +36,8 @@ type Drafter struct {
 	// Cached compiled executors.
 	execWithCtxDynamic     *model.Exec // Dynamic context_len fast path (contiguous non-wrapping write)
 	execWithCtxDynamicWrap *model.Exec // Dynamic context_len wrapping path (circular ScatterUpdate)
-	execWithCtxStatic      *model.Exec // Static context_len path (backends without dynamic shapes)
+	execWithCtxStatic      *model.Exec // Static context_len fast path (contiguous non-wrapping write)
+	execWithCtxStaticWrap  *model.Exec // Static context_len wrapping path (circular ScatterUpdate)
 	execNoCtx              *model.Exec // Path when contextHidden == nil
 }
 
@@ -55,6 +59,14 @@ func (d *Drafter) WithDonateStore(donate bool) *Drafter {
 // BlockSize returns the draft block size (1 anchor token + BlockSize-1 speculated tokens).
 func (d *Drafter) BlockSize() int {
 	return d.model.BlockSize
+}
+
+// AcceptsUnslicedContextHidden reports true: Drafter accepts unsliced [1, BlockSize, D]
+// target hidden states directly on-device, writes them in-place via DynamicUpdateSlice,
+// and masks out trailing uncommitted slots beyond anchorPosition (avoiding host D2H+H2D slicing
+// and allowing a single fixed-shape Draft graph / CUDA Graph across all verify steps).
+func (d *Drafter) AcceptsUnslicedContextHidden() bool {
+	return true
 }
 
 // Reset clears the draft model's persistent target-context KV cache for a new sequence.
@@ -83,6 +95,10 @@ func (d *Drafter) Finalize() {
 		d.execWithCtxStatic.Finalize()
 		d.execWithCtxStatic = nil
 	}
+	if d.execWithCtxStaticWrap != nil {
+		d.execWithCtxStaticWrap.Finalize()
+		d.execWithCtxStaticWrap = nil
+	}
 	if d.execNoCtx != nil {
 		d.execNoCtx.Finalize()
 		d.execNoCtx = nil
@@ -96,8 +112,11 @@ func (d *Drafter) getExecWithCtx(backend compute.Backend, useDynamic, wrapping b
 	if useDynamic && wrapping && d.execWithCtxDynamicWrap != nil {
 		return d.execWithCtxDynamicWrap, nil
 	}
-	if !useDynamic && d.execWithCtxStatic != nil {
+	if !useDynamic && !wrapping && d.execWithCtxStatic != nil {
 		return d.execWithCtxStatic, nil
+	}
+	if !useDynamic && wrapping && d.execWithCtxStaticWrap != nil {
+		return d.execWithCtxStaticWrap, nil
 	}
 
 	exec, err := model.NewExec(backend, d.model.Scope.Store(), func(scope *model.Scope, inputs []*Node) []*Node {
@@ -109,7 +128,7 @@ func (d *Drafter) getExecWithCtx(backend compute.Backend, useDynamic, wrapping b
 
 		d.model.Scope = d.model.Scope.ResetVisited()
 		prevWrap := d.model.useWrappingScatter
-		d.model.useWrappingScatter = useDynamic && wrapping
+		d.model.useWrappingScatter = wrapping
 		defer func() { d.model.useWrappingScatter = prevWrap }()
 		cache := d.model.KVCache.DeserializeNodes(cacheNodes)
 		candidateBlock, updatedCache := d.model.DraftBlock(anchorTok, anchorPos, ctxHidden, ctxPos, cache)
@@ -137,6 +156,10 @@ func (d *Drafter) getExecWithCtx(backend compute.Backend, useDynamic, wrapping b
 		}
 		d.execWithCtxDynamic = exec
 		return d.execWithCtxDynamic, nil
+	}
+	if wrapping {
+		d.execWithCtxStaticWrap = exec
+		return d.execWithCtxStaticWrap, nil
 	}
 	d.execWithCtxStatic = exec
 	return d.execWithCtxStatic, nil
@@ -192,8 +215,14 @@ func (d *Drafter) Propose(
 	}
 
 	// Determine where the new context hidden states start in the sequence.
+	// On the initial prefill step (d.contextLen == 0), if the caller already trimmed a long prompt
+	// to its trailing newCtxLen < position rows, anchor contextPos at position - newCtxLen.
+	// On subsequent verify steps (d.contextLen > 0), contextHidden starts at d.contextLen whether
+	// it was sliced to [1, position-d.contextLen, D] or passed unsliced as [1, BlockSize, D]
+	// (trailing uncommitted rows beyond position are masked out by buildDraftAttentionMask and
+	// overwritten on the next step).
 	contextPos := d.contextLen
-	if newCtxLen > 0 && position >= newCtxLen {
+	if d.contextLen == 0 && newCtxLen > 0 && newCtxLen < position {
 		contextPos = position - newCtxLen
 	}
 
@@ -230,19 +259,24 @@ func (d *Drafter) Propose(
 	}
 
 	// Initialize or grow the persistent draft KV cache as needed.
-	requiredSeq := max(position, contextPos+newCtxLen, d.model.BlockSize)
+	// Reserve BlockSize extra tail slots for ephemeral block KVs (written in-place via
+	// DynamicUpdateSlice instead of Concatenate). For sliding-window drafters, the persistent
+	// context prefix also reserves SlidingWindow + BlockSize slots so unsliced [1, BlockSize, D]
+	// verify hidden writes never overwrite live sliding-window tokens.
+	blockSize := d.model.BlockSize
+	requiredCtx := max(position, contextPos+newCtxLen, blockSize)
 	if d.kvCacheTensors == nil {
-		initLen := requiredSeq
+		initCtx := requiredCtx
 		if d.model.SlidingWindow > 0 {
-			initLen = d.model.SlidingWindow
-		} else if initLen < 256 {
-			initLen = 256
+			initCtx = d.model.SlidingWindow + blockSize
+		} else if initCtx < 256 {
+			initCtx = 256
 		}
 		d.kvCacheTensors = d.model.KVCache.InitializeTensors(
-			1, d.model.numKVHeads(), d.model.headDim(), d.model.DType, initLen,
+			1, d.model.numKVHeads(), d.model.headDim(), d.model.DType, initCtx+blockSize,
 		)
 	} else {
-		padded, err := d.model.KVCache.PadTensors(d.kvCacheTensors, requiredSeq)
+		padded, err := d.model.KVCache.PadTensors(d.kvCacheTensors, requiredCtx+blockSize)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -263,7 +297,8 @@ func (d *Drafter) Propose(
 	if d.model.KVCache.Layout == attention.LayoutBSHD {
 		seqAxis = 1
 	}
-	cacheCap := serialized[0].Shape().Dimensions[seqAxis]
+	cacheTotalCap := serialized[0].Shape().Dimensions[seqAxis]
+	ctxCap := cacheTotalCap - blockSize
 
 	anchorTokT := tensors.FromValue([]int32{anchorToken})
 	anchorPosT := tensors.FromValue(int32(position))
@@ -272,12 +307,12 @@ func (d *Drafter) Propose(
 
 	var outputs []*tensors.Tensor
 	if newCtxLen > 0 {
-		useDynamic := backend.Capabilities().HasDynamicShapes() && newCtxLen <= cacheCap
+		useDynamic := backend.Capabilities().HasDynamicShapes() && newCtxLen <= ctxCap
 		startSlot := contextPos
 		if d.model.SlidingWindow > 0 {
-			startSlot = contextPos % cacheCap
+			startSlot = contextPos % ctxCap
 		}
-		wrapping := startSlot+newCtxLen > cacheCap
+		wrapping := startSlot+newCtxLen > ctxCap
 		exec, err := d.getExecWithCtx(backend, useDynamic, wrapping)
 		if err != nil {
 			return nil, nil, err
