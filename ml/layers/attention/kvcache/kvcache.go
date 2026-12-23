@@ -84,6 +84,11 @@ type KVCache struct {
 	// LayoutBSHD matches MultiHeadAttention's native layout and avoids transposing the full
 	// KV cache on every layer and decode step when numKVHeads > 1.
 	Layout attention.AxesLayout
+	// DType optionally overrides the tensor dtype used to store attention key/value cache buffers
+	// (e.g., dtypes.Float16 or dtypes.BFloat16 to halve KV cache VRAM and memory bandwidth when
+	// running a Float32 model such as a quantized GGUF checkpoint). When InvalidDType (the default),
+	// InitializeTensors uses the fallback dtype passed by the caller.
+	DType dtypes.DType
 	// LinearState specifies fixed-size state shapes for attention.LinearLayer scopes (optional).
 	LinearState *LinearStateConfig
 }
@@ -107,6 +112,22 @@ func NewKVCache() *KVCache {
 func (k *KVCache) WithLayout(layout attention.AxesLayout) *KVCache {
 	k.Layout = layout
 	return k
+}
+
+// WithDType overrides the tensor dtype used for attention key/value cache tensors
+// (e.g., dtypes.Float16 or dtypes.BFloat16). Passing dtypes.InvalidDType restores the
+// default behavior of using the model's activation dtype passed to InitializeTensors.
+func (k *KVCache) WithDType(dtype dtypes.DType) *KVCache {
+	k.DType = dtype
+	return k
+}
+
+// EffectiveDType returns k.DType if explicitly configured, or fallback otherwise.
+func (k *KVCache) EffectiveDType(fallback dtypes.DType) dtypes.DType {
+	if k.DType != dtypes.InvalidDType {
+		return k.DType
+	}
+	return fallback
 }
 
 // seqAxis returns the sequence axis index in 4D KV cache tensors (1 for BSHD, 2 for BHSD).
@@ -329,11 +350,12 @@ func (k *KVCache) InitializeTensors(batchSize, numKVHeads, headDim int, dtype dt
 			layerHeadDim = k.GlobalHeadDim
 		}
 		seqLen := k.CacheSeqLen(lt, currentSeqLen)
+		kvDType := k.EffectiveDType(dtype)
 		var shape shapes.Shape
 		if k.Layout == attention.LayoutBSHD {
-			shape = shapes.Make(dtype, batchSize, seqLen, numKVHeads, layerHeadDim)
+			shape = shapes.Make(kvDType, batchSize, seqLen, numKVHeads, layerHeadDim)
 		} else {
-			shape = shapes.Make(dtype, batchSize, numKVHeads, seqLen, layerHeadDim)
+			shape = shapes.Make(kvDType, batchSize, numKVHeads, seqLen, layerHeadDim)
 		}
 
 		kv[scope+KeySuffix] = tensors.FromShape(shape)
@@ -521,6 +543,13 @@ func (k *KVCache) Update(scope *model.Scope, cache KVCacheNodes, nextK, nextV *N
 	prevV, ok2 := cache[vKey]
 	if !ok1 || !ok2 {
 		panic(fmt.Sprintf("KVCache.Update: cache nodes not found for path %q", path))
+	}
+
+	if nextK.DType() != prevK.DType() {
+		nextK = ConvertDType(nextK, prevK.DType())
+	}
+	if nextV.DType() != prevV.DType() {
+		nextV = ConvertDType(nextV, prevV.DType())
 	}
 
 	g := nextK.Graph()
