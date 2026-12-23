@@ -72,8 +72,11 @@ func groupedDynamicConvPrepare(
 		layout = compute.DenseLayoutOutputsInput
 	}
 	projScope := convScope.In("kernel_projection").WithInitializer(initializer.Zero)
+	// DFlash2 checkpoints typically omit conv projection biases; only attach bias when present
+	// in the Store so inference stores with DonateStore do not create uninitialized bias variables.
+	hasBias := projScope.At("dense").GetVariable("biases") != nil
 	dynFlat := layers.NewDense(projScope, x, 2*taps*numGroups).
-		WithBias(true).
+		WithBias(hasBias).
 		WithLayout(layout).
 		Done()
 

@@ -90,6 +90,9 @@ type Model struct {
 	SharedEmbedFn  func(scope *model.Scope, tokens *Node) *Node
 	SharedLMHeadFn func(scope *model.Scope, hidden *Node) *Node
 
+	// useWrappingScatter switches updateDraftKVCache's dynamic path to circular ScatterUpdate.
+	useWrappingScatter bool
+
 	// KVCache stores the draft model's persistent projected target-context KVs.
 	KVCache *kvcache.KVCache
 }
@@ -680,7 +683,7 @@ func (m *Model) forwardAttention(
 	var fullK, fullV, attnMask *Node
 	if draftCache != nil {
 		if ctxK != nil {
-			m.updateDraftKVCache(selfAttnScope, draftCache, ctxK, ctxV, contextPosition)
+			m.updateDraftKVCache(selfAttnScope, draftCache, ctxK, ctxV, contextPosition, m.useWrappingScatter)
 		}
 		cachedK, cachedV := m.KVCache.Get(draftCache, selfAttnScope.Scope())
 		if m.KVCache.Layout != attention.LayoutBSHD {
@@ -721,33 +724,79 @@ func (m *Model) forwardAttention(
 }
 
 // updateDraftKVCache inserts newly projected target context KVs into the draft layer's persistent
-// KV cache at contextPosition. Uses a single contiguous DynamicUpdateSlice when dynamic shapes
-// are active (non-wrapping fast path), falling back to KVCache.Update for static/wrapping writes.
+// KV cache at contextPosition.
+//
+// When dynamic shapes are active (ctxK seq dim is dynamic):
+//   - If the layer is a sliding-window ring buffer and the write wraps around cacheCap, it uses
+//     a single ScatterUpdate along the sequence axis (O(1) graph ops, handles any dynamic ctx_len).
+//   - Otherwise (contiguous write starting at contextPosition % cacheCap), it uses a single
+//     DynamicUpdateSlice.
+//
+// For static shapes, it falls back to KVCache.Update.
 func (m *Model) updateDraftKVCache(
 	selfAttnScope *model.Scope,
 	draftCache kvcache.KVCacheNodes,
 	ctxK, ctxV *Node,
 	contextPosition *Node,
+	wrapping bool,
 ) {
 	if ctxK.Shape().Dimensions[1] == shapes.DynamicDim {
-		// Dynamic context length fast path: single contiguous write at contextPosition.
-		// Caller (Drafter) only selects the dynamic exec when contextPos + newCtxLen <= cacheCap.
 		path := selfAttnScope.Scope()
 		kKey := path + kvcache.KeySuffix
 		vKey := path + kvcache.ValueSuffix
 		prevK := draftCache[kKey]
 		prevV := draftCache[vKey]
 		g := ctxK.Graph()
-		zeroIdx := Const(g, int32(0))
+		isBSHD := m.KVCache.Layout == attention.LayoutBSHD
+		seqAxis := 2
+		if isBSHD {
+			seqAxis = 1
+		}
+		cacheCap := prevK.Shape().Dimensions[seqAxis]
 		posI32 := ConvertDType(contextPosition, dtypes.Int32)
-		if m.KVCache.Layout == attention.LayoutBSHD {
-			idx := []*Node{zeroIdx, posI32, zeroIdx, zeroIdx}
+
+		if wrapping && prevK.Shape().Dimensions[0] == 1 {
+			// Circular ring-buffer write via ScatterUpdate along the sequence axis (O(1) graph ops
+			// for any dynamic context length <= cacheCap).
+			seqSpec := DimensionSpecFor(ctxK, 1)
+			slots := ModScalar(Add(DynamicIota(g, dtypes.Int32, 0, seqSpec), posI32), cacheCap)
+			indices := ExpandDims(slots, -1) // [S, 1]
+			if isBSHD {
+				prevK3 := Squeeze(prevK, 0) // [cacheCap, H, D]
+				prevV3 := Squeeze(prevV, 0)
+				ctxK3 := Squeeze(ctxK, 0) // [S, H, D]
+				ctxV3 := Squeeze(ctxV, 0)
+				draftCache[kKey] = ExpandDims(ScatterUpdate(prevK3, indices, ctxK3, false, true), 0)
+				draftCache[vKey] = ExpandDims(ScatterUpdate(prevV3, indices, ctxV3, false, true), 0)
+			} else {
+				// BHSD: [1, H, cacheCap, D] -> transpose to [cacheCap, H, D] for axis-0 scatter.
+				prevK3 := Transpose(Squeeze(prevK, 0), 0, 1)
+				prevV3 := Transpose(Squeeze(prevV, 0), 0, 1)
+				ctxK3 := Squeeze(ctxK, 0) // [S, H, D] (ctxK is BSHD)
+				ctxV3 := Squeeze(ctxV, 0)
+				updK := Transpose(ScatterUpdate(prevK3, indices, ctxK3, false, true), 0, 1)
+				updV := Transpose(ScatterUpdate(prevV3, indices, ctxV3, false, true), 0, 1)
+				draftCache[kKey] = ExpandDims(updK, 0)
+				draftCache[vKey] = ExpandDims(updV, 0)
+			}
+			return
+		}
+
+		// Contiguous write fast path (non-wrapping). Take modulo cacheCap for sliding-window caches
+		// so positions >= cacheCap that don't cross the boundary still write in-place cleanly.
+		zeroIdx := Const(g, int32(0))
+		writePos := posI32
+		if m.SlidingWindow > 0 {
+			writePos = ModScalar(posI32, cacheCap)
+		}
+		if isBSHD {
+			idx := []*Node{zeroIdx, writePos, zeroIdx, zeroIdx}
 			draftCache[kKey] = DynamicUpdateSlice(prevK, ctxK, idx)
 			draftCache[vKey] = DynamicUpdateSlice(prevV, ctxV, idx)
 		} else {
 			ctxKBHSD := TransposeAllDims(ctxK, 0, 2, 1, 3)
 			ctxVBHSD := TransposeAllDims(ctxV, 0, 2, 1, 3)
-			idx := []*Node{zeroIdx, zeroIdx, posI32, zeroIdx}
+			idx := []*Node{zeroIdx, zeroIdx, writePos, zeroIdx}
 			draftCache[kKey] = DynamicUpdateSlice(prevK, ctxKBHSD, idx)
 			draftCache[vKey] = DynamicUpdateSlice(prevV, ctxVBHSD, idx)
 		}

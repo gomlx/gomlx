@@ -474,6 +474,72 @@ func TestEndToEnd_MuseGlimmerWithDFlash2Generator(t *testing.T) {
 	assert.Equal(t, wantTokens[len(prompt):], streamed)
 }
 
+func TestDrafter_LongPromptSlidingWindowWrap(t *testing.T) {
+	backend, err := gobackend.New("")
+	require.NoError(t, err)
+	defer backend.Finalize()
+	store := model.NewStore()
+	store.SetParam(model.ParamInitialSeed, int64(77))
+
+	const (
+		vocabSize  = 32
+		hiddenSize = 24
+		numLayers  = 1
+		numHeads   = 4
+		numKVHeads = 2
+		headDim    = 6
+		blockSize  = 4
+		slidingWin = 8
+	)
+	targetLayers := []int{0, 1}
+	featDim := len(targetLayers) * hiddenSize
+
+	dm := New(store.RootScope().In("dflash")).
+		WithVocabSize(vocabSize).
+		WithHiddenSize(hiddenSize).
+		WithIntermediateSize(48).
+		WithNumLayers(numLayers).
+		WithNumHeads(numHeads).
+		WithNumKVHeads(numKVHeads).
+		WithHeadDim(headDim).
+		WithSlidingWindow(slidingWin).
+		WithRoPE(10000).
+		WithQKNorm(true).
+		WithTransposedWeights(true).
+		WithBlockSize(blockSize).
+		WithMaskTokenID(31).
+		WithTargetLayerIDs(targetLayers).
+		WithConv(2, 6).
+		WithCandidateSelector(8, 4)
+
+	drafter := NewDrafter(dm)
+	defer drafter.Finalize()
+
+	// Step 1: Long prefill (13 > SlidingWindow=8) -> trims to last 8 rows, wraps around ring buffer.
+	longHidden := makeHiddenTensor(1, 13, featDim, 0.05)
+	defer longHidden.FinalizeAll()
+	blk1, _, err := drafter.Propose(backend, 5, 13, longHidden)
+	require.NoError(t, err)
+	require.Len(t, blk1, blockSize)
+	assert.Equal(t, int32(5), blk1[0])
+
+	// Step 2: Incremental update at pos=16 (3 new tokens at [13..15], slots [5..7], non-wrapping modulo 8).
+	inc1 := makeHiddenTensor(1, 3, featDim, 0.05)
+	defer inc1.FinalizeAll()
+	blk2, _, err := drafter.Propose(backend, 7, 16, inc1)
+	require.NoError(t, err)
+	require.Len(t, blk2, blockSize)
+	assert.Equal(t, int32(7), blk2[0])
+
+	// Step 3: Incremental update crossing the ring-buffer boundary (pos=18 -> 2 new tokens, then pos=25).
+	inc2 := makeHiddenTensor(1, 3, featDim, 0.05)
+	defer inc2.FinalizeAll()
+	blk3, _, err := drafter.Propose(backend, 9, 19, inc2)
+	require.NoError(t, err)
+	require.Len(t, blk3, blockSize)
+	assert.Equal(t, int32(9), blk3[0])
+}
+
 func makeHiddenTensor(batch, seqLen, hiddenDim int, scale float32) *tensors.Tensor {
 	data := make([]float32, batch*seqLen*hiddenDim)
 	for i := range data {

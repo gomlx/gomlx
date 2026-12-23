@@ -4,6 +4,7 @@ package dflash
 
 import (
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/shapes"
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/core/tensors"
 	"github.com/gomlx/gomlx/ml/layers/attention"
@@ -30,9 +31,10 @@ type Drafter struct {
 	contextLen     int
 
 	// Cached compiled executors.
-	execWithCtxDynamic *model.Exec // Dynamic context_len fast path (non-wrapping)
-	execWithCtxStatic  *model.Exec // Static context_len path (handles wrapping and static backends)
-	execNoCtx          *model.Exec // Path when contextHidden == nil
+	execWithCtxDynamic     *model.Exec // Dynamic context_len fast path (contiguous non-wrapping write)
+	execWithCtxDynamicWrap *model.Exec // Dynamic context_len wrapping path (circular ScatterUpdate)
+	execWithCtxStatic      *model.Exec // Static context_len path (backends without dynamic shapes)
+	execNoCtx              *model.Exec // Path when contextHidden == nil
 }
 
 // NewDrafter creates a [draft.Drafter] backed by the given DFlash / DFlash2 [Model].
@@ -73,6 +75,10 @@ func (d *Drafter) Finalize() {
 		d.execWithCtxDynamic.Finalize()
 		d.execWithCtxDynamic = nil
 	}
+	if d.execWithCtxDynamicWrap != nil {
+		d.execWithCtxDynamicWrap.Finalize()
+		d.execWithCtxDynamicWrap = nil
+	}
 	if d.execWithCtxStatic != nil {
 		d.execWithCtxStatic.Finalize()
 		d.execWithCtxStatic = nil
@@ -83,9 +89,12 @@ func (d *Drafter) Finalize() {
 	}
 }
 
-func (d *Drafter) getExecWithCtx(backend compute.Backend, useDynamic bool) (*model.Exec, error) {
-	if useDynamic && d.execWithCtxDynamic != nil {
+func (d *Drafter) getExecWithCtx(backend compute.Backend, useDynamic, wrapping bool) (*model.Exec, error) {
+	if useDynamic && !wrapping && d.execWithCtxDynamic != nil {
 		return d.execWithCtxDynamic, nil
+	}
+	if useDynamic && wrapping && d.execWithCtxDynamicWrap != nil {
+		return d.execWithCtxDynamicWrap, nil
 	}
 	if !useDynamic && d.execWithCtxStatic != nil {
 		return d.execWithCtxStatic, nil
@@ -99,6 +108,9 @@ func (d *Drafter) getExecWithCtx(backend compute.Backend, useDynamic bool) (*mod
 		cacheNodes := inputs[4:]
 
 		d.model.Scope = d.model.Scope.ResetVisited()
+		prevWrap := d.model.useWrappingScatter
+		d.model.useWrappingScatter = useDynamic && wrapping
+		defer func() { d.model.useWrappingScatter = prevWrap }()
 		cache := d.model.KVCache.DeserializeNodes(cacheNodes)
 		candidateBlock, updatedCache := d.model.DraftBlock(anchorTok, anchorPos, ctxHidden, ctxPos, cache)
 		serialized, err := d.model.KVCache.SerializeNodes(updatedCache)
@@ -119,6 +131,10 @@ func (d *Drafter) getExecWithCtx(backend compute.Backend, useDynamic bool) (*mod
 	if useDynamic {
 		// Make only ctxHidden's sequence axis dynamic (inputs[2]: [1, ctx_len, targetFeatureDim]).
 		exec.WithDynamicAxes(nil, nil, []string{"", "ctx_len", ""})
+		if wrapping {
+			d.execWithCtxDynamicWrap = exec
+			return d.execWithCtxDynamicWrap, nil
+		}
 		d.execWithCtxDynamic = exec
 		return d.execWithCtxDynamic, nil
 	}
@@ -175,6 +191,38 @@ func (d *Drafter) Propose(
 		contextPos = position - newCtxLen
 	}
 
+	// For sliding-window drafters, tokens older than position - SlidingWindow are strictly
+	// outside the attention window and never attended to. Trim contextHidden to the last
+	// SlidingWindow rows so long prefills (e.g. > 2048 tokens) never project discarded KVs.
+	var trimmedCtx *tensors.Tensor
+	if d.model.SlidingWindow > 0 && newCtxLen > d.model.SlidingWindow {
+		keep := d.model.SlidingWindow
+		drop := newCtxLen - keep
+		sh := contextHidden.Shape()
+		outShape := shapes.Make(sh.DType, sh.Dimensions[0], keep, sh.Dimensions[2])
+		trimmedCtx = tensors.FromShape(outShape)
+		rowBytes := int(outShape.ByteSize()) / keep
+		startByte := drop * rowBytes
+		copyBytes := keep * rowBytes
+		var copyErr error
+		if err := contextHidden.ConstBytes(func(src []byte) {
+			copyErr = trimmedCtx.MutableBytes(func(dst []byte) {
+				copy(dst[:copyBytes], src[startByte:startByte+copyBytes])
+			})
+		}); err != nil {
+			trimmedCtx.FinalizeAll()
+			return nil, nil, errors.WithMessagef(err, "failed slicing dflash context hidden tail")
+		}
+		if copyErr != nil {
+			trimmedCtx.FinalizeAll()
+			return nil, nil, errors.WithMessagef(copyErr, "failed copying dflash context hidden tail")
+		}
+		defer trimmedCtx.FinalizeAll()
+		contextHidden = trimmedCtx
+		contextPos += drop
+		newCtxLen = keep
+	}
+
 	// Initialize or grow the persistent draft KV cache as needed.
 	requiredSeq := max(position, contextPos+newCtxLen, d.model.BlockSize)
 	if d.kvCacheTensors == nil {
@@ -218,8 +266,13 @@ func (d *Drafter) Propose(
 
 	var outputs []*tensors.Tensor
 	if newCtxLen > 0 {
-		useDynamic := backend.Capabilities().HasDynamicShapes() && contextPos+newCtxLen <= cacheCap
-		exec, err := d.getExecWithCtx(backend, useDynamic)
+		useDynamic := backend.Capabilities().HasDynamicShapes() && newCtxLen <= cacheCap
+		startSlot := contextPos
+		if d.model.SlidingWindow > 0 {
+			startSlot = contextPos % cacheCap
+		}
+		wrapping := startSlot+newCtxLen > cacheCap
+		exec, err := d.getExecWithCtx(backend, useDynamic, wrapping)
 		if err != nil {
 			return nil, nil, err
 		}

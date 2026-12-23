@@ -61,6 +61,11 @@ type Store struct {
 	// copies in the Store are finalized.
 	donated bool
 
+	// keepUnusedOnDonate, when true, prevents Exec graph building from deleting variables in a
+	// donated Store that are not referenced by the first compiled graph (useful when multiple
+	// Execs share a Store with disjoint sub-models, such as target + DFlash draft models).
+	keepUnusedOnDonate bool
+
 	// Lazy per-algorithm RNG state tracking.
 	rngSeed        int64
 	hasRNGSeed     bool
@@ -138,6 +143,14 @@ func (s *Store) VariablesAsConst() bool {
 // IsDonated returns whether the Store has been donated to an Exec for inference.
 func (s *Store) IsDonated() bool {
 	return s != nil && s.donated
+}
+
+// WithKeepUnusedOnDonate configures whether variables not referenced by a graph are preserved
+// when the Store is donated (see [Exec.DonateStore]). Enable this when multiple Execs share a
+// Store containing variables for separate sub-models (e.g., target and speculative draft models).
+func (s *Store) WithKeepUnusedOnDonate(keep bool) *Store {
+	s.keepUnusedOnDonate = keep
+	return s
 }
 
 // RootScope returns a new Scope for the given Store.

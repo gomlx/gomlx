@@ -146,7 +146,7 @@ func (e *Exec) buildGraphFn() graph.CanonicalExecGraphFn {
 			if v.ChangedInGraph(g) {
 				changedVars = append(changedVars, v)
 				allValues = append(allValues, v.NodeValue(g))
-			} else if e.store.donated && !e.isInitializeVariablesExec && !v.InUseByGraph(g) && !v.donatedAsConst {
+			} else if e.store.donated && !e.store.keepUnusedOnDonate && !e.isInitializeVariablesExec && !v.InUseByGraph(g) && !v.donatedAsConst {
 				unusedDonatedVars = append(unusedDonatedVars, v)
 			}
 		}

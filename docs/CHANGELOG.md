@@ -3,10 +3,12 @@
 ## Unreleased
 
 - 2026-12-23:
+  - `ml/model`:
+    - Added `Store.WithKeepUnusedOnDonate(bool)` so multi-`Exec` inference workflows sharing a donated `Store` across disjoint sub-models (e.g., target transformer + DFlash speculative draft model) can donate weights into shared pre-packed backend constants without deleting variables owned by another `Exec`.
   - `ml/zoo/transformer`, `ml/zoo/transformer/generate`, `ml/zoo/transformer/generate/draft`, `ml/zoo/transformer/dflash`:
     - Added intermediate hidden-state capture (`CallOptions.CaptureHiddenLayers`, `Model.ForwardWithHiddenStates`, `MakeKVCacheHiddenModelFn`) to `ml/zoo/transformer` so target models can emit concatenated pre-`FinalNormalization` layer features alongside KV-cached logits.
     - Added model-agnostic speculative (draft) decoding package `ml/zoo/transformer/generate/draft` defining the `Drafter` interface, `VerifyGreedy`, lossless `VerifyStochastic` (both Leviathan et al. with `draftProbs` and exact point-mass rejection sampling when `draftProbs == nil`), and `Stats` telemetry, wired into `generate.Generator` via `KVCacheHiddenModelFn`, `WithDrafter`, `WithDraftSeed`, and `LastDraftStats` (including sliding-window ring-buffer rollback on partial rejections).
-    - Added `ml/zoo/transformer/dflash` implementing DFlash and DFlash2 block-diffusion draft models (`Model`, target hidden-state `fc` + `hidden_norm` fusion and persistent target-context KV injection, DFlash2 `GroupedDynamicCausalConv` around attention/MLP, DFlash2 low-rank `CandidateSelector`, optional shared target embeddings/LM head, and stateful `dflash.Drafter` adapter).
+    - Added `ml/zoo/transformer/dflash` implementing DFlash and DFlash2 block-diffusion draft models (`Model`, target hidden-state `fc` + `hidden_norm` fusion and persistent target-context KV injection with dynamic-shape contiguous and wrapping `ScatterUpdate` ring-buffer updates plus sliding-window tail trimming for prompts longer than `SlidingWindow`, DFlash2 `GroupedDynamicCausalConv` around attention/MLP, DFlash2 low-rank `CandidateSelector`, optional shared target embeddings/LM head, and stateful `dflash.Drafter` adapter).
 
 - 2026-12-22:
   - `ml/nn`, `ml/model`, `ml/zoo/transformer`:
