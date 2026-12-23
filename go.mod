@@ -9,9 +9,9 @@ require (
 	github.com/gomlx/bsplines v0.2.0
 	github.com/gomlx/compute v0.1.46-0.20261223171913-b42042e1ff72
 	github.com/gomlx/compute-cuda v0.1.11-0.20261223172749-9476e2a665f7
-	github.com/gomlx/compute-onnx v0.1.47-0.20261223172754-5edee403c05d
+	github.com/gomlx/compute-onnx v0.1.47-0.20261223172811-4d77e896172b
 	github.com/gomlx/go-darwinml v0.1.24-0.20261223172758-ee9d2f1eaf03
-	github.com/gomlx/go-xla v0.4.46-0.20261223172801-82ab63311125
+	github.com/gomlx/go-xla v0.4.46-0.20261223172823-3ba16c6d970f
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
 	github.com/janpfeifer/gonb v0.11.5
