@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-const _ArchitectureName = "StandardGemmaGemma3Gemma4Qwen35"
+const _ArchitectureName = "StandardGemmaGemma3Gemma4Qwen35MuseGlimmer"
 
-var _ArchitectureIndex = [...]uint8{0, 8, 13, 19, 25, 31}
+var _ArchitectureIndex = [...]uint8{0, 8, 13, 19, 25, 31, 42}
 
-const _ArchitectureLowerName = "standardgemmagemma3gemma4qwen35"
+const _ArchitectureLowerName = "standardgemmagemma3gemma4qwen35museglimmer"
 
 func (i Architecture) String() string {
 	if i < 0 || i >= Architecture(len(_ArchitectureIndex)-1) {
@@ -29,9 +29,10 @@ func _ArchitectureNoOp() {
 	_ = x[ArchitectureGemma3-(2)]
 	_ = x[ArchitectureGemma4-(3)]
 	_ = x[ArchitectureQwen35-(4)]
+	_ = x[ArchitectureMuseGlimmer-(5)]
 }
 
-var _ArchitectureValues = []Architecture{ArchitectureStandard, ArchitectureGemma, ArchitectureGemma3, ArchitectureGemma4, ArchitectureQwen35}
+var _ArchitectureValues = []Architecture{ArchitectureStandard, ArchitectureGemma, ArchitectureGemma3, ArchitectureGemma4, ArchitectureQwen35, ArchitectureMuseGlimmer}
 
 var _ArchitectureNameToValueMap = map[string]Architecture{
 	_ArchitectureName[0:8]:        ArchitectureStandard,
@@ -44,6 +45,8 @@ var _ArchitectureNameToValueMap = map[string]Architecture{
 	_ArchitectureLowerName[19:25]: ArchitectureGemma4,
 	_ArchitectureName[25:31]:      ArchitectureQwen35,
 	_ArchitectureLowerName[25:31]: ArchitectureQwen35,
+	_ArchitectureName[31:42]:      ArchitectureMuseGlimmer,
+	_ArchitectureLowerName[31:42]: ArchitectureMuseGlimmer,
 }
 
 var _ArchitectureNames = []string{
@@ -52,6 +55,7 @@ var _ArchitectureNames = []string{
 	_ArchitectureName[13:19],
 	_ArchitectureName[19:25],
 	_ArchitectureName[25:31],
+	_ArchitectureName[31:42],
 }
 
 // ArchitectureString retrieves an enum value from the enum constants string name.

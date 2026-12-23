@@ -86,6 +86,6 @@ GoMLX supports zero-code-change LoRA fine-tuning via post-linear hooks:
    - `peft_target_modules`: comma-separated string or slice of target module substrings (e.g., `"query,value"`). Unmatched modules are frozen without adapters.
 3. **Multi-adapter & QLoRA support**:
    - Multiple named adapters can coexist in the same `model.Store` and checkpoint; switching adapters only requires changing `peft_adapter`.
-   - Frozen quantized base weights (`QuantLinear`, `QuantNF4`, `QuantGGML`) backpropagate through `nn.QuantizedDense` using streaming `FusedQuantizedDenseVJP` when supported by the backend, avoiding materializing full dequantized float weight matrices.
+   - Frozen quantized base weights (`QuantLinear`, `QuantNF4`, `QuantFP4`, `QuantGGML`) backpropagate through `nn.QuantizedDense` using streaming `FusedQuantizedDenseVJP` when supported by the backend, avoiding materializing full dequantized float weight matrices.
 4. **Manual / low-level construction**:
    - Use `peft.New(scope, x, weight, bias).Done()` to wrap custom linear weights directly.

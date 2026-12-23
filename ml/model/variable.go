@@ -74,21 +74,21 @@ type Variable struct {
 
 // Quantization describes how a pre-quantized Variable's raw tensor values are interpreted
 // when building computation graphs (for example, GGML block-quantized weights from GGUF
-// or linear/NF4 quantized weights with companion scale/zero-point variables).
+// or linear/NF4/FP4 quantized weights with companion scale/zero-point variables).
 type Quantization struct {
-	// Scheme selects the quantization family (QuantNone, QuantLinear, QuantNF4, QuantGGML).
+	// Scheme selects the quantization family (QuantNone, QuantLinear, QuantNF4, QuantFP4, QuantGGML).
 	Scheme compute.QuantizationScheme
 
 	// GGMLType specifies the block format when Scheme == compute.QuantGGML.
 	GGMLType compute.GGMLQuantType
 
-	// Scale holds the optional scale variable for QuantLinear / QuantNF4.
+	// Scale holds the optional scale variable for QuantLinear / QuantNF4 / QuantFP4.
 	Scale *Variable
 
 	// ZeroPoint holds the optional zero-point variable for QuantLinear.
 	ZeroPoint *Variable
 
-	// BlockAxis and BlockSize describe sub-channel blocking for QuantLinear / QuantNF4.
+	// BlockAxis and BlockSize describe sub-channel blocking for QuantLinear / QuantNF4 / QuantFP4.
 	BlockAxis int
 	BlockSize int
 

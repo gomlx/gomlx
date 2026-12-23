@@ -71,6 +71,7 @@ const (
 	ArchitectureGemma3
 	ArchitectureGemma4
 	ArchitectureQwen35
+	ArchitectureMuseGlimmer
 )
 
 //go:generate go tool enumer -type Architecture -trimprefix=Architecture -output=gen_architecture_enumer.go transformer.go
@@ -160,13 +161,18 @@ type Model struct {
 
 	AttentionScoreSoftCap float64 // Softcap for attention scores
 	FinalLogitSoftCap     float64 // Logit softcap for vocabulary prediction
+	FinalLogitScale       float64 // Optional multiplicative scale applied to logits before FinalLogitSoftCap (e.g. Muse Glimmer output_multiplier)
 
 	// Per-Layer Embeddings (PLE) configuration for Gemma 4
 	VocabSizePerLayerInput       int
 	HiddenSizePerLayerInput      int
 	PerLayerInputScale           float64
 	PerLayerModelProjectionScale float64
-	RMSNormOffset                float64 // Offset added to RMSNorm weights, default is 1.0 (Gemma 1/2/3). Set to 0.0 for Gemma 4.
+	RMSNormOffset                float64  // Offset added to RMSNorm weights, default is 1.0 (Gemma 1/2/3). Set to 0.0 for Gemma 4.
+	FinalNormOffset              *float64 // Optional override of RMSNormOffset for FinalNormalization (nil uses RMSNormOffset).
+	PostNormEpsilon              float64  // Optional distinct epsilon for post_attention_norm & post_feedforward_norm (0 uses NormEpsilon).
+	EmbedNormScaleless           bool     // If true, EmbedNormalization RMSNorm omits learned scale weights (Muse Glimmer).
+	QKNormScaleless              bool     // If true, QK RMSNorm omits learned scale weights (Muse Glimmer HF checkpoints).
 	GlobalHeadDim                int
 	QueryKeyScale                float64
 	ApproximateGelu              bool // If true, TypeGelu is mapped to TypeGeluApprox for faster execution
@@ -292,7 +298,7 @@ func (m *Model) layerCacheScope(i int) string {
 	if m.getLayerType(i) == LinearLayer {
 		return m.Scope.At("layer_%d", i).At("linear_attn").Scope()
 	}
-	if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 || m.Architecture == ArchitectureQwen35 {
+	if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 || m.Architecture == ArchitectureQwen35 || m.Architecture == ArchitectureMuseGlimmer {
 		return m.Scope.At("layer_%d", i).At("self_attn").Scope()
 	}
 	return m.Scope.At("layer_%d", i).At("attn").Scope()
@@ -679,10 +685,41 @@ func (m *Model) WithFinalLogitSoftCap(cap float64) *Model {
 	return m
 }
 
+// WithFinalLogitScale sets an optional multiplicative scale applied to logits before FinalLogitSoftCap.
+func (m *Model) WithFinalLogitScale(scale float64) *Model {
+	m.FinalLogitScale = scale
+	return m
+}
+
 // WithRMSNormOffset sets the offset added to the RMSNorm scale weight.
 // The default is 1.0 (used in Gemma 1/2/3 and Qwen3.5). Set to 0.0 for Gemma 4.
 func (m *Model) WithRMSNormOffset(offset float64) *Model {
 	m.RMSNormOffset = offset
+	return m
+}
+
+// WithFinalNormOffset overrides RMSNormOffset specifically for the final output RMSNorm.
+func (m *Model) WithFinalNormOffset(offset float64) *Model {
+	m.FinalNormOffset = &offset
+	return m
+}
+
+// WithPostNormEpsilon sets a distinct epsilon for post-attention and post-feedforward RMSNorms
+// (used by Muse Glimmer, which uses rms_norm_eps=1e-5 for pre-norms and post_norm_eps=1e-8 for post-norms).
+func (m *Model) WithPostNormEpsilon(eps float64) *Model {
+	m.PostNormEpsilon = eps
+	return m
+}
+
+// WithEmbedNormScaleless configures EmbedNormalization RMSNorm to be weightless (no learned scale parameter).
+func (m *Model) WithEmbedNormScaleless(scaleless bool) *Model {
+	m.EmbedNormScaleless = scaleless
+	return m
+}
+
+// WithQKNormScaleless configures QK RMSNorm to be weightless (no learned scale parameter).
+func (m *Model) WithQKNormScaleless(scaleless bool) *Model {
+	m.QKNormScaleless = scaleless
 	return m
 }
 
@@ -903,7 +940,11 @@ func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, a
 	}
 
 	if m.EmbedNormalization != layers.NormalizationNone {
-		x = m.normalize(m.Scope.In("embed_norm"), x, m.EmbedNormalization)
+		if m.EmbedNormScaleless && m.EmbedNormalization == layers.NormalizationRMSNorm {
+			x = norm.RMSNorm(m.Scope.In("embed_norm"), x).WithEpsilon(m.NormEpsilon).WithScale(false).Done()
+		} else {
+			x = m.normalize(m.Scope.In("embed_norm"), x, m.EmbedNormalization)
+		}
 	}
 	allLayers = append(allLayers, x)
 
@@ -975,7 +1016,11 @@ func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, a
 		allLayers = append(allLayers, x)
 	}
 	if m.FinalNormalization != layers.NormalizationNone {
-		x = m.normalize(m.Scope.In("final_norm"), x, m.FinalNormalization)
+		finalOffset := m.RMSNormOffset
+		if m.FinalNormOffset != nil {
+			finalOffset = *m.FinalNormOffset
+		}
+		x = m.normalizeWithParams(m.Scope.In("final_norm"), x, m.FinalNormalization, m.NormEpsilon, finalOffset)
 		if len(allLayers) > 0 {
 			allLayers[len(allLayers)-1] = x
 		}
@@ -1079,6 +1124,9 @@ func (m *Model) LogitsFromEmbeddings(embeddings *Node) *Node {
 	logits := layers.NewDense(m.Scope.In("output"), embeddings, m.VocabSize).
 		WithLayout(layout).
 		Done()
+	if m.FinalLogitScale != 0 && m.FinalLogitScale != 1 {
+		logits = MulScalar(logits, m.FinalLogitScale)
+	}
 	if m.FinalLogitSoftCap > 0 {
 		logits = nn.SoftCap(logits, m.FinalLogitSoftCap)
 	}
@@ -1176,7 +1224,7 @@ func (m *Model) forwardLayer(layerScope *model.Scope, layerNum int, x *Node, pos
 	if m.Architecture == ArchitectureQwen35 {
 		return m.forwardLayerQwen35(layerScope, layerNum, x, position, cache, passCache, options)
 	}
-	if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 {
+	if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 || m.Architecture == ArchitectureMuseGlimmer {
 		return m.forwardLayerGemma(layerScope, layerNum, x, position, cache, perLayerInput, sharedKVs, passCache, options)
 	}
 	return m.forwardLayerStandard(layerScope, layerNum, x, position, cache, perLayerInput, sharedKVs, passCache, options)
@@ -1313,20 +1361,24 @@ func (m *Model) denseWithActivation(scope *model.Scope, op *Node, useBias bool, 
 }
 
 func (m *Model) normalize(scope *model.Scope, operand *Node, normType string) *Node {
+	return m.normalizeWithParams(scope, operand, normType, m.NormEpsilon, m.RMSNormOffset)
+}
+
+func (m *Model) normalizeWithParams(scope *model.Scope, operand *Node, normType string, eps, rmsOffset float64) *Node {
 	if normType == layers.NormalizationNone {
 		return operand
 	}
 	switch normType {
 	case layers.NormalizationRMSNorm:
-		builder := norm.RMSNorm(scope, operand).WithEpsilon(m.NormEpsilon).WithDType(m.NormDType)
-		if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 || m.Architecture == ArchitectureQwen35 {
-			if m.RMSNormOffset != 0 {
-				builder = builder.WithScaleOffset(m.RMSNormOffset)
+		builder := norm.RMSNorm(scope, operand).WithEpsilon(eps).WithDType(m.NormDType)
+		if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 || m.Architecture == ArchitectureQwen35 || m.Architecture == ArchitectureMuseGlimmer {
+			if rmsOffset != 0 {
+				builder = builder.WithScaleOffset(rmsOffset)
 			}
 		}
 		return builder.Done()
 	case layers.NormalizationLayerNorm:
-		return norm.LayerNorm(scope, operand, -1).Epsilon(m.NormEpsilon).WithDType(m.NormDType).Done()
+		return norm.LayerNorm(scope, operand, -1).Epsilon(eps).WithDType(m.NormDType).Done()
 	case layers.NormalizationDyT:
 		if m.NormDType != dtypes.InvalidDType && m.NormDType != operand.DType() {
 			exceptions.Panicf("NormDType=%s is not supported with DynamicTanh (expected %s)", m.NormDType, operand.DType())
@@ -1389,16 +1441,25 @@ func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node
 		}
 	}
 
-	// Apply QK RMSNorm if Gemma 3 or Gemma 4
-	if m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 {
+	var outputGate *Node
+	if m.Architecture == ArchitectureMuseGlimmer {
+		outputGate = m.dense(mhaScope.In("gate"), x, m.UseBias, m.NumHeads*headDim)
+	}
+
+	// Apply QK RMSNorm if Gemma 3, Gemma 4, or Muse Glimmer
+	if m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 || m.Architecture == ArchitectureMuseGlimmer {
 		queryBuilder := norm.RMSNorm(mhaScope.Shared("query"), queryProjected).WithEpsilon(m.NormEpsilon).WithNormalizationAxes(-1).WithDType(m.NormDType)
-		if m.RMSNormOffset != 0 {
+		if m.QKNormScaleless {
+			queryBuilder = queryBuilder.WithScale(false)
+		} else if m.RMSNormOffset != 0 {
 			queryBuilder = queryBuilder.WithScaleOffset(m.RMSNormOffset)
 		}
 		queryProjected = queryBuilder.Done()
 		if !isShared {
 			keyBuilder := norm.RMSNorm(mhaScope.Shared("key"), keyProjected).WithEpsilon(m.NormEpsilon).WithNormalizationAxes(-1).WithDType(m.NormDType)
-			if m.RMSNormOffset != 0 {
+			if m.QKNormScaleless {
+				keyBuilder = keyBuilder.WithScale(false)
+			} else if m.RMSNormOffset != 0 {
 				keyBuilder = keyBuilder.WithScaleOffset(m.RMSNormOffset)
 			}
 			keyProjected = keyBuilder.Done()
@@ -1419,7 +1480,7 @@ func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node
 
 	var attn *Node
 	if cache != nil {
-		attn = m.buildCachedAttention(selfAttnScope, x, queryProjected, keyProjected, valueProjected, nil, position, cache, isShared, sourceLayerScopePath, layerType, kvHeads, headDim, options)
+		attn = m.buildCachedAttention(selfAttnScope, x, queryProjected, keyProjected, valueProjected, outputGate, position, cache, isShared, sourceLayerScopePath, layerType, kvHeads, headDim, options)
 	} else {
 		batchSpec := DimensionSpecFor(x, 0)
 		seqSpec := DimensionSpecFor(x, 1)
@@ -1434,6 +1495,9 @@ func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node
 			WithOutputDim(m.EmbedDim).
 			WithScoreSoftCap(m.AttentionScoreSoftCap).
 			WithQueryKeyScale(m.QueryKeyScale)
+		if outputGate != nil {
+			attnBuilder.WithOutputGate(outputGate)
+		}
 		if options.AttentionMask != nil {
 			attnBuilder.WithMask(options.AttentionMask)
 		}
@@ -1457,8 +1521,13 @@ func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node
 		attn = attnBuilder.Done()
 	}
 
+	postNormEps := m.PostNormEpsilon
+	if postNormEps == 0 {
+		postNormEps = m.NormEpsilon
+	}
+
 	// Post-attention normalization.
-	attn = m.normalize(layerScope.In("post_attention_norm"), attn, m.Normalization)
+	attn = m.normalizeWithParams(layerScope.In("post_attention_norm"), attn, m.Normalization, postNormEps, m.RMSNormOffset)
 	x = Add(residual, attn)
 	residual = x
 
@@ -1483,7 +1552,7 @@ func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node
 	ff = m.dense(ffScope.In("down_proj"), ff, m.UseBias, m.EmbedDim)
 
 	// Post-feedforward normalization
-	ff = m.normalize(layerScope.In("post_feedforward_norm"), ff, m.Normalization)
+	ff = m.normalizeWithParams(layerScope.In("post_feedforward_norm"), ff, m.Normalization, postNormEps, m.RMSNormOffset)
 	x = Add(residual, ff)
 
 	if perLayerInput != nil {

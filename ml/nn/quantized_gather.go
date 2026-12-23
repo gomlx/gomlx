@@ -35,8 +35,9 @@ import (
 //     Uint8 when PackedDType is set) with Scale (Float32/Float16/BFloat16) and optional ZeroPoint;
 //     output matches Scale's DType. Note that PackedDType does not apply to ZeroPoint.
 //     Supports both static and dynamic batch dimensions on any backend.
-//   - QuantNF4: table is [vocabSize, K] Int4/Uint4/Int8/Uint8 (or [vocabSize, K/2] Uint8 when
-//     PackedDType is set) with Scale (Float32/Float16/BFloat16); output matches Scale's DType.
+//   - QuantNF4 / QuantFP4: table is [vocabSize, K] Int4/Uint4/Int8/Uint8 (or [vocabSize, K/2]
+//     Uint8 when PackedDType is set) with Scale (Float32/Float16/BFloat16); output matches
+//     Scale's DType. QuantNF4 uses compute.NF4LookupTable; QuantFP4 uses compute.FP4E2M1LookupTable.
 //
 // Parameters:
 //   - table: quantized or sub-byte table (rank 2).
@@ -56,9 +57,9 @@ func QuantizedGather(table, indices *Node, quant *Quantization) *Node {
 		decomposed = func() *Node {
 			return ggml.GatherDecomposed(table, indices, quant.GGMLType)
 		}
-	case quant.Scheme == compute.QuantLinear, quant.Scheme == compute.QuantNF4:
+	case quant.Scheme == compute.QuantLinear, quant.Scheme == compute.QuantNF4, quant.Scheme == compute.QuantFP4:
 		decomposed = func() *Node {
-			return quantizedGatherLinearOrNF4Decomposed(table, indices, quant)
+			return quantizedGatherDequantDecomposed(table, indices, quant)
 		}
 	default:
 		Panicf("nn.QuantizedGather: unsupported quantization scheme %v", quant.Scheme)
@@ -103,7 +104,7 @@ func quantizedGatherUnpackedDecomposed(table, indices *Node, quant *Quantization
 	return gathered
 }
 
-func quantizedGatherLinearOrNF4Decomposed(table, indices *Node, quant *Quantization) *Node {
+func quantizedGatherDequantDecomposed(table, indices *Node, quant *Quantization) *Node {
 	info, err := shapeinference.QuantizedGatherWithInfo(
 		table.Shape(), indices.Shape(), quantizationToShapes(quant))
 	if err != nil {
@@ -117,13 +118,17 @@ func quantizedGatherLinearOrNF4Decomposed(table, indices *Node, quant *Quantizat
 
 	var dequant *Node
 	switch quant.Scheme {
-	case compute.QuantNF4:
+	case compute.QuantNF4, compute.QuantFP4:
 		nibbles := ConvertDType(gathered, dtypes.Int32)
-		if gathered.DType() == dtypes.Int4 || gathered.DType() == dtypes.Int8 {
+		if gathered.DType() != dtypes.Uint4 {
 			nibbles = BitwiseAnd(nibbles, Scalar(g, dtypes.Int32, int32(0x0F)))
 		}
-		nf4Table := Const(g, compute.NF4LookupTable[:])
-		dequant = Gather(nf4Table, ExpandAxes(nibbles, -1))
+		lutSlice := compute.NF4LookupTable[:]
+		if quant.Scheme == compute.QuantFP4 {
+			lutSlice = compute.FP4E2M1LookupTable[:]
+		}
+		lutTable := Const(g, lutSlice)
+		dequant = Gather(lutTable, ExpandAxes(nibbles, -1))
 	case compute.QuantLinear:
 		dequant = ConvertDType(gathered, dtypes.Float32)
 		if quant.ZeroPoint != nil {
