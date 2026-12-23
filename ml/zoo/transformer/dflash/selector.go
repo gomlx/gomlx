@@ -75,12 +75,66 @@ func selectCandidateBlock(
 	// Gather all successor codebook embeddings in parallel: [B, numDraft, K, rank].
 	succEmbeds := gatherCodebook(g, succVar, topKIDs)
 
+	// Hoist Float32 casts and pre-multiply successor embeddings by projected hidden states once
+	// in parallel outside the sequential loop:
+	//   dot(prevEmbed * h_t, succEmbeds[t, k]) == dot(prevEmbed, h_t * succEmbeds[t, k])
+	// This removes per-step projHidden slicing, casts, and context multiplies from the sequential
+	// dependency chain.
+	projHiddenF32 := projHidden
+	if projHiddenF32.DType() != dtypes.Float32 {
+		projHiddenF32 = ConvertDType(projHiddenF32, dtypes.Float32)
+	}
+	succEmbedsF32 := succEmbeds
+	if succEmbedsF32.DType() != dtypes.Float32 {
+		succEmbedsF32 = ConvertDType(succEmbedsF32, dtypes.Float32)
+	}
+	weightedSucc := Mul(succEmbedsF32, ExpandDims(projHiddenF32, 2)) // [B, numDraft, K, rank] Float32
+
+	topKValuesF32 := topKValues
+	if topKValuesF32.DType() != dtypes.Float32 {
+		topKValuesF32 = ConvertDType(topKValuesF32, dtypes.Float32)
+	}
+
 	// Normalize anchorToken to [B] Int32.
-	prevID := ConvertDType(anchorToken, dtypes.Int32)
+	prevID := anchorToken
+	if prevID.DType() != dtypes.Int32 {
+		prevID = ConvertDType(prevID, dtypes.Int32)
+	}
 	if prevID.Rank() == 0 {
 		prevID = ExpandDims(prevID, 0)
 	} else if prevID.Rank() == 2 && prevID.Shape().Dimensions[1] == 1 {
 		prevID = Squeeze(prevID, 1)
+	}
+
+	// Fast path for batchSize == 1 (standard inference): squeeze batch axis 0 once so all per-step
+	// slices operate contiguously along axis 0 and 1D candidate gathers avoid batchIdx + Concatenate.
+	if batchSize == 1 {
+		weightedSucc3 := Squeeze(weightedSucc, 0) // [numDraft, K, rank]
+		topKValues2 := Squeeze(topKValuesF32, 0)  // [numDraft, K]
+		topKIDs2 := Squeeze(topKIDs, 0)           // [numDraft, K]
+
+		chosenCols := make([]*Node, 0, numDraft+1)
+		chosenCols = append(chosenCols, prevID) // [1] Int32
+
+		for t := range numDraft {
+			prevEmbed := gatherCodebook(g, predVar, prevID) // [1, rank]
+			if prevEmbed.DType() != dtypes.Float32 {
+				prevEmbed = ConvertDType(prevEmbed, dtypes.Float32)
+			}
+			wSuccT := Squeeze(Slice(weightedSucc3, AxisElem(t), AxisRange(), AxisRange()), 0) // [K, rank]
+			transScores := ReduceSum(Mul(prevEmbed, wSuccT), -1)                              // [K]
+
+			unaryT := Squeeze(Slice(topKValues2, AxisElem(t), AxisRange()), 0) // [K]
+			totalScores := Add(unaryT, transScores)                            // [K]
+
+			bestKIdx := Reshape(ArgMax(totalScores, -1, dtypes.Int32), 1, 1) // [1, 1] Int32
+			candIDsT := Squeeze(Slice(topKIDs2, AxisElem(t), AxisRange()), 0)
+			chosenT := Gather(candIDsT, bestKIdx) // [1] Int32
+
+			chosenCols = append(chosenCols, chosenT)
+			prevID = chosenT
+		}
+		return ExpandDims(Concatenate(chosenCols, 0), 0) // [1, blockSize] Int32
 	}
 
 	chosenCols := make([]*Node, 0, numDraft+1)
@@ -90,16 +144,15 @@ func selectCandidateBlock(
 	for t := range numDraft {
 		// Predecessor codebook lookup: [B, rank].
 		prevEmbed := gatherCodebook(g, predVar, prevID)
-		hT := Squeeze(Slice(projHidden, AxisRange(), AxisElem(t), AxisRange()), 1) // [B, rank]
+		if prevEmbed.DType() != dtypes.Float32 {
+			prevEmbed = ConvertDType(prevEmbed, dtypes.Float32)
+		}
 
-		// Bilinear context in Float32 for numerical accuracy across BF16/F16/F32 checkpoints.
-		ctx := Mul(ConvertDType(prevEmbed, dtypes.Float32), ConvertDType(hT, dtypes.Float32)) // [B, rank]
+		wSuccT := Squeeze(Slice(weightedSucc, AxisRange(), AxisElem(t), AxisRange(), AxisRange()), 1) // [B, K, rank]
+		transScores := ReduceSum(Mul(ExpandDims(prevEmbed, 1), wSuccT), -1)                           // [B, K]
 
-		candEmbedsT := Squeeze(Slice(succEmbeds, AxisRange(), AxisElem(t), AxisRange(), AxisRange()), 1) // [B, K, rank]
-		transScores := ReduceSum(Mul(ExpandDims(ctx, 1), ConvertDType(candEmbedsT, dtypes.Float32)), -1) // [B, K]
-
-		unaryT := ConvertDType(Squeeze(Slice(topKValues, AxisRange(), AxisElem(t), AxisRange()), 1), dtypes.Float32) // [B, K]
-		totalScores := Add(unaryT, transScores)                                                                      // [B, K]
+		unaryT := Squeeze(Slice(topKValuesF32, AxisRange(), AxisElem(t), AxisRange()), 1) // [B, K]
+		totalScores := Add(unaryT, transScores)                                           // [B, K]
 
 		bestKIdx := ArgMax(totalScores, -1, dtypes.Int32)                                       // [B]
 		candIDsT := Squeeze(Slice(topKIDs, AxisRange(), AxisElem(t), AxisRange()), 1)           // [B, K]
@@ -115,7 +168,10 @@ func selectCandidateBlock(
 
 // gatherCodebook looks up rows of a [vocabSize, rank] codebook variable (regular or quantized).
 func gatherCodebook(g *Graph, v *model.Variable, indices *Node) *Node {
-	idxWithAxis := ExpandDims(ConvertDType(indices, dtypes.Int32), -1)
+	if indices.DType() != dtypes.Int32 {
+		indices = ConvertDType(indices, dtypes.Int32)
+	}
+	idxWithAxis := ExpandDims(indices, -1)
 	if v.Quantization() != nil {
 		return nn.QuantizedGather(v.NodeValue(g), idxWithAxis, v.Quantization().ToGraph(g))
 	}

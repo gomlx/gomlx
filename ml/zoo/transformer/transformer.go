@@ -457,6 +457,20 @@ func (m *Model) WithNormDType(dtype dtypes.DType) *Model {
 	return m
 }
 
+// WithKVCacheDType overrides the tensor dtype used for attention KV cache buffers
+// (e.g., dtypes.Float16 or dtypes.BFloat16 while keeping Float32 model activations).
+// Passing dtypes.InvalidDType restores the default of matching m.DType.
+func (m *Model) WithKVCacheDType(dtype dtypes.DType) *Model {
+	if dtype != dtypes.InvalidDType && !dtype.IsFloat() {
+		exceptions.Panicf("WithKVCacheDType requires a float dtype or InvalidDType, got %s", dtype)
+	}
+	if m.KVCache == nil {
+		m.KVCache = NewKVCache().WithLayout(attention.LayoutBSHD)
+	}
+	m.KVCache.WithDType(dtype)
+	return m
+}
+
 // WithDropout sets dropout rate.
 func (m *Model) WithDropout(rate float64) *Model {
 	m.Dropout = rate

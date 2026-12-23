@@ -351,3 +351,57 @@ func TestKVCacheBSHD(t *testing.T) {
 	mask := execMask.MustCall(tK, query, tensors.FromValue(int32(8)))[0].Value().([][][]bool)
 	assert.Equal(t, []bool{true, true, true, false, false, true, true, true}, mask[0][0])
 }
+
+func TestKVCacheHalfPrecision(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+
+	for _, kvDT := range []dtypes.DType{dtypes.Float16, dtypes.BFloat16} {
+		t.Run(kvDT.String(), func(t *testing.T) {
+			store := model.NewStore()
+			k := NewKVCache().
+				WithLayout(attention.LayoutBSHD).
+				WithDType(kvDT).
+				WithSinkPositions(0).
+				WithMaxSeqLenPerLayerType([]int{8, 8}).
+				WithMinSeqLenPerLayerType([]int{4, 4}).
+				WithOrderedScopes([]string{"/layer_0"})
+
+			assert.Equal(t, kvDT, k.EffectiveDType(dtypes.Float32))
+
+			// InitializeTensors allocates kvDT buffers even when caller passes Float32.
+			kv := k.InitializeTensors(1, 2, 2, dtypes.Float32, 2)
+			assert.Equal(t, kvDT, kv["/layer_0"+KeySuffix].Shape().DType)
+			assert.Equal(t, kvDT, kv["/layer_0"+ValueSuffix].Shape().DType)
+
+			// PadTensors preserves kvDT.
+			padded, err := k.PadTensors(kv, 6)
+			assert.NoError(t, err)
+			assert.Equal(t, kvDT, padded["/layer_0"+KeySuffix].Shape().DType)
+			assert.Equal(t, []int{1, 8, 2, 2}, padded["/layer_0"+KeySuffix].Shape().Dimensions)
+
+			// Update casts Float32 nextK/nextV into the half-precision cache.
+			exec := model.MustNewExec(backend, store, func(testScope *model.Scope, prevK, prevV, nextK, nextV, position *Node) (*Node, *Node) {
+				cache := KVCacheNodes{
+					"/layer_0" + KeySuffix:   prevK,
+					"/layer_0" + ValueSuffix: prevV,
+				}
+				k.Update(testScope.Store().Scope("/layer_0"), cache, nextK, nextV, position)
+				updatedK, updatedV := k.Get(cache, "/layer_0")
+				assert.Equal(t, kvDT, updatedK.DType())
+				assert.Equal(t, kvDT, updatedV.DType())
+				return ConvertDType(updatedK, dtypes.Float32), ConvertDType(updatedV, dtypes.Float32)
+			})
+
+			nextK := tensors.FromValue([][][][]float32{{
+				{{1.5, -2.0}, {3.25, 4.0}},
+				{{5.5, 6.0}, {-7.0, 8.5}},
+			}})
+			res := exec.MustCall(padded["/layer_0"+KeySuffix], padded["/layer_0"+ValueSuffix], nextK, nextK, tensors.FromValue(int32(0)))
+			gotK := res[0].Value().([][][][]float32)
+			assert.InDelta(t, 1.5, gotK[0][0][0][0], 2e-2)
+			assert.InDelta(t, -2.0, gotK[0][0][0][1], 2e-2)
+			assert.InDelta(t, 3.25, gotK[0][0][1][0], 5e-2)
+			assert.InDelta(t, -7.0, gotK[0][1][1][0], 5e-2)
+		})
+	}
+}

@@ -284,6 +284,20 @@ func (m *Model) WithKVCache(kv *kvcache.KVCache) *Model {
 	return m
 }
 
+// WithKVCacheDType overrides the tensor dtype used for the draft model's attention KV cache
+// buffers (e.g., dtypes.Float16 or dtypes.BFloat16 while keeping Float32 draft activations).
+// Passing dtypes.InvalidDType restores the default of matching m.DType.
+func (m *Model) WithKVCacheDType(dtype dtypes.DType) *Model {
+	if dtype != dtypes.InvalidDType && !dtype.IsFloat() {
+		exceptions.Panicf("dflash.Model.WithKVCacheDType requires a float dtype or InvalidDType, got %s", dtype)
+	}
+	if m.KVCache == nil {
+		m.KVCache = kvcache.NewKVCache().WithLayout(attention.LayoutBSHD).WithSinkPositions(0)
+	}
+	m.KVCache.WithDType(dtype)
+	return m
+}
+
 func (m *Model) numKVHeads() int {
 	if m.NumKVHeads > 0 {
 		return m.NumKVHeads
@@ -701,8 +715,21 @@ func (m *Model) forwardAttention(
 			exceptions.Panicf("dflash.Model: draft KV cache seq len %d must exceed BlockSize=%d (reserve BlockSize tail slots for ephemeral block KVs)",
 				totalCap, m.BlockSize)
 		}
+		kvDType := draftCache[kKey].DType()
 		if ctxK != nil {
+			if ctxK.DType() != kvDType {
+				ctxK = ConvertDType(ctxK, kvDType)
+			}
+			if ctxV.DType() != kvDType {
+				ctxV = ConvertDType(ctxV, kvDType)
+			}
 			m.updateDraftKVCache(selfAttnScope, draftCache, ctxK, ctxV, contextPosition, ctxCap, m.useWrappingScatter)
+		}
+		if blkK.DType() != kvDType {
+			blkK = ConvertDType(blkK, kvDType)
+		}
+		if blkV.DType() != kvDType {
+			blkV = ConvertDType(blkV, kvDType)
 		}
 		// Write ephemeral block KVs into the reserved tail [ctxCap .. ctxCap+BlockSize) of the
 		// donated KV cache tensor in-place via DynamicUpdateSlice, eliminating the O(cacheLen)

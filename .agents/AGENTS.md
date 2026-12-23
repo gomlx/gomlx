@@ -33,7 +33,7 @@ The XLA backend only support static shapes (known in "graph building time"). Cur
     It also defines `Scope`, a pointer to a `Store` setting a "current directory" (scope) for new variables.
     Finally, it defines an `Exec` object that calls a user graph functions and automatically handle passing 
     used variables as "side inputs" and changed variaables as "side outputs" of the execution.
-  - `ml/layers`: standard ML layers (Dense, Convolution, MultiHeadAttention, linear attention / Gated DeltaNet in `ml/layers/attention/linear`, FNN, KAN, Norm, etc.) and post-linear lifecycle hooks (`PostLinearHook`).
+  - `ml/layers`: standard ML layers (Dense, Convolution, MultiHeadAttention with mixed-precision KV cache support, `ml/layers/attention/kvcache` with optional `WithDType` half-precision KV buffers, linear attention / Gated DeltaNet in `ml/layers/attention/linear`, FNN, KAN, Norm, etc.) and post-linear lifecycle hooks (`PostLinearHook`).
   - `ml/layers/peft`: Parameter-Efficient Fine-Tuning (LoRA) implemented as a meta-layer via post-linear hooks.
   - `ml/zoo/transformer`: configurable transformer models (incl. `ArchitectureMuseGlimmer` and `ForwardWithHiddenStates`), autoregressive & speculative text generation (`ml/zoo/transformer/generate`, `generate/sample`, `generate/draft`, incl. `WithTeacherTokens` / `VerifyTeacherForced*` teacher-forced verification), and DFlash/DFlash2 block-diffusion drafters (`ml/zoo/transformer/dflash`).
 - `support`: support libraries, including xsync, xerrors, etc.

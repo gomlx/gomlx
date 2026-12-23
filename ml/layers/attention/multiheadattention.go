@@ -148,8 +148,8 @@ func MultiHeadAttention(scope *model.Scope, query, key, value *Node, numHeads in
 		Panicf("value rank is %d (shape=%s), but MultiHeadAttention requires at least rank 3",
 			valueShape.Rank(), valueShape)
 	}
-	if keyShape.DType != queryShape.DType || keyShape.DType != valueShape.DType {
-		Panicf("key, query and value should have the same dtype, instead got shapes key=%s, query=%s, value=%s",
+	if keyShape.DType != valueShape.DType || !keyShape.DType.IsFloat() || !queryShape.DType.IsFloat() {
+		Panicf("key and value must have the same float dtype and query must be float, instead got shapes key=%s, query=%s, value=%s",
 			keyShape, queryShape, valueShape)
 	}
 	if !reflect.DeepEqual(keyShape.Dimensions[:keyShape.Rank()-1], valueShape.Dimensions[:valueShape.Rank()-1]) {
@@ -512,22 +512,49 @@ func (b *MultiHeadAttentionBuilder) doneInternal(wantCoefficients bool) (attenti
 		mask = LogicalAnd(mask, padMask)
 		querySeqLen, kvSeqLen = nil, nil
 	}
-	attentionOutput, attentionCoefficients = Core(projectedQuery, projectedKey, projectedValue, b.layout, CoreOptions{
+	// Support mixed-precision KV caches (e.g., Float32 model activations with Float16/BFloat16
+	// pre-projected KV cache tensors): cast query (and float mask/bias) to the KV cache dtype
+	// so fused SDPA runs natively in the cache dtype, then cast attentionOutput back to the
+	// query's original dtype before output gating and the output projection.
+	origDType := projectedQuery.DType()
+	kvDType := projectedKey.DType()
+	sdpaQuery := projectedQuery
+	sdpaValue := projectedValue
+	sdpaMask := mask
+	sdpaBias := b.attentionBias
+	if sdpaValue.DType() != kvDType {
+		sdpaValue = ConvertDType(sdpaValue, kvDType)
+	}
+	if sdpaQuery.DType() != kvDType {
+		sdpaQuery = ConvertDType(sdpaQuery, kvDType)
+		if sdpaMask != nil && sdpaMask.DType() != dtypes.Bool && sdpaMask.DType() != kvDType {
+			sdpaMask = ConvertDType(sdpaMask, kvDType)
+		}
+		if sdpaBias != nil && sdpaBias.DType() != kvDType {
+			sdpaBias = ConvertDType(sdpaBias, kvDType)
+		}
+	}
+
+	attentionOutput, attentionCoefficients = Core(sdpaQuery, projectedKey, sdpaValue, b.layout, CoreOptions{
 		DisableFusion: !b.useFusion,
 
 		Scale:            scale,
 		WantCoefficients: wantCoefficients,
 		ScoreSoftCap:     b.scoreSoftCap,
 
-		AttentionMask: mask,
+		AttentionMask: sdpaMask,
 		UseCausalMask: useCausalMask,
 		QuerySeqLen:   querySeqLen,
 		KVSeqLen:      kvSeqLen,
-		AttentionBias: b.attentionBias,
+		AttentionBias: sdpaBias,
 
 		Scope:       b.scope,
 		DropoutRate: b.dropoutRate,
 	})
+
+	if attentionOutput.DType() != origDType {
+		attentionOutput = ConvertDType(attentionOutput, origDType)
+	}
 
 	// Merge [numHeads, valueDim] into one axis and unflatten query inner dims if needed.
 	// attentionOutput: [batch, q_flat, heads, value_dim] -> [batch, <query_elements>, numHeads*valueDim]

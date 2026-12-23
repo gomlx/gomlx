@@ -15,8 +15,8 @@ import (
 // convFinishState carries the side-1 (post-sublayer) base kernel and dynamic coefficients
 // computed during groupedDynamicConvPrepare so groupedDynamicConvFinish avoids re-fetching variables.
 type convFinishState struct {
-	baseFinish *Node // [taps, hiddenSize]
-	dynFinish  *Node // [B, S, taps, numGroups]
+	baseFinish *Node // [taps, numGroups, groupSize]
+	dynFlat    *Node // [B, S, 2*taps*numGroups]
 }
 
 // baseKernelInitializer initializes base_kernel of shape [2, taps, hiddenSize] as an exact
@@ -64,8 +64,9 @@ func groupedDynamicConvPrepare(
 	if baseKernel.DType() != x.DType() {
 		baseKernel = ConvertDType(baseKernel, x.DType())
 	}
-	basePrep := Squeeze(Slice(baseKernel, AxisElem(0), AxisRange(), AxisRange()), 0)   // [taps, hiddenSize]
-	baseFinish := Squeeze(Slice(baseKernel, AxisElem(1), AxisRange(), AxisRange()), 0) // [taps, hiddenSize]
+	baseGrouped := Reshape(baseKernel, 2, taps, numGroups, groupSize)
+	basePrep := Squeeze(Slice(baseGrouped, AxisElem(0), AxisRange(), AxisRange(), AxisRange()), 0)   // [taps, G, C]
+	baseFinish := Squeeze(Slice(baseGrouped, AxisElem(1), AxisRange(), AxisRange(), AxisRange()), 0) // [taps, G, C]
 
 	layout := compute.DenseLayoutInputOutputs
 	if transposedWeights {
@@ -80,35 +81,34 @@ func groupedDynamicConvPrepare(
 		WithLayout(layout).
 		Done()
 
-	batchSpec := DimensionSpecFor(x, 0)
-	seqSpec := DimensionSpecFor(x, 1)
-	dyn := DynamicReshape(dynFlat, batchSpec, seqSpec, StaticDim(2), StaticDim(taps), StaticDim(numGroups))
-	dynPrep := Squeeze(Slice(dyn, AxisRange(), AxisRange(), AxisElem(0), AxisRange(), AxisRange()), 2)   // [B, S, taps, numGroups]
-	dynFinish := Squeeze(Slice(dyn, AxisRange(), AxisRange(), AxisElem(1), AxisRange(), AxisRange()), 2) // [B, S, taps, numGroups]
-
-	convolved = applyGroupedDynamicCausalConv(x, dynPrep, basePrep, taps, groupSize)
-	return convolved, convFinishState{baseFinish: baseFinish, dynFinish: dynFinish}
+	convolved = applyGroupedDynamicCausalConv(x, dynFlat, basePrep, 0, taps, groupSize)
+	return convolved, convFinishState{baseFinish: baseFinish, dynFlat: dynFlat}
 }
 
 // groupedDynamicConvFinish runs the post-sublayer (side 1) grouped dynamic causal convolution
-// using the baseFinish kernel and dynFinish coefficients computed during groupedDynamicConvPrepare.
+// using the baseFinish kernel and dynFlat coefficients computed during groupedDynamicConvPrepare.
 func groupedDynamicConvFinish(
 	h *Node,
 	state convFinishState,
 	taps, groupSize int,
 ) *Node {
-	return applyGroupedDynamicCausalConv(h, state.dynFinish, state.baseFinish, taps, groupSize)
+	return applyGroupedDynamicCausalConv(h, state.dynFlat, state.baseFinish, taps, taps, groupSize)
 }
 
 // applyGroupedDynamicCausalConv computes the block-local causal depthwise convolution:
 //
-//	y[b, t, g*G + c] = sum_{k=0}^{taps-1} (baseKernel[k, g*G + c] + dynWeights[b, t, k, g]) * x[b, t-k, g*G + c]
+//	y[b, t, g*G + c] = sum_{k=0}^{taps-1} (baseGrouped[k, g, c] + dynFlat[b, t, (sideTapOffset+k)*numGroups + g]) * x[b, t-k, g*G + c]
 //
 // where x[b, t-k, :] = 0 for t-k < 0 (strictly respecting draft block boundaries).
+//
+// Operates directly on the 4D [B, S, numGroups, groupSize] view of x with implicit broadcasting
+// for each tap, avoiding materializing a 5D [B, S, taps, numGroups, groupSize] effective kernel
+// so backends can fuse Add(baseK, dynK) * xK + acc into a single elementwise kernel.
 func applyGroupedDynamicCausalConv(
 	x *Node,
-	dynWeights *Node,
-	baseKernel *Node,
+	dynFlat *Node,
+	baseGrouped *Node,
+	sideTapOffset int,
 	taps, groupSize int,
 ) *Node {
 	g := x.Graph()
@@ -118,33 +118,37 @@ func applyGroupedDynamicCausalConv(
 	batchSpec := DimensionSpecFor(x, 0)
 	seqSpec := DimensionSpecFor(x, 1)
 
-	if dynWeights.DType() != x.DType() {
-		dynWeights = ConvertDType(dynWeights, x.DType())
+	if dynFlat.DType() != x.DType() {
+		dynFlat = ConvertDType(dynFlat, x.DType())
 	}
-	if baseKernel.DType() != x.DType() {
-		baseKernel = ConvertDType(baseKernel, x.DType())
+	if baseGrouped.DType() != x.DType() {
+		baseGrouped = ConvertDType(baseGrouped, x.DType())
 	}
 
-	// Combine static baseKernel [taps, numGroups, groupSize] with dynamic per-group
-	// correction [B, S, taps, numGroups] -> [B, S, taps, hiddenSize].
-	baseGrouped := Reshape(baseKernel, taps, numGroups, groupSize)
-	effGrouped := Add(
-		DynamicBroadcastInDim(baseGrouped, []int{2, 3, 4}, batchSpec, seqSpec, StaticDim(taps), StaticDim(numGroups), StaticDim(groupSize)),
-		DynamicBroadcastInDim(dynWeights, []int{0, 1, 2, 3}, batchSpec, seqSpec, StaticDim(taps), StaticDim(numGroups), StaticDim(groupSize)),
-	)
-	effKernel := DynamicReshape(effGrouped, batchSpec, seqSpec, StaticDim(taps), StaticDim(hiddenSize))
+	xGrouped := DynamicReshape(x, batchSpec, seqSpec, StaticDim(numGroups), StaticDim(groupSize))
+	zero := ScalarZero(g, x.DType())
 
 	var acc *Node
-	zero := ScalarZero(g, x.DType())
 	for k := range taps {
-		wK := Squeeze(Slice(effKernel, AxisRange(), AxisRange(), AxisElem(k), AxisRange()), 2) // [B, S, H]
+		if seqLen != shapes.DynamicDim && k >= seqLen {
+			continue
+		}
+		// baseK: [1, 1, numGroups, groupSize], dynK: [B, S, numGroups, 1] -> Add broadcasts to [B, S, G, C].
+		baseK := Reshape(Slice(baseGrouped, AxisElem(k), AxisRange(), AxisRange()), 1, 1, numGroups, groupSize)
+		dynStart := (sideTapOffset + k) * numGroups
+		dynK := ExpandDims(Slice(dynFlat, AxisRange(), AxisRange(), AxisRange(dynStart, dynStart+numGroups)), -1)
+		wK := Add(baseK, dynK)
+
 		var xK *Node
 		if k == 0 {
-			xK = x
+			xK = xGrouped
+		} else if seqLen != shapes.DynamicDim {
+			// Causal left shift by k within the block: take prefix [0, seqLen-k) and left-pad k zeros.
+			xPrefix := Slice(xGrouped, AxisRange(), AxisRange(0, seqLen-k), AxisRange(), AxisRange())
+			xK = Pad(xPrefix, zero, PadAxis{}, PadAxis{Start: k}, PadAxis{}, PadAxis{})
 		} else {
-			// Causal left shift by k within the block: pad k zeros on the left, drop last k positions.
-			padded := Pad(x, zero, PadAxis{}, PadAxis{Start: k}, PadAxis{})
-			xK = Slice(padded, AxisRange(), AxisRange(0, seqLen), AxisRange())
+			padded := Pad(xGrouped, zero, PadAxis{}, PadAxis{Start: k}, PadAxis{}, PadAxis{})
+			xK = Slice(padded, AxisRange(), AxisRange(0, seqLen), AxisRange(), AxisRange())
 		}
 		term := Mul(xK, wK)
 		if acc == nil {
@@ -153,5 +157,5 @@ func applyGroupedDynamicCausalConv(
 			acc = Add(acc, term)
 		}
 	}
-	return acc
+	return DynamicReshape(acc, batchSpec, seqSpec, StaticDim(hiddenSize))
 }

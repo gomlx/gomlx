@@ -637,6 +637,90 @@ func TestDrafter_UnslicedHiddenMatchesSlicedExact(t *testing.T) {
 	}
 }
 
+func TestDrafter_HalfPrecisionKVCache(t *testing.T) {
+	backend, err := gobackend.New("")
+	require.NoError(t, err)
+	defer backend.Finalize()
+
+	const (
+		vocabSize  = 32
+		hiddenSize = 24
+		numLayers  = 2
+		numHeads   = 4
+		numKVHeads = 2
+		headDim    = 6
+		blockSize  = 4
+		slidingWin = 8
+	)
+	targetLayers := []int{0, 1}
+	featDim := len(targetLayers) * hiddenSize
+
+	store := model.NewStore()
+	store.SetParam(model.ParamInitialSeed, int64(123))
+
+	newDM := func(kvDT dtypes.DType) *Model {
+		m := New(store.RootScope().In("dflash")).
+			WithVocabSize(vocabSize).
+			WithHiddenSize(hiddenSize).
+			WithIntermediateSize(48).
+			WithNumLayers(numLayers).
+			WithNumHeads(numHeads).
+			WithNumKVHeads(numKVHeads).
+			WithHeadDim(headDim).
+			WithSlidingWindow(slidingWin).
+			WithRoPE(10000).
+			WithQKNorm(true).
+			WithTransposedWeights(true).
+			WithBlockSize(blockSize).
+			WithMaskTokenID(31).
+			WithTargetLayerIDs(targetLayers).
+			WithConv(2, 6).
+			WithCandidateSelector(8, 4)
+		if kvDT != dtypes.InvalidDType {
+			m.WithKVCacheDType(kvDT)
+		}
+		return m
+	}
+
+	drafterF32 := NewDrafter(newDM(dtypes.InvalidDType))
+	defer drafterF32.Finalize()
+
+	promptH := makeHiddenTensor(1, 5, featDim, 0.05)
+	defer promptH.FinalizeAll()
+	incH := makeHiddenTensor(1, blockSize, featDim, 0.05)
+	defer incH.FinalizeAll()
+
+	wantBlk0, _, err := drafterF32.Propose(backend, 3, 5, promptH)
+	require.NoError(t, err)
+	wantBlk1, _, err := drafterF32.Propose(backend, 7, 7, incH)
+	require.NoError(t, err)
+
+	for _, kvDT := range []dtypes.DType{dtypes.Float16, dtypes.BFloat16} {
+		t.Run(kvDT.String(), func(t *testing.T) {
+			drafterHalf := NewDrafter(newDM(kvDT))
+			defer drafterHalf.Finalize()
+
+			gotBlk0, _, err := drafterHalf.Propose(backend, 3, 5, promptH)
+			require.NoError(t, err)
+			require.Len(t, gotBlk0, blockSize)
+			assert.Equal(t, int32(3), gotBlk0[0])
+
+			// Verify KV cache tensors were actually allocated in half precision.
+			for path, ct := range drafterHalf.kvCacheTensors {
+				assert.Equalf(t, kvDT, ct.Shape().DType, "draft KV tensor %s dtype", path)
+			}
+
+			gotBlk1, _, err := drafterHalf.Propose(backend, 7, 7, incH)
+			require.NoError(t, err)
+			require.Len(t, gotBlk1, blockSize)
+			assert.Equal(t, int32(7), gotBlk1[0])
+			// With well-separated logits or small dims, half-precision KV cache matches F32 tokens.
+			assert.Equal(t, wantBlk0, gotBlk0)
+			assert.Equal(t, wantBlk1, gotBlk1)
+		})
+	}
+}
+
 func makeHiddenTensor(batch, seqLen, hiddenDim int, scale float32) *tensors.Tensor {
 	data := make([]float32, batch*seqLen*hiddenDim)
 	for i := range data {
