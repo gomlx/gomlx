@@ -127,7 +127,7 @@ wg.Go(func() { bkt.Run(inCh, outCh) })
 
 `models/transformer` reads HuggingFace model configs (`config.json`, `config_sentence_transformers.json`, `modules.json`, `1_Pooling/config.json`) — or synthesizes them from GGUF metadata — loads weights into a GoMLX `model.Store`, and constructs GoMLX computation graphs via `github.com/gomlx/gomlx/ml/zoo/transformer`.
 
-Supports both **SafeTensors** and **GGUF** (including native `Float16`/`BFloat16` unquantized GGUF as well as GGML K-quants) transparently across encoder (BERT, Nomic-BERT, Jina-BERT) and decoder/hybrid (Gemma / Gemma 2 / Gemma 3 / Gemma 4, LLaMA, Qwen, **Qwen3.5** hybrid Gated DeltaNet + gated attention, KaLM) architectures.
+Supports **SafeTensors** (including ModelOpt NVFP4 via `compute.QuantFP4`) and **GGUF** (including native `Float16`/`BFloat16` unquantized GGUF as well as GGML K-quants) transparently across encoder (BERT, Nomic-BERT, Jina-BERT) and decoder/hybrid (Gemma / Gemma 2 / Gemma 3 / Gemma 4, LLaMA, Qwen, **Qwen3.5** hybrid Gated DeltaNet + gated attention, **Muse Glimmer**, KaLM) architectures.
 
 ```go
 repo := hub.New("tencent/KaLM-Embedding-Gemma3-12B-2511").WithAuth(os.Getenv("HF_TOKEN"))

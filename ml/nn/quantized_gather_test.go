@@ -420,6 +420,78 @@ func TestQuantizedGather_Linear_And_NF4(t *testing.T) {
 			}
 		})
 
+		t.Run("PackedUint8_QuantFP4", func(t *testing.T) {
+			packedW := [][]uint8{
+				{0x70, 0x3F}, // {0, 7, 15, 3}
+				{0xA2, 0xE5}, // {2, 10, 5, 14}
+			}
+			scales := [][]float32{{0.5, 2.0}, {1.0, 0.25}}
+			want0 := []float32{
+				compute.FP4E2M1LookupTable[0] * 0.5,
+				compute.FP4E2M1LookupTable[7] * 0.5,
+				compute.FP4E2M1LookupTable[15] * 2.0,
+				compute.FP4E2M1LookupTable[3] * 2.0,
+			}
+			want1 := []float32{
+				compute.FP4E2M1LookupTable[2] * 1.0,
+				compute.FP4E2M1LookupTable[10] * 1.0,
+				compute.FP4E2M1LookupTable[5] * 0.25,
+				compute.FP4E2M1LookupTable[14] * 0.25,
+			}
+			for _, fusion := range []string{"true", "false"} {
+				t.Run("fusion="+fusion, func(t *testing.T) {
+					t.Setenv(FusionEnv, fusion)
+					graphtest.RunTestGraphFnWithBackend(t, "packed_fp4", backend, func(g *Graph) ([]*Node, []*Node) {
+						w := Const(g, packedW)
+						y := nn.QuantizedGather(w, Const(g, [][]int32{{1}, {0}}), &Quantization{
+							Scheme:      compute.QuantFP4,
+							Scale:       Const(g, scales),
+							BlockAxis:   1,
+							BlockSize:   2,
+							PackedDType: dtypes.Uint4,
+						})
+						return []*Node{w}, []*Node{y}
+					}, []any{[][]float32{want1, want0}}, 1e-5)
+				})
+			}
+		})
+
+		t.Run("RawUint8_QuantFP4_MasksLowNibble", func(t *testing.T) {
+			// Upper nibble bits must be masked off consistently across fused and decomposed paths.
+			rawW := [][]uint8{
+				{0xF0, 0xA7, 0x3F, 0x83}, // low nibbles: {0, 7, 15, 3}
+				{0x12, 0xCA, 0x45, 0xFE}, // low nibbles: {2, 10, 5, 14}
+			}
+			scales := [][]float32{{0.5, 2.0}, {1.0, 0.25}}
+			want0 := []float32{
+				compute.FP4E2M1LookupTable[0] * 0.5,
+				compute.FP4E2M1LookupTable[7] * 0.5,
+				compute.FP4E2M1LookupTable[15] * 2.0,
+				compute.FP4E2M1LookupTable[3] * 2.0,
+			}
+			want1 := []float32{
+				compute.FP4E2M1LookupTable[2] * 1.0,
+				compute.FP4E2M1LookupTable[10] * 1.0,
+				compute.FP4E2M1LookupTable[5] * 0.25,
+				compute.FP4E2M1LookupTable[14] * 0.25,
+			}
+			for _, fusion := range []string{"true", "false"} {
+				t.Run("fusion="+fusion, func(t *testing.T) {
+					t.Setenv(FusionEnv, fusion)
+					graphtest.RunTestGraphFnWithBackend(t, "raw_u8_fp4", backend, func(g *Graph) ([]*Node, []*Node) {
+						w := Const(g, rawW)
+						y := nn.QuantizedGather(w, Const(g, [][]int32{{1}, {0}}), &Quantization{
+							Scheme:    compute.QuantFP4,
+							Scale:     Const(g, scales),
+							BlockAxis: 1,
+							BlockSize: 2,
+						})
+						return []*Node{w}, []*Node{y}
+					}, []any{[][]float32{want1, want0}}, 1e-5)
+				})
+			}
+		})
+
 		if !backend.Capabilities().DTypes[dtypes.Uint4] {
 			return
 		}
@@ -545,6 +617,41 @@ func TestQuantizedGather_Linear_And_NF4(t *testing.T) {
 						w := Reshape(Bitcast(Const(g, packedW), dtypes.Uint4), 2, 4)
 						y := nn.QuantizedGather(w, Const(g, [][]int32{{1}, {0}}), &Quantization{
 							Scheme:    compute.QuantNF4,
+							Scale:     Const(g, scalesData),
+							BlockAxis: 1,
+							BlockSize: 2,
+						})
+						return []*Node{w}, []*Node{y}
+					}, []any{[][]float32{want1, want0}}, 1e-5)
+				})
+			}
+		})
+
+		t.Run("FP4_Uint4", func(t *testing.T) {
+			packedW := [][]uint8{
+				{0x70, 0x3F}, // {0, 7, 15, 3}
+				{0xA2, 0xE5}, // {2, 10, 5, 14}
+			}
+			scalesData := [][]float32{{0.5, 2.0}, {1.0, 0.25}}
+			want0 := []float32{
+				compute.FP4E2M1LookupTable[0] * 0.5,
+				compute.FP4E2M1LookupTable[7] * 0.5,
+				compute.FP4E2M1LookupTable[15] * 2.0,
+				compute.FP4E2M1LookupTable[3] * 2.0,
+			}
+			want1 := []float32{
+				compute.FP4E2M1LookupTable[2] * 1.0,
+				compute.FP4E2M1LookupTable[10] * 1.0,
+				compute.FP4E2M1LookupTable[5] * 0.25,
+				compute.FP4E2M1LookupTable[14] * 0.25,
+			}
+			for _, fusion := range []string{"true", "false"} {
+				t.Run("fusion="+fusion, func(t *testing.T) {
+					t.Setenv(FusionEnv, fusion)
+					graphtest.RunTestGraphFnWithBackend(t, "fp4", backend, func(g *Graph) ([]*Node, []*Node) {
+						w := Reshape(Bitcast(Const(g, packedW), dtypes.Uint4), 2, 4)
+						y := nn.QuantizedGather(w, Const(g, [][]int32{{1}, {0}}), &Quantization{
+							Scheme:    compute.QuantFP4,
 							Scale:     Const(g, scalesData),
 							BlockAxis: 1,
 							BlockSize: 2,

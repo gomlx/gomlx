@@ -4,6 +4,8 @@ package transformer
 
 import (
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/gomlx/compute/dtypes"
@@ -735,4 +737,219 @@ func TestZeroCopyDynamicPrefill(t *testing.T) {
 		assert.InDeltaSlice(t, refLogits[0][wantPos], prefillOuts[0].Value().([][][]float32)[0][0], 1e-4,
 			"dynamic prefill mismatch for prompt length %d", len(prompt))
 	}
+}
+
+func TestArchitectureMuseGlimmer(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+
+	t.Run("ArchitectureEnumRoundTrip", func(t *testing.T) {
+		arch, err := ArchitectureString("MuseGlimmer")
+		require.NoError(t, err)
+		assert.Equal(t, ArchitectureMuseGlimmer, arch)
+		archLower, err := ArchitectureString("museglimmer")
+		require.NoError(t, err)
+		assert.Equal(t, ArchitectureMuseGlimmer, archLower)
+
+		store := model.NewStore()
+		store.SetParam(model.ScopeSeparator+ParamArchitecture, "MuseGlimmer")
+		m := New(store.RootScope())
+		assert.Equal(t, ArchitectureMuseGlimmer, m.Architecture)
+		assert.False(t, m.ScaleTokenEmbeddings)
+	})
+
+	t.Run("ScalelessNorms_OutputGate_iRoPE_KVCacheParity", func(t *testing.T) {
+		store := model.NewStore()
+		store.SetParam(model.ParamInitialSeed, int64(42))
+		tol := 1e-4
+		if strings.Contains(strings.ToLower(backend.Description()), "cuda") {
+			// xla:cuda enables TF32 by default (10-bit mantissa), which introduces ~1e-3 matmul rounding
+			// differences between full-sequence prefill and single-token decode shapes.
+			tol = 5e-3
+		}
+		buildModel := func(scope *model.Scope, kv *kvcache.KVCache, qkScaleless bool) *Model {
+			m := New(scope).
+				WithArchitecture(ArchitectureMuseGlimmer).
+				WithVocabSize(64).
+				WithEmbedDim(32).
+				WithNumLayers(2).
+				WithNumHeads(4).
+				WithNumKVHeads(2).
+				WithHeadDim(8).
+				WithFFNDim(64).
+				WithNormalization(layers.NormalizationRMSNorm).
+				WithEmbedNormalization(layers.NormalizationRMSNorm).
+				WithEmbedNormScaleless(true).
+				WithQKNormScaleless(qkScaleless).
+				WithNormEpsilon(1e-5).
+				WithPostNormEpsilon(1e-8).
+				WithRMSNormOffset(1.0).
+				WithFinalNormalization(layers.NormalizationRMSNorm).
+				WithFinalNormOffset(0.0).
+				WithFinalLogitScale(0.25).
+				WithFinalLogitSoftCap(15.0).
+				WithBias(false).
+				WithCausalMask(true).
+				WithTransposedWeights(true).
+				WithSlidingWindow(8).
+				WithLayerTypes([]LayerType{LocalLayer, GlobalLayer}).
+				WithLayerPositionalEncoder(0, pos.NewRoPE(10000)) // iRoPE: layer 0 RoPE, layer 1 NoPE
+			if kv != nil {
+				m.KVCache = kv
+			}
+			return m
+		}
+
+		// 1. Uncached full-sequence reference.
+		refExec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) *Node {
+			m := buildModel(scope, nil, true)
+			logits, _ := m.Forward(tokens, CallOptions{})
+			return logits
+		})
+		refLogits := refExec.MustCall([][]int32{{1, 2, 3, 4, 5}})[0].Value().([][][]float32)
+		require.Len(t, refLogits, 1)
+		require.Len(t, refLogits[0], 5)
+		require.Len(t, refLogits[0][0], 64)
+
+		// Verify Muse Glimmer variable structure:
+		// - Scaleless embed_norm and QK-norm omit learned scale variables.
+		// - Separate attention output gate projection is created per layer.
+		assert.Nil(t, store.GetVariable("/embed_norm/rms_norm/scale"))
+		assert.Nil(t, store.GetVariable("/layer_0/self_attn/MultiHeadAttention/query/rms_norm/scale"))
+		assert.Nil(t, store.GetVariable("/layer_0/self_attn/MultiHeadAttention/key/rms_norm/scale"))
+		require.NotNil(t, store.GetVariable("/layer_0/self_attn/MultiHeadAttention/gate/dense/weights"))
+		require.NotNil(t, store.GetVariable("/layer_1/self_attn/MultiHeadAttention/gate/dense/weights"))
+		assert.Equal(t, []int{32, 32}, store.GetVariable("/layer_0/self_attn/MultiHeadAttention/gate/dense/weights").Shape().Dimensions)
+		require.NotNil(t, store.GetVariable("/final_norm/rms_norm/scale"))
+
+		// 2. Cached prefill [1, 2, 3, 4] + single-token decode [5] matches uncached reference.
+		kv := kvcache.NewKVCache().
+			WithSinkPositions(0).
+			WithLayerTypes(map[string]attention.LayerType{
+				"/layer_0/self_attn": attention.LocalLayer,
+				"/layer_1/self_attn": attention.GlobalLayer,
+			}).
+			WithMaxSeqLenPerLayerType([]int{32, 8}).
+			WithMinSeqLenPerLayerType([]int{32, 8})
+		kv.WithOrderedScopes([]string{"/layer_0/self_attn", "/layer_1/self_attn"})
+		kvTensors := kv.InitializeTensors(1, 2, 8, dtypes.Float32, 32)
+		kvSerialized, err := kv.SerializeTensors(kvTensors)
+		require.NoError(t, err)
+
+		prefillExec := model.MustNewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+			tokens := inputs[0]
+			cache := kv.DeserializeNodes(inputs[1:])
+			m := buildModel(scope, kv, true)
+			logits, updated := m.Forward(tokens, CallOptions{
+				PositionIds:         Const(tokens.Graph(), int32(0)),
+				Cache:               cache,
+				OnlyLastTokenLogits: true,
+			})
+			ser, err := kv.SerializeNodes(updated)
+			require.NoError(t, err)
+			return append([]*Node{logits}, ser...)
+		})
+		prefillInputs := make([]any, 1+len(kvSerialized))
+		prefillInputs[0] = [][]int32{{1, 2, 3, 4}}
+		for i, kt := range kvSerialized {
+			prefillInputs[i+1] = kt
+		}
+		prefillOuts := prefillExec.MustCall(prefillInputs...)
+		assert.InDeltaSlice(t, refLogits[0][3], prefillOuts[0].Value().([][][]float32)[0][0], tol)
+
+		decodeExec := model.MustNewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+			token := inputs[0]
+			posNode := inputs[1]
+			cache := kv.DeserializeNodes(inputs[2:])
+			m := buildModel(scope, kv, true)
+			logits, updated := m.Forward(token, CallOptions{
+				PositionIds:         posNode,
+				Cache:               cache,
+				OnlyLastTokenLogits: true,
+			})
+			ser, err := kv.SerializeNodes(updated)
+			require.NoError(t, err)
+			return append([]*Node{logits}, ser...)
+		})
+		decodeInputs := make([]any, 2+len(prefillOuts)-1)
+		decodeInputs[0] = [][]int32{{5}}
+		decodeInputs[1] = int32(4)
+		for i := range len(prefillOuts) - 1 {
+			decodeInputs[i+2] = prefillOuts[i+1]
+		}
+		decodeOuts := decodeExec.MustCall(decodeInputs...)
+		assert.InDeltaSlice(t, refLogits[0][4], decodeOuts[0].Value().([][][]float32)[0][0], tol)
+
+		// 3. Scaled QK-norm mode (used for GGUF checkpoints) creates query/key scale variables.
+		scaledStore := model.NewStore()
+		scaledExec := model.MustNewExec(backend, scaledStore, func(scope *model.Scope, tokens *Node) *Node {
+			m := buildModel(scope, nil, false)
+			logits, _ := m.Forward(tokens, CallOptions{})
+			return logits
+		})
+		_ = scaledExec.MustCall([][]int32{{1, 2, 3}})
+		require.NotNil(t, scaledStore.GetVariable("/layer_0/self_attn/MultiHeadAttention/query/rms_norm/scale"))
+		require.NotNil(t, scaledStore.GetVariable("/layer_0/self_attn/MultiHeadAttention/key/rms_norm/scale"))
+	})
+
+	t.Run("FinalNormOffset_And_FinalLogitScaleBeforeSoftCap", func(t *testing.T) {
+		store := model.NewStore()
+		store.SetParam(model.ParamInitialSeed, int64(42))
+		const scale = 0.25
+		const softCap = 12.0
+
+		newBase := func(scope *model.Scope) *Model {
+			return New(scope).
+				WithArchitecture(ArchitectureMuseGlimmer).
+				WithVocabSize(32).
+				WithEmbedDim(16).
+				WithNumLayers(1).
+				WithNumHeads(2).
+				WithHeadDim(8).
+				WithFFNDim(32).
+				WithNormalization(layers.NormalizationRMSNorm).
+				WithFinalNormalization(layers.NormalizationRMSNorm).
+				WithRMSNormOffset(1.0).
+				WithEmbedNormalization(layers.NormalizationRMSNorm).
+				WithEmbedNormScaleless(true).
+				WithQKNormScaleless(true).
+				WithBias(false)
+		}
+
+		// Run raw logits (FinalNormOffset=0, no scale, no softcap), scaled+softcapped logits (FinalNormOffset=0),
+		// and default-offset logits (FinalNormOffset inherited from RMSNormOffset=1.0) on the same weights.
+		exec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) (*Node, *Node, *Node) {
+			mRaw := newBase(scope).WithFinalNormOffset(0.0)
+			rawLogits, _ := mRaw.Forward(tokens, CallOptions{})
+
+			mCapped := newBase(scope.ResetVisited()).
+				WithFinalNormOffset(0.0).
+				WithFinalLogitScale(scale).
+				WithFinalLogitSoftCap(softCap)
+			cappedLogits, _ := mCapped.Forward(tokens, CallOptions{})
+
+			mOffset1 := newBase(scope.ResetVisited()) // inherits RMSNormOffset=1.0 for final_norm
+			offset1Logits, _ := mOffset1.Forward(tokens, CallOptions{})
+
+			return rawLogits, cappedLogits, offset1Logits
+		})
+
+		outs := exec.MustCall([][]int32{{1, 2, 3}})
+		raw := outs[0].Value().([][][]float32)[0][2]
+		capped := outs[1].Value().([][][]float32)[0][2]
+		offset1 := outs[2].Value().([][][]float32)[0][2]
+
+		// Verify FinalLogitScale is applied before FinalLogitSoftCap: softCap * tanh((scale * x) / softCap).
+		wantCapped := make([]float32, len(raw))
+		for i, v := range raw {
+			wantCapped[i] = float32(softCap * math.Tanh((scale*float64(v))/softCap))
+		}
+		assert.InDeltaSlice(t, wantCapped, capped, 1e-4)
+
+		// Verify FinalNormOffset=0.0 produces half the magnitude of RMSNormOffset=1.0 (since scale init is 1.0: 1+0=1 vs 1+1=2).
+		wantOffset1 := make([]float32, len(raw))
+		for i, v := range raw {
+			wantOffset1[i] = 2 * v
+		}
+		assert.InDeltaSlice(t, wantOffset1, offset1, 1e-4)
+	})
 }

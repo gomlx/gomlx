@@ -3,9 +3,9 @@
 ## Unreleased
 
 - 2026-12-22:
-  - `ml/nn`, `ml/zoo/transformer`:
-    - Added `compute.QuantFP4` (FP4 E2M1 / NVFP4) support to decomposed `nn.QuantizedDense` and `nn.QuantizedGather`.
-    - Added `ArchitectureMuseGlimmer` to `ml/zoo/transformer` supporting Meta's Muse Glimmer architecture: scaleless embedding RMSNorm (`WithEmbedNormScaleless`), distinct post-norm epsilon (`WithPostNormEpsilon`), weightless or scaled QK-norm (`WithQKNormScaleless`), separate per-head sigmoid attention output gate projection (`self_attn/MultiHeadAttention/gate`), iRoPE (per-layer sliding RoPE / global NoPE), configurable final norm offset (`WithFinalNormOffset`), and final logit pre-scaling (`WithFinalLogitScale`) before `FinalLogitSoftCap`.
+  - `ml/nn`, `ml/model`, `ml/zoo/transformer`:
+    - Added `compute.QuantFP4` (FP4 E2M1 / NVFP4) support to decomposed `nn.QuantizedDense` and `nn.QuantizedGather` (including low-nibble masking for `Uint8` inputs in decomposed `nn.QuantizedGather`), updated `model.Quantization` docstrings, and added unit tests covering fused vs. decomposed forward, gather, and VJP paths.
+    - Added `ArchitectureMuseGlimmer` to `ml/zoo/transformer` supporting Meta's Muse Glimmer architecture: scaleless embedding RMSNorm (`WithEmbedNormScaleless`), distinct post-norm epsilon (`WithPostNormEpsilon`), weightless or scaled QK-norm (`WithQKNormScaleless`), separate per-head sigmoid attention output gate projection (`self_attn/MultiHeadAttention/gate`), iRoPE (per-layer sliding RoPE / global NoPE), configurable final norm offset (`WithFinalNormOffset`), and final logit pre-scaling (`WithFinalLogitScale`) before `FinalLogitSoftCap`, with unit tests in `transformer_test.go`.
 
 - 2026-12-17:
   - `ml/nn`:
