@@ -603,17 +603,27 @@ func (k *KVCache) Update(scope *model.Scope, cache KVCacheNodes, nextK, nextV *N
 	updatedK := prevK
 	updatedV := prevV
 
-	// Fast path: bulk contiguous write at position 0 (standard prefill) when the entire update
-	// fits without wrapping (pVal < maxSeqLen for all tokens, so SinkPositions never triggers).
-	// Replaces 2*updateSeqLen per-token Slice+DynamicUpdateSlice ops with 2 ops, and also
-	// supports dynamic sequence lengths (updateSeqLen == shapes.DynamicDim).
-	if (updateSeqLen == shapes.DynamicDim || (updateSeqLen > 1 && updateSeqLen <= maxSeqLen)) && IsConstZeroInt(position) {
-		idx := makeUpdateIndices(position)
+	// Fast path: bulk contiguous write (standard prefill or prefix-cached suffix prefill) when
+	// the update does not wrap around a sink-preserving ring buffer:
+	//   - At constant position 0 when updateSeqLen is dynamic or fits within maxSeqLen.
+	//   - At a runtime scalar position when SinkPositions == 0 and updateSeqLen is dynamic
+	//     (or > 1 and <= maxSeqLen). For GlobalLayer, writes start at position; for LocalLayer
+	//     (sliding-window ring buffer), writes start at position % cacheSeqLen. The caller must
+	//     ensure a multi-token chunk does not cross a cacheSeqLen wrap boundary on LocalLayers.
+	cacheSeqLen := prevK.Shape().Dimensions[k.seqAxis()]
+	canBulkWrite := (updateSeqLen == shapes.DynamicDim || (updateSeqLen > 1 && updateSeqLen <= maxSeqLen)) &&
+		(IsConstZeroInt(position) || k.SinkPositions == 0)
+	if canBulkWrite {
+		writeStart := position
+		if !IsConstZeroInt(position) && lt == attention.LocalLayer && cacheSeqLen > 0 {
+			writeStart = ModScalar(position, cacheSeqLen)
+		}
+		idx := makeUpdateIndices(writeStart)
 		updatedK = DynamicUpdateSlice(updatedK, nextK, idx)
 		updatedV = DynamicUpdateSlice(updatedV, nextV, idx)
 	} else {
 		if updateSeqLen == shapes.DynamicDim {
-			panic("KVCache.Update: dynamic sequence length is only supported for contiguous prefill at constant position 0")
+			panic("KVCache.Update: dynamic sequence length with non-zero position requires SinkPositions == 0")
 		}
 		for i := 0; i < updateSeqLen; i++ {
 			pVal := position
@@ -777,4 +787,237 @@ func IsConstZeroInt(n *Node) bool {
 	default:
 		return false
 	}
+}
+
+// HasLinearLayers reports whether any configured cache scope uses a fixed-size linear-attention
+// recurrent state (such as Gated DeltaNet).
+func (k *KVCache) HasLinearLayers() bool {
+	for _, scope := range k.OrderedScopes {
+		if k.GetLayerType(scope) == attention.LinearLayer {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSliceable reports whether a KV cache snapshot taken at seqLen tokens can be losslessly
+// truncated (sliced) back to any shorter prefix 0 < prefixLen <= seqLen.
+//
+// It returns false if any layer is a LinearLayer (recurrent state cannot be reversed) or if
+// any LocalLayer sliding-window ring buffer has wrapped (seqLen > maxSeqLen).
+func (k *KVCache) IsSliceable(seqLen int) bool {
+	for _, scope := range k.OrderedScopes {
+		lt := k.GetLayerType(scope)
+		if lt == attention.LinearLayer {
+			return false
+		}
+		if lt == attention.LocalLayer {
+			maxLen := 4096
+			if int(lt) < len(k.MaxSeqLenPerLayerType) {
+				maxLen = k.MaxSeqLenPerLayerType[int(lt)]
+			}
+			if seqLen > maxLen {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// LocalCacheCap returns the minimum cache sequence capacity among all LocalLayer scopes
+// for the given target sequence length, or 0 if there are no LocalLayer scopes.
+func (k *KVCache) LocalCacheCap(targetSeqLen int) int {
+	minCap := 0
+	for _, scope := range k.OrderedScopes {
+		if k.GetLayerType(scope) != attention.LocalLayer {
+			continue
+		}
+		capLen := k.CacheSeqLen(attention.LocalLayer, targetSeqLen)
+		if minCap == 0 || capLen < minCap {
+			minCap = capLen
+		}
+	}
+	return minCap
+}
+
+// ByteSize returns the sum of tensor byte sizes in kv.
+func (k *KVCache) ByteSize(kv KVCacheTensors) int64 {
+	var total int64
+	for _, t := range kv {
+		if t != nil {
+			total += t.Shape().ByteSize()
+		}
+	}
+	return total
+}
+
+// CloneTensors deep-copies all tensors in kv into fresh host-backed tensors.
+// Useful when retaining a snapshot outside a graph execution that donates its cache inputs.
+func (k *KVCache) CloneTensors(kv KVCacheTensors) (KVCacheTensors, error) {
+	cloned := make(KVCacheTensors, len(kv))
+	for key, src := range kv {
+		if src == nil {
+			continue
+		}
+		dst, err := cloneHostTensor(src)
+		if err != nil {
+			finalizeKVTensors(cloned)
+			return nil, errors.Wrapf(err, "failed cloning KV cache tensor %q", key)
+		}
+		cloned[key] = dst
+	}
+	return cloned, nil
+}
+
+// CompactTensors creates a host-backed snapshot of kv containing only the active tokens
+// up to activeSeqLen.
+//
+// For attention layers that have not wrapped (activeSeqLen < tensor seqLen), only the
+// [0, activeSeqLen) slice along the sequence axis is copied, avoiding storing unused padding.
+// For wrapped LocalLayers (activeSeqLen >= tensor seqLen) and LinearLayers, the full tensor
+// is cloned verbatim. Restoring a compacted cache for inference simply requires calling
+// PadTensors(kv, targetSeqLen).
+func (k *KVCache) CompactTensors(kv KVCacheTensors, activeSeqLen int) (KVCacheTensors, error) {
+	if activeSeqLen <= 0 {
+		return nil, errors.Errorf("CompactTensors: activeSeqLen must be > 0, got %d", activeSeqLen)
+	}
+	seqAxis := k.seqAxis()
+	out := make(KVCacheTensors, len(kv))
+	for _, scope := range k.OrderedScopes {
+		lt := k.GetLayerType(scope)
+		s1, s2 := k.suffixesForScope(scope)
+		for _, suffix := range [2]string{s1, s2} {
+			key := scope + suffix
+			src, ok := kv[key]
+			if !ok || src == nil {
+				continue
+			}
+			var (
+				dst *tensors.Tensor
+				err error
+			)
+			if lt == attention.LinearLayer || src.Rank() != 4 || activeSeqLen >= src.Shape().Dimensions[seqAxis] {
+				dst, err = cloneHostTensor(src)
+			} else if k.Layout == attention.LayoutBSHD {
+				dst, err = sliceTensor4DBSHD(src, activeSeqLen)
+			} else {
+				dst, err = sliceTensor4DBHSD(src, activeSeqLen)
+			}
+			if err != nil {
+				finalizeKVTensors(out)
+				return nil, errors.Wrapf(err, "failed compacting KV cache tensor %q", key)
+			}
+			out[key] = dst
+		}
+	}
+	return out, nil
+}
+
+// SliceTensors truncates a KV cache snapshot taken at currentSeqLen down to prefixLen tokens
+// (0 < prefixLen <= currentSeqLen), returning fresh host-backed tensors.
+//
+// If prefixLen == currentSeqLen, this behaves identically to CompactTensors(kv, currentSeqLen).
+// If prefixLen < currentSeqLen, the cache must be sliceable (IsSliceable(currentSeqLen) == true),
+// meaning no LinearLayers and no wrapped LocalLayers.
+func (k *KVCache) SliceTensors(kv KVCacheTensors, currentSeqLen, prefixLen int) (KVCacheTensors, error) {
+	if prefixLen <= 0 || prefixLen > currentSeqLen {
+		return nil, errors.Errorf("SliceTensors: prefixLen=%d out of range (0, %d]", prefixLen, currentSeqLen)
+	}
+	if prefixLen == currentSeqLen {
+		return k.CompactTensors(kv, currentSeqLen)
+	}
+	if !k.IsSliceable(currentSeqLen) {
+		return nil, errors.Errorf("SliceTensors: cache at length %d is not sliceable (has linear layers or wrapped sliding window)", currentSeqLen)
+	}
+	return k.CompactTensors(kv, prefixLen)
+}
+
+func finalizeKVTensors(kv KVCacheTensors) {
+	for _, t := range kv {
+		if t != nil {
+			t.FinalizeAll()
+		}
+	}
+}
+
+func cloneHostTensor(src *tensors.Tensor) (*tensors.Tensor, error) {
+	dst := tensors.FromShape(src.Shape())
+	var copyErr error
+	err := src.ConstBytes(func(srcBytes []byte) {
+		copyErr = dst.MutableBytes(func(dstBytes []byte) {
+			copy(dstBytes, srcBytes)
+		})
+	})
+	if err != nil {
+		dst.FinalizeAll()
+		return nil, err
+	}
+	if copyErr != nil {
+		dst.FinalizeAll()
+		return nil, copyErr
+	}
+	return dst, nil
+}
+
+func sliceTensor4DBSHD(src *tensors.Tensor, targetSeqLen int) (*tensors.Tensor, error) {
+	shape := src.Shape()
+	B, S, H, D := shape.Dimensions[0], shape.Dimensions[1], shape.Dimensions[2], shape.Dimensions[3]
+	if targetSeqLen >= S {
+		return cloneHostTensor(src)
+	}
+	newShape := shapes.Make(shape.DType, B, targetSeqLen, H, D)
+	dst := tensors.FromShape(newShape)
+	elemSize := int(shape.ByteSize() / int64(shape.Size()))
+	srcStride := S * H * D * elemSize
+	dstStride := targetSeqLen * H * D * elemSize
+	var copyErr error
+	err := src.ConstBytes(func(srcBytes []byte) {
+		copyErr = dst.MutableBytes(func(dstBytes []byte) {
+			for b := range B {
+				copy(dstBytes[b*dstStride:(b+1)*dstStride], srcBytes[b*srcStride:b*srcStride+dstStride])
+			}
+		})
+	})
+	if err != nil {
+		dst.FinalizeAll()
+		return nil, err
+	}
+	if copyErr != nil {
+		dst.FinalizeAll()
+		return nil, copyErr
+	}
+	return dst, nil
+}
+
+func sliceTensor4DBHSD(src *tensors.Tensor, targetSeqLen int) (*tensors.Tensor, error) {
+	shape := src.Shape()
+	B, H, S, D := shape.Dimensions[0], shape.Dimensions[1], shape.Dimensions[2], shape.Dimensions[3]
+	if targetSeqLen >= S {
+		return cloneHostTensor(src)
+	}
+	newShape := shapes.Make(shape.DType, B, H, targetSeqLen, D)
+	dst := tensors.FromShape(newShape)
+	elemSize := int(shape.ByteSize() / int64(shape.Size()))
+	srcStride := S * D * elemSize
+	dstStride := targetSeqLen * D * elemSize
+	var copyErr error
+	err := src.ConstBytes(func(srcBytes []byte) {
+		copyErr = dst.MutableBytes(func(dstBytes []byte) {
+			for b := range B {
+				for h := range H {
+					bh := b*H + h
+					copy(dstBytes[bh*dstStride:(bh+1)*dstStride], srcBytes[bh*srcStride:bh*srcStride+dstStride])
+				}
+			}
+		})
+	})
+	if err != nil {
+		dst.FinalizeAll()
+		return nil, err
+	}
+	if copyErr != nil {
+		dst.FinalizeAll()
+		return nil, copyErr
+	}
+	return dst, nil
 }

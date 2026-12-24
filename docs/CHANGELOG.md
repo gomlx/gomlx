@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- 2026-12-24:
+  - `ml/layers/attention/kvcache`:
+    - Extended `KVCache.Update` to support dynamic-sequence contiguous writes at non-zero runtime scalar positions when `SinkPositions == 0` (using `position` for global layers and `ModScalar(position, cacheSeqLen)` for local sliding-window layers), enabling chunked prefill and prefix KV-cache resumption with a single dynamic prefill graph.
+    - Added KV-cache snapshot utilities: `HasLinearLayers`, `IsSliceable`, `LocalCacheCap`, `ByteSize`, `CloneTensors`, `CompactTensors`, and `SliceTensors`, with unit tests in `kvcache_snapshot_test.go`.
+    - Added `OnDeviceOps` (`ondevice.go`, `ondevice_test.go`): compiled dynamic-shape GoMLX graph operations (`Compact`, `Slice`, `Clone`, `PrepareForInference`, `SliceAndPadForInference`) using `DynamicPad` and non-aliasing `Add(x, 0)` to compact, slice, clone, and pad KV caches entirely on-device without GPU↔host transfers.
+  - `ml/zoo/transformer/generate`, `ml/zoo/transformer/generate/sample`:
+    - Added host-side logit sampling (`sample.HostOptions`, `sample.SampleLogits` supporting greedy, temperature, top-k, top-p, min-p, repeat penalty, and deterministic seeding without graph recompilation) with tests in `sample/host_test.go`.
+    - Added `DecodeOptions`, `DecodeResult`, `Generator.Generate` (per-request sampling overrides, context cancellation, prefix KV-cache reuse via `InitialKVCache`/`InitialPosition`, chunked prefill via `PrefillChunkSize`, `OnKVCacheCheckpoint` excluded from `PrefillDuration`/`DecodeDuration`, zero-copy `OnFinalKVCache` ownership transfer, and `Const(0)` FlashAttention + on-device greedy `ArgMax` prefill fast path for both standard and speculative draft decoding), and `Generator.Finalize`, with unit tests in `options_test.go`.
+
 - 2026-12-23:
   - `ml/model`:
     - Added `Store.WithKeepUnusedOnDonate(bool)` so multi-`Exec` inference workflows sharing a donated `Store` across disjoint sub-models (e.g., target transformer + DFlash speculative draft model) can donate weights into shared pre-packed backend constants without deleting variables owned by another `Exec`.

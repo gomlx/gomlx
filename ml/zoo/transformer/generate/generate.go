@@ -140,10 +140,18 @@ type Generator struct {
 	// Cached executors to avoid recompilation
 	promptExec                *model.Exec // Cached static-shape executor for processing initial prompt in incremental generation
 	promptExecDynamic         *model.Exec // Cached dynamic-seq_len executor for processing initial prompt without per-length recompilation
+	promptAtPosExecDynamic    *model.Exec // Cached dynamic-seq_len executor for prefill at runtime position >= 0 (returns greedy token + cache)
+	promptAtPosExecStatic     *model.Exec // Cached static-shape executor for prefill at runtime position >= 0
+	promptAtPosLogitsDynamic  *model.Exec // Cached dynamic-seq_len executor for prefill at runtime position >= 0 (returns last-token float32 logits + cache)
+	promptAtPosLogitsStatic   *model.Exec // Cached static-shape executor for prefill at runtime position >= 0 (returns last-token float32 logits + cache)
 	genExec                   *model.Exec // Cached executor for each position in incremental generation
+	genLogitsExec             *model.Exec // Cached single-token decode executor returning float32 logits + cache for flexible host-side sampling
 	draftPromptExec           *model.Exec // Cached static-shape prefill executor for speculative decoding
 	draftPromptExecDynamic    *model.Exec // Cached dynamic-seq_len prefill executor for speculative decoding
+	draftPromptAtPosDynamic   *model.Exec // Cached dynamic-seq_len prefill executor at runtime position >= 0 for speculative decoding (returns logits, hidden, cache)
+	draftPromptAtPosStatic    *model.Exec // Cached static-shape prefill executor at runtime position >= 0 for speculative decoding
 	draftPromptHasHidden      bool        // Whether draftPromptExec outputs captured hidden states at index 1
+	draftPromptAtPosHasHidden bool        // Whether draftPromptAtPosExec outputs captured hidden states at index 1
 	draftVerifyExec           *model.Exec // Cached block verification executor for speculative decoding
 	draftVerifyHasHidden      bool        // Whether draftVerifyExec outputs captured hidden states at index 1
 	naiveExec                 *model.Exec // Cached executor for non-cached full sequence generation
@@ -223,8 +231,13 @@ func (gen *Generator) WithKVCache(kvCache *kvcache.KVCache, numKVHeads, headDim 
 }
 
 func (gen *Generator) wasUsed() bool {
-	return gen.promptExec != nil || gen.promptExecDynamic != nil || gen.genExec != nil ||
-		gen.draftPromptExec != nil || gen.draftPromptExecDynamic != nil || gen.draftVerifyExec != nil ||
+	return gen.promptExec != nil || gen.promptExecDynamic != nil ||
+		gen.promptAtPosExecDynamic != nil || gen.promptAtPosExecStatic != nil ||
+		gen.promptAtPosLogitsDynamic != nil || gen.promptAtPosLogitsStatic != nil ||
+		gen.genExec != nil || gen.genLogitsExec != nil ||
+		gen.draftPromptExec != nil || gen.draftPromptExecDynamic != nil ||
+		gen.draftPromptAtPosDynamic != nil || gen.draftPromptAtPosStatic != nil ||
+		gen.draftVerifyExec != nil ||
 		gen.naiveExec != nil || gen.beamExec != nil || gen.beamKVCacheExec != nil ||
 		gen.updateCurrentSeqExec != nil || gen.growCurrentSeqExec != nil || gen.growCurrentSeqDynamicExec != nil
 }
