@@ -600,7 +600,10 @@ func (gen *Generator) generateOptionsStandard(
 			}, nil
 		}
 
-		localCap := gen.KVCache.LocalCacheCap(max(initSeqLen, promptLen))
+		localCap := 0
+		if gen.KVCache.SinkPositions > 0 {
+			localCap = gen.KVCache.LocalCacheCap(max(initSeqLen, promptLen))
+		}
 		nextPos := gen.nextPrefillChunkEnd(curPos, promptLen, chunkSize, localCap)
 		chunkLen := nextPos - curPos
 		isFinalChunk := nextPos == promptLen

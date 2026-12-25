@@ -405,3 +405,64 @@ func TestKVCacheHalfPrecision(t *testing.T) {
 		})
 	}
 }
+
+func TestRingBufferGatherUpdateMatchesSequential(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+	store := model.NewStore()
+
+	// Sliding-window ring buffer with cap C=4, SinkPositions=0, updated with multi-token
+	// sequences larger than C (S=6 at pos=0, then S=3 at pos=6) must leave the exact same
+	// ring-buffer slots as updating one token at a time.
+	const (
+		C = 4
+		H = 1
+		D = 2
+	)
+	k := NewKVCache().
+		WithLayout(attention.LayoutBSHD).
+		WithSinkPositions(0).
+		WithMaxSeqLenPerLayerType([]int{C, C}).
+		WithMinSeqLenPerLayerType([]int{C, C}).
+		WithLayerTypes(map[string]attention.LayerType{"/layer_0": attention.LocalLayer}).
+		WithOrderedScopes([]string{"/layer_0"})
+
+	execBulk := model.MustNewExec(backend, store, func(s *model.Scope, prevK, prevV, nextK, nextV, pos *Node) (*Node, *Node) {
+		cache := KVCacheNodes{"/layer_0" + KeySuffix: prevK, "/layer_0" + ValueSuffix: prevV}
+		k.Update(s.Store().Scope("/layer_0"), cache, nextK, nextV, pos)
+		return k.Get(cache, "/layer_0")
+	})
+
+	// Build 9 distinct tokens: token t has value [t+1, -(t+1)].
+	makeToks := func(start, count int) *tensors.Tensor {
+		data := make([][][][]float32, 1)
+		data[0] = make([][][]float32, count)
+		for i := range count {
+			v := float32(start + i + 1)
+			data[0][i] = [][]float32{{v, -v}}
+		}
+		return tensors.FromValue(data)
+	}
+
+	initK := tensors.FromShape(shapes.Make(dtypes.Float32, 1, C, H, D))
+	initV := tensors.FromShape(shapes.Make(dtypes.Float32, 1, C, H, D))
+
+	// Bulk: 6 tokens at pos=0 (S > C), then 3 tokens at pos=6 (wrapping around ring).
+	r1 := execBulk.MustCall(initK, initV, makeToks(0, 6), makeToks(0, 6), tensors.FromValue(int32(0)))
+	r2 := execBulk.MustCall(r1[0], r1[1], makeToks(6, 3), makeToks(6, 3), tensors.FromValue(int32(6)))
+
+	// Expected ring slots after writing tokens 0..8:
+	//   pos 8 -> slot 0 (val 9)
+	//   pos 5 -> slot 1 (val 6)
+	//   pos 6 -> slot 2 (val 7)
+	//   pos 7 -> slot 3 (val 8)
+	got1 := r1[0].Value().([][][][]float32)[0]
+	wantAfter6 := []float32{5, 6, 3, 4} // tokens 2,3,4,5 at slots 2,3,0,1
+	for slot, want := range wantAfter6 {
+		assert.InDelta(t, want, got1[slot][0][0], 1e-6, "after S=6 slot %d", slot)
+	}
+	got2 := r2[0].Value().([][][][]float32)[0]
+	wantAfter9 := []float32{9, 6, 7, 8} // tokens 5,6,7,8 at slots 1,2,3,0
+	for slot, want := range wantAfter9 {
+		assert.InDelta(t, want, got2[slot][0][0], 1e-6, "after S=6+3 slot %d", slot)
+	}
+}

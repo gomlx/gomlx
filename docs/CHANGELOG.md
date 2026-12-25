@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 2026-12-25:
+  - `core/graph`:
+    - Added `Eye`, `DynamicEye`, `EyeLike`, and `EyeOptions` in `core/graph/ops_util.go` for constructing 2D (and batched via `EyeLike`) rectangular or square identity/diagonal matrices with optional `DiagonalOffset` (and optional `DType` override in `EyeLike`), supporting both static and dynamic shapes, and refactored `Diagonal` to delegate to `Eye`. Added unit tests in `core/graph/ops_util_test.go`.
+  - `ml/layers/attention/kvcache`, `ml/zoo/transformer`, `ml/zoo/transformer/generate`:
+    - Added `KVCache.updateRingBufferGather` (single exact `GatherAxis` update for sink-free sliding-window ring buffers across any `position >= 0` and static/dynamic `S >= 1`, eliminating per-token `DynamicUpdateSlice` loops), `ConvertToCacheLayout`, and `BuildConcatAttentionMask`.
+    - Fixed sliding-window ring-buffer corruption during multi-token prefill when `promptLen > slidingWindow` (and KV-shared layers such as Gemma 4 layers `15..34`): `buildCachedAttention` now attends on unwrapped `keyProjected/valueProjected` at `position == 0` (sharing the `[B, S, S]` causal+sliding mask in `forwardPassCache` and folding `options.SeqLen`) or on `Concatenate([prevK, nextK])` at `position > 0` before updating the ring buffer, populates `sharedKVs` when `cache != nil`, and lifts `localCap` prefill chunking/dynamic-shape restrictions when `SinkPositions == 0`.
+    - Added `transformer.Model.WithTieWordEmbeddings(bool)` so `LogitsFromEmbeddings` reuses `/token_embed/embeddings` directly (`DenseLayoutOutputsInput`) when `/output/dense/weights` is absent, avoiding duplicating and transposing the vocabulary table in VRAM. Added unit tests in `kvcache_test.go` and `transformer_test.go`.
+
 - 2026-12-24:
   - `ml/layers/attention/kvcache`:
     - Extended `KVCache.Update` to support dynamic-sequence contiguous writes at non-zero runtime scalar positions when `SinkPositions == 0` (using `position` for global layers and `ModScalar(position, cacheSeqLen)` for local sliding-window layers), enabling chunked prefill and prefix KV-cache resumption with a single dynamic prefill graph.

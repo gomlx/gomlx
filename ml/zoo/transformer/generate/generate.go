@@ -1079,7 +1079,7 @@ func (gen *Generator) generateSamplingWithKVCache(
 	minCacheCap := initSeqLen
 	for _, scopePath := range gen.KVCache.OrderedScopes {
 		lt := gen.KVCache.GetLayerType(scopePath)
-		if lt == attention.LinearLayer {
+		if lt == attention.LinearLayer || (lt == attention.LocalLayer && gen.KVCache.SinkPositions == 0) {
 			continue
 		}
 		if capLen := gen.KVCache.CacheSeqLen(lt, initSeqLen); capLen < minCacheCap {
@@ -1608,7 +1608,7 @@ func (gen *Generator) generateBeamSearchWithKVCache(
 	minCacheCap := promptLen
 	for _, scopePath := range gen.KVCache.OrderedScopes {
 		lt := gen.KVCache.GetLayerType(scopePath)
-		if lt == attention.LinearLayer {
+		if lt == attention.LinearLayer || (lt == attention.LocalLayer && gen.KVCache.SinkPositions == 0) {
 			continue
 		}
 		if capLen := gen.KVCache.CacheSeqLen(lt, promptLen); capLen < minCacheCap {

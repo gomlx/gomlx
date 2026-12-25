@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	_ "github.com/gomlx/gomlx/backends/default"
@@ -539,6 +540,17 @@ func TestGemma4DoubleWideMLP(t *testing.T) {
 	require.Equal(t, []int{32, 128}, store.GetVariable("/layer_2/mlp/down_proj/dense/weights").Shape().Dimensions)
 }
 
+// cudaTF32Tolerance returns cudaTol when running on a CUDA backend (xla:cuda or cuda),
+// where NVIDIA Tensor Cores use TF32 (10-bit mantissa) by default for Float32 matmuls,
+// and defaultTol otherwise.
+func cudaTF32Tolerance(backend compute.Backend, defaultTol, cudaTol float64) float64 {
+	if strings.Contains(strings.ToLower(backend.Name()), "cuda") ||
+		strings.Contains(strings.ToLower(backend.Description()), "cuda") {
+		return cudaTol
+	}
+	return defaultTol
+}
+
 func TestOnlyLastTokenLogits(t *testing.T) {
 	backend := testutil.BuildTestBackend()
 	store := model.NewStore()
@@ -565,7 +577,8 @@ func TestOnlyLastTokenLogits(t *testing.T) {
 
 	require.Equal(t, []int{1, 5, 64}, outs[0].Shape().Dimensions)
 	require.Equal(t, []int{1, 1, 64}, outs[1].Shape().Dimensions)
-	assert.InDeltaSlice(t, full[0][4], lastOnly[0][0], 1e-5)
+	tol := cudaTF32Tolerance(backend, 1e-5, 5e-3)
+	assert.InDeltaSlice(t, full[0][4], lastOnly[0][0], tol)
 }
 
 func TestZeroCopyKVCacheDecode(t *testing.T) {
@@ -633,8 +646,9 @@ func TestZeroCopyKVCacheDecode(t *testing.T) {
 		}
 		return res
 	}()...)
+	tol := cudaTF32Tolerance(backend, 1e-4, 1e-2)
 	prefillOuts := prefillExec.MustCall(prefillInputs...)
-	assert.InDeltaSlice(t, refLogits[0][3], prefillOuts[0].Value().([][][]float32)[0][0], 1e-4)
+	assert.InDeltaSlice(t, refLogits[0][3], prefillOuts[0].Value().([][][]float32)[0][0], tol)
 
 	decodeExec := model.MustNewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
 		token := inputs[0]
@@ -658,7 +672,7 @@ func TestZeroCopyKVCacheDecode(t *testing.T) {
 		return res
 	}()...)
 	decodeOuts := decodeExec.MustCall(decodeInputs...)
-	assert.InDeltaSlice(t, refLogits[0][4], decodeOuts[0].Value().([][][]float32)[0][0], 1e-4)
+	assert.InDeltaSlice(t, refLogits[0][4], decodeOuts[0].Value().([][][]float32)[0][0], tol)
 }
 
 func TestZeroCopyDynamicPrefill(t *testing.T) {
@@ -734,7 +748,8 @@ func TestZeroCopyDynamicPrefill(t *testing.T) {
 		}
 		prefillOuts := prefillExec.MustCall(prefillInputs...)
 		wantPos := len(prompt) - 1
-		assert.InDeltaSlice(t, refLogits[0][wantPos], prefillOuts[0].Value().([][][]float32)[0][0], 1e-4,
+		tol := cudaTF32Tolerance(backend, 1e-4, 2e-2)
+		assert.InDeltaSlice(t, refLogits[0][wantPos], prefillOuts[0].Value().([][][]float32)[0][0], tol,
 			"dynamic prefill mismatch for prompt length %d", len(prompt))
 	}
 }
@@ -760,12 +775,7 @@ func TestArchitectureMuseGlimmer(t *testing.T) {
 	t.Run("ScalelessNorms_OutputGate_iRoPE_KVCacheParity", func(t *testing.T) {
 		store := model.NewStore()
 		store.SetParam(model.ParamInitialSeed, int64(42))
-		tol := 1e-4
-		if strings.Contains(strings.ToLower(backend.Description()), "cuda") {
-			// xla:cuda enables TF32 by default (10-bit mantissa), which introduces ~1e-3 matmul rounding
-			// differences between full-sequence prefill and single-token decode shapes.
-			tol = 5e-3
-		}
+		tol := cudaTF32Tolerance(backend, 1e-4, 5e-3)
 		buildModel := func(scope *model.Scope, kv *kvcache.KVCache, qkScaleless bool) *Model {
 			m := New(scope).
 				WithArchitecture(ArchitectureMuseGlimmer).
@@ -1012,4 +1022,116 @@ func TestForwardWithHiddenStates(t *testing.T) {
 		return captured
 	})
 	require.Panics(t, func() { badExec.MustCall([][]int32{{1, 2}}) })
+}
+
+func TestTieWordEmbeddingsAndLongSlidingWindowPrefill(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+
+	// 1. TieWordEmbeddings shares /token_embed/embeddings directly with zero /output/dense/weights
+	//    variable and produces identical logits to an explicit transposed output projection.
+	t.Run("TieWordEmbeddings", func(t *testing.T) {
+		store := model.NewStore()
+		exec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) []*Node {
+			m := New(scope).
+				WithVocabSize(24).
+				WithEmbedDim(16).
+				WithNumLayers(1).
+				WithNumHeads(2).
+				WithHeadDim(8).
+				WithFFNDim(32).
+				WithBias(false).
+				WithTieWordEmbeddings(true)
+			emb, _, _ := m.AllLayers(tokens, CallOptions{})
+			tiedLogits := m.LogitsFromEmbeddings(emb)
+			// Reference: manual matmul with transposed /token_embed/embeddings.
+			wEmb := scope.At("token_embed").GetVariable("embeddings").NodeValue(tokens.Graph())
+			refLogits := Einsum("bse,ve->bsv", emb, wEmb)
+			return []*Node{tiedLogits, refLogits}
+		})
+		outs := exec.MustCall([][]int32{{1, 5, 11}})
+		require.Nil(t, store.GetVariable("/output/dense/weights"), "tied embeddings must not create /output/dense/weights")
+		got := outs[0].Value().([][][]float32)
+		want := outs[1].Value().([][][]float32)
+		tol := cudaTF32Tolerance(backend, 1e-4, 5e-3)
+		for s := range 3 {
+			assert.InDeltaSlice(t, want[0][s], got[0][s], tol)
+		}
+	})
+
+	// 2. Multi-token prefill with promptLen (6) > SlidingWindow (4) on a Gemma4-style model
+	//    with LocalLayer + KV sharing matches token-by-token autoregressive decoding.
+	t.Run("SlidingWindowPrefillWithKVSharing", func(t *testing.T) {
+		store := model.NewStore()
+		const (
+			slidingWin = 4
+			promptLen  = 6
+		)
+		buildModel := func(scope *model.Scope) *Model {
+			m := New(scope).
+				WithArchitecture(ArchitectureGemma4).
+				WithVocabSize(24).
+				WithEmbedDim(16).
+				WithNumLayers(2).
+				WithNumHeads(2).
+				WithNumKVHeads(1).
+				WithHeadDim(8).
+				WithFFNDim(32).
+				WithLayerTypes([]LayerType{LocalLayer, LocalLayer}).
+				WithSlidingWindow(slidingWin).
+				WithNumKVSharedLayers(1).
+				WithNormalization(layers.NormalizationRMSNorm).
+				WithFinalNormalization(layers.NormalizationRMSNorm).
+				WithBias(false).
+				WithTieWordEmbeddings(true)
+			kv := kvcache.NewKVCache().
+				WithLayout(attention.LayoutBSHD).
+				WithSinkPositions(0).
+				WithMaxSeqLenPerLayerType([]int{16, slidingWin}).
+				WithMinSeqLenPerLayerType([]int{4, slidingWin})
+			m.KVCache = kv
+			m.PopulateKVCacheConfigs()
+			return m
+		}
+
+		// Initialize store + KV cache config.
+		initM := buildModel(store.RootScope())
+		kvCfg := initM.KVCache
+		kvScope := kvCfg.OrderedScopes[0]
+
+		// Bulk prefill of 6 tokens (> slidingWin=4) followed by 1 decode token at pos=6.
+		execStep := model.MustNewExec(backend, store, func(scope *model.Scope, tokens, pos, k0, v0 *Node) []*Node {
+			m := buildModel(scope)
+			cache := KVCacheNodes{
+				kvScope + kvcache.KeySuffix:   k0,
+				kvScope + kvcache.ValueSuffix: v0,
+			}
+			logits, updated := m.LogitsWithKVCache(tokens, pos, cache)
+			return []*Node{logits, updated[kvScope+kvcache.KeySuffix], updated[kvScope+kvcache.ValueSuffix]}
+		})
+
+		newEmptyKV := func() (*tensors.Tensor, *tensors.Tensor) {
+			init := kvCfg.InitializeTensors(1, 1, 8, dtypes.Float32, slidingWin)
+			return init[kvScope+kvcache.KeySuffix], init[kvScope+kvcache.ValueSuffix]
+		}
+
+		seq := []int32{2, 4, 7, 1, 9, 3, 5}
+		// Bulk prefill seq[:6], then decode seq[6:7].
+		kBulk, vBulk := newEmptyKV()
+		resBulkPre := execStep.MustCall([][]int32{seq[:promptLen]}, int32(0), kBulk, vBulk)
+		resBulkDec := execStep.MustCall([][]int32{seq[promptLen : promptLen+1]}, int32(promptLen), resBulkPre[1], resBulkPre[2])
+
+		// Token-by-token reference for all 7 tokens.
+		kRef, vRef := newEmptyKV()
+		var lastRefLogits *tensors.Tensor
+		for pos := range len(seq) {
+			res := execStep.MustCall([][]int32{{seq[pos]}}, int32(pos), kRef, vRef)
+			lastRefLogits = res[0]
+			kRef, vRef = res[1], res[2]
+		}
+
+		gotBulk := resBulkDec[0].Value().([][][]float32)[0][0]
+		wantRef := lastRefLogits.Value().([][][]float32)[0][0]
+		tol := cudaTF32Tolerance(backend, 1e-4, 5e-3)
+		assert.InDeltaSlice(t, wantRef, gotBulk, tol)
+	})
 }

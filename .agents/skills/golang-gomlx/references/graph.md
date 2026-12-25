@@ -113,6 +113,8 @@ This table maps common functions from the `core/graph` package to their PyTorch 
 | `DynamicBroadcastToDims(x, specs...)` | Broadcasts `x` to target `DimensionSpec`s with prefix alignment. | `x.expand(...)` |
 | `DynamicIota(g, dtype, axis, specs...)` | Generates a sequence tensor with dynamic target dimensions. | `torch.arange(...)` |
 | `IotaLike(ref, axis)` | Generates a sequence tensor matching `ref` shape. | N/A |
+| `Eye(g, dtype, height, width, options...)` / `DynamicEye(g, dtype, hSpec, wSpec, options...)` | Creates a 2D identity/diagonal matrix (`1`/`true` on the diagonal shifted by `EyeOptions.DiagonalOffset`). | `torch.eye(h, w)` |
+| `EyeLike(ref, options...)` | Creates an identity/diagonal tensor matching `ref` shape (`rank >= 2`, diagonal on last two axes, static or dynamic). | ONNX `EyeLike` |
 | `DynamicPad(x, fillVal, padSpecs...)` | Dynamic padding with runtime padding amounts. | `torch.nn.functional.pad(x, ...)` |
 | `NonZero(x, config...)` | Returns coordinates of non-zero elements (requires dynamic-shape backend; use boolean masking on static-shape backends). | `torch.nonzero(x)` |
 

@@ -605,15 +605,28 @@ func (k *KVCache) Update(scope *model.Scope, cache KVCacheNodes, nextK, nextV *N
 
 	// Fast path: bulk contiguous write (standard prefill or prefix-cached suffix prefill) when
 	// the update does not wrap around a sink-preserving ring buffer:
-	//   - At constant position 0 when updateSeqLen is dynamic or fits within maxSeqLen.
-	//   - At a runtime scalar position when SinkPositions == 0 and updateSeqLen is dynamic
-	//     (or > 1 and <= maxSeqLen). For GlobalLayer, writes start at position; for LocalLayer
-	//     (sliding-window ring buffer), writes start at position % cacheSeqLen. The caller must
-	//     ensure a multi-token chunk does not cross a cacheSeqLen wrap boundary on LocalLayers.
+	//   - GlobalLayer: contiguous DynamicUpdateSlice at position when updateSeqLen is dynamic or fits.
+	//   - LocalLayer (sliding-window ring buffer, SinkPositions == 0):
+	//       * Static single-token decode (updateSeqLen == 1) uses the in-place scalar-modulo
+	//         DynamicUpdateSlice below (fusable into FusedQKVPrep).
+	//       * Static position-0 prefill fitting in cacheSeqLen uses a single in-place DynamicUpdateSlice.
+	//       * Any other multi-token or dynamic update (including prompts > cacheSeqLen and suffix
+	//         prefills crossing a wrap boundary) computes exact ring-buffer slot assignments in a
+	//         single GatherAxis without per-token loops or chunk-boundary constraints.
 	cacheSeqLen := prevK.Shape().Dimensions[k.seqAxis()]
-	canBulkWrite := (updateSeqLen == shapes.DynamicDim || (updateSeqLen > 1 && updateSeqLen <= maxSeqLen)) &&
-		(IsConstZeroInt(position) || k.SinkPositions == 0)
-	if canBulkWrite {
+	seqAxis := k.seqAxis()
+	isLocalRingMulti := lt == attention.LocalLayer && k.SinkPositions == 0 && cacheSeqLen > 0 &&
+		(updateSeqLen == shapes.DynamicDim || updateSeqLen > 1)
+	if isLocalRingMulti {
+		if IsConstZeroInt(position) && updateSeqLen != shapes.DynamicDim && updateSeqLen <= cacheSeqLen {
+			idx := makeUpdateIndices(position)
+			updatedK = DynamicUpdateSlice(updatedK, nextK, idx)
+			updatedV = DynamicUpdateSlice(updatedV, nextV, idx)
+		} else {
+			updatedK, updatedV = k.updateRingBufferGather(prevK, prevV, nextK, nextV, position, seqAxis, cacheSeqLen)
+		}
+	} else if (updateSeqLen == shapes.DynamicDim || (updateSeqLen > 1 && updateSeqLen <= maxSeqLen)) &&
+		(IsConstZeroInt(position) || k.SinkPositions == 0) {
 		writeStart := position
 		if !IsConstZeroInt(position) && lt == attention.LocalLayer && cacheSeqLen > 0 {
 			writeStart = ModScalar(position, cacheSeqLen)
@@ -661,6 +674,157 @@ func (k *KVCache) Update(scope *model.Scope, cache KVCacheNodes, nextK, nextV *N
 
 	cache[kKey] = updatedK
 	cache[vKey] = updatedV
+}
+
+// updateRingBufferGather updates a sink-free ring-buffer KV cache (capacity C = cacheSeqLen)
+// for any multi-token or dynamic-length update starting at position >= 0 using a single GatherAxis.
+//
+// For each cache slot j in [0, C), the latest token position congruent to j (mod C) within
+// [0, position+S-1] is:
+//
+//	lastPos = position + S - 1
+//	lastIdx = lastPos % C
+//	dist    = (lastIdx - j + C) % C   // guaranteed in [0, C-1]
+//	tokPos  = lastPos - dist
+//
+// If tokPos >= position, slot j receives next[tokPos - position]; otherwise slot j retains prev[j].
+// When position is constant 0, prev is empty (unused for slots j >= S), so we gather directly from next.
+func (k *KVCache) updateRingBufferGather(prevK, prevV, nextK, nextV, position *Node, seqAxis, cacheSeqLen int) (*Node, *Node) {
+	g := nextK.Graph()
+	slots := Iota(g, shapes.Make(dtypes.Int32, cacheSeqLen), 0) // [C]
+	posI32 := ConvertDType(position, dtypes.Int32)
+	seqLenI32 := ConvertDType(DimensionSize(nextK, seqAxis), dtypes.Int32)
+	lastPos := SubScalar(Add(posI32, seqLenI32), 1) // >= 0
+	lastIdx := ModScalar(lastPos, cacheSeqLen)      // [0, C-1]
+
+	lastPosBC := BroadcastToShape(lastPos, slots.Shape())
+	lastIdxBC := BroadcastToShape(lastIdx, slots.Shape())
+	dist := ModScalar(AddScalar(Sub(lastIdxBC, slots), cacheSeqLen), cacheSeqLen) // [0, C-1]
+	tokPos := Sub(lastPosBC, dist)
+
+	if IsConstZeroInt(position) {
+		clamped := MaxScalar(tokPos, 0)
+		return GatherAxis(nextK, clamped, seqAxis), GatherAxis(nextV, clamped, seqAxis)
+	}
+
+	posBC := BroadcastToShape(posI32, slots.Shape())
+	fromNew := GreaterOrEqual(tokPos, posBC)
+	newIdx := AddScalar(Sub(tokPos, posBC), cacheSeqLen)
+	gatherIdx := Where(fromNew, newIdx, slots)
+	concatK := Concatenate([]*Node{prevK, nextK}, seqAxis)
+	concatV := Concatenate([]*Node{prevV, nextV}, seqAxis)
+	return GatherAxis(concatK, gatherIdx, seqAxis), GatherAxis(concatV, gatherIdx, seqAxis)
+}
+
+// ConvertToCacheLayout converts a 4D key/value tensor (in either BSHD or BHSD layout) to match
+// the cache's dtype and layout for the given scope path.
+func (k *KVCache) ConvertToCacheLayout(scope *model.Scope, cache KVCacheNodes, nextK, nextV *Node) (*Node, *Node) {
+	path := scope.Scope()
+	prevK := cache[path+KeySuffix]
+	if nextK.DType() != prevK.DType() {
+		nextK = ConvertDType(nextK, prevK.DType())
+	}
+	if nextV.DType() != prevK.DType() {
+		nextV = ConvertDType(nextV, prevK.DType())
+	}
+	if k.Layout == attention.LayoutBSHD {
+		if nextK.Shape().Dimensions[2] != prevK.Shape().Dimensions[2] {
+			if prevK.Shape().Dimensions[2] == 1 {
+				batchSpec := DimensionSpecFor(nextK, 0)
+				seqSpec := DimensionSpecFor(nextK, 2)
+				dimSpec := DimensionSpecFor(nextK, 3)
+				nextK = DynamicReshape(nextK, batchSpec, seqSpec, StaticDim(1), dimSpec)
+				nextV = DynamicReshape(nextV, batchSpec, seqSpec, StaticDim(1), dimSpec)
+			} else {
+				nextK = TransposeAllDims(nextK, 0, 2, 1, 3)
+				nextV = TransposeAllDims(nextV, 0, 2, 1, 3)
+			}
+		}
+	} else {
+		if nextK.Shape().Dimensions[1] != prevK.Shape().Dimensions[1] {
+			if prevK.Shape().Dimensions[1] == 1 {
+				batchSpec := DimensionSpecFor(nextK, 0)
+				seqSpec := DimensionSpecFor(nextK, 1)
+				dimSpec := DimensionSpecFor(nextK, 3)
+				nextK = DynamicReshape(nextK, batchSpec, StaticDim(1), seqSpec, dimSpec)
+				nextV = DynamicReshape(nextV, batchSpec, StaticDim(1), seqSpec, dimSpec)
+			} else {
+				nextK = TransposeAllDims(nextK, 0, 2, 1, 3)
+				nextV = TransposeAllDims(nextV, 0, 2, 1, 3)
+			}
+		}
+	}
+	return nextK, nextV
+}
+
+// BuildConcatAttentionMask builds the exact boolean attention mask of shape [B, qSeqLen, cacheSeqLen+qSeqLen]
+// for attending queries at [position .. position+qSeqLen-1] against the concatenation of the
+// pre-update cache [prevK] (length cacheSeqLen, holding tokens prior to position) and [nextK] (length qSeqLen).
+// This avoids ring-buffer overwrites corrupting earlier queries in multi-token updates.
+func (k *KVCache) BuildConcatAttentionMask(prevKey *Node, query *Node, position *Node, useCausalMask bool, slidingWindow int) *Node {
+	g := query.Graph()
+	seqAxis := k.seqAxis()
+	cacheSeqLen := prevKey.Shape().Dimensions[seqAxis]
+
+	batchSpec := DimensionSpecFor(prevKey, 0)
+	qSeqSpec := DimensionSpecFor(query, 1)
+
+	posI32 := ConvertDType(position, dtypes.Int32)
+	linearSlots := Iota(g, shapes.Make(dtypes.Int32, cacheSeqLen), 0) // [C]
+
+	// Pre-update cache holds tokens [0, min(position, C)) before wrapping, or the most recent C tokens ending at position-1.
+	prevValid := LessThan(linearSlots, MinScalar(posI32, cacheSeqLen))
+	prevIsWrapped := GreaterThan(posI32, Const(g, int32(cacheSeqLen)))
+
+	var prevWrappedAbs *Node
+	if k.SinkPositions > 0 && cacheSeqLen > k.SinkPositions {
+		rollingSize := cacheSeqLen - k.SinkPositions
+		lastPos := MaxScalar(SubScalar(posI32, 1), k.SinkPositions)
+		lastWriteIdx := AddScalar(ModScalar(SubScalar(lastPos, k.SinkPositions), rollingSize), k.SinkPositions)
+		isSink := LessThan(linearSlots, Const(g, int32(k.SinkPositions)))
+		lastIdxBC := BroadcastToShape(lastWriteIdx, linearSlots.Shape())
+		lastPosBC := BroadcastToShape(lastPos, linearSlots.Shape())
+		dist := ModScalar(AddScalar(Sub(lastIdxBC, linearSlots), rollingSize), rollingSize)
+		rollingAbs := Sub(lastPosBC, dist)
+		prevWrappedAbs = Where(isSink, linearSlots, rollingAbs)
+	} else {
+		lastPos := MaxScalar(SubScalar(posI32, 1), 0)
+		lastWriteIdx := ModScalar(lastPos, cacheSeqLen)
+		lastIdxBC := BroadcastToShape(lastWriteIdx, linearSlots.Shape())
+		lastPosBC := BroadcastToShape(lastPos, linearSlots.Shape())
+		dist := ModScalar(AddScalar(Sub(lastIdxBC, linearSlots), cacheSeqLen), cacheSeqLen)
+		prevWrappedAbs = Sub(lastPosBC, dist)
+	}
+	prevAbs := Where(prevIsWrapped, prevWrappedAbs, linearSlots)
+
+	nextValid := DynamicBroadcastInDim(Const(g, true), nil, qSeqSpec)
+	nextAbs := Add(DynamicIota(g, dtypes.Int32, 0, qSeqSpec), posI32)
+
+	allValid := Concatenate([]*Node{prevValid, nextValid}, 0) // [C + S]
+	allAbsK := Concatenate([]*Node{prevAbs, nextAbs}, 0)     // [C + S]
+	concatSpec := DimensionSpecFor(allValid, 0)
+
+	absQ := ExpandDims(nextAbs, -1)   // [S, 1]
+	absK := ExpandDims(allAbsK, 0)    // [1, C + S]
+	mask2D := DynamicBroadcastInDim(allValid, []int{1}, qSeqSpec, concatSpec)
+
+	if useCausalMask {
+		mask2D = LogicalAnd(mask2D, GreaterOrEqual(absQ, absK))
+	}
+	if slidingWindow > 0 {
+		var withinWindow *Node
+		if useCausalMask {
+			withinWindow = LessThan(Sub(absQ, absK), Const(g, int32(slidingWindow)))
+		} else {
+			withinWindow = LessThan(Abs(Sub(absQ, absK)), Const(g, int32(slidingWindow)))
+		}
+		if k.SinkPositions > 0 {
+			withinWindow = LogicalOr(LessThan(absK, Const(g, int32(k.SinkPositions))), withinWindow)
+		}
+		mask2D = LogicalAnd(mask2D, withinWindow)
+	}
+
+	return DynamicBroadcastInDim(mask2D, []int{1, 2}, batchSpec, qSeqSpec, concatSpec)
 }
 
 // Get retrieves the key and value nodes for the specified scope path from the cache map.

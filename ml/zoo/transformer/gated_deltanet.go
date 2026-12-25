@@ -113,7 +113,7 @@ func (m *Model) forwardQwen35SelfAttention(
 	queryProjected, keyProjected = m.applyQKEncoder(layerNum, x, queryProjected, keyProjected, position, false, passCache)
 
 	if cache != nil {
-		return m.buildCachedAttention(selfAttnScope, x, queryProjected, keyProjected, valueProjected, outputGate, position, cache, false, "", layerType, kvHeads, headDim, options)
+		return m.buildCachedAttention(selfAttnScope, layerNum, x, queryProjected, keyProjected, valueProjected, outputGate, position, cache, nil, passCache, false, 0, "", layerType, kvHeads, headDim, options)
 	}
 
 	qReshaped := DynamicReshape(queryProjected, batchSpec, seqSpec, StaticDim(m.NumHeads*headDim))
