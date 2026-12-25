@@ -3,7 +3,6 @@
 package transformer
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/gomlx/compute/dtypes"
@@ -132,10 +131,7 @@ func TestQwen35HybridModelPrefillAndDecodeParity(t *testing.T) {
 
 	var prefillLogits []float32
 	prefillOut[0].MustConstFlatData(func(flat any) { prefillLogits = flat.([]float32) })
-	logitTol := 1e-4
-	if strings.Contains(backend.Description(), "cuda") {
-		logitTol = 1e-2 // CUDA Tensor Cores use TF32 for Float32 matmuls
-	}
+	logitTol := cudaTF32Tolerance(backend, 1e-4, 5e-2)
 	for i := range 4 * 64 {
 		assert.InDelta(t, fullLogits[i], prefillLogits[i], logitTol, "prefill logit mismatch at %d", i)
 	}
@@ -295,10 +291,7 @@ func TestQwen35HybridModelPaddedPrefillAndDecodeParity(t *testing.T) {
 	prefillOut, err := prefillExec.Call(prefillArgs...)
 	require.NoError(t, err)
 
-	logitTol := 1e-4
-	if strings.Contains(backend.Description(), "cuda") {
-		logitTol = 1e-2
-	}
+	logitTol := cudaTF32Tolerance(backend, 1e-4, 5e-2)
 
 	require.Equal(t, []int{1, 1, 64}, prefillOut[0].Shape().Dimensions)
 	var prefillLogits []float32

@@ -6,7 +6,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	_ "github.com/gomlx/gomlx/backends/default"
 	. "github.com/gomlx/gomlx/core/graph"
@@ -16,13 +15,12 @@ import (
 	"github.com/gomlx/gomlx/ml/zoo/transformer"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/generate"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/generate/sample"
+	"github.com/gomlx/gomlx/support/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestGeneratePrefixReuseAndChunking(t *testing.T) {
-	backend, err := compute.New()
-	require.NoError(t, err)
-	defer backend.Finalize()
+	backend := testutil.BuildTestBackend()
 
 	store := model.NewStore()
 	kvCfg := kvcache.NewKVCache().

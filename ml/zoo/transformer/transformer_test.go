@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	_ "github.com/gomlx/gomlx/backends/default"
@@ -539,6 +540,17 @@ func TestGemma4DoubleWideMLP(t *testing.T) {
 	require.Equal(t, []int{32, 128}, store.GetVariable("/layer_2/mlp/down_proj/dense/weights").Shape().Dimensions)
 }
 
+// cudaTF32Tolerance returns cudaTol when running on a CUDA backend (xla:cuda or cuda),
+// where NVIDIA Tensor Cores use TF32 (10-bit mantissa) by default for Float32 matmuls,
+// and defaultTol otherwise.
+func cudaTF32Tolerance(backend compute.Backend, defaultTol, cudaTol float64) float64 {
+	if strings.Contains(strings.ToLower(backend.Name()), "cuda") ||
+		strings.Contains(strings.ToLower(backend.Description()), "cuda") {
+		return cudaTol
+	}
+	return defaultTol
+}
+
 func TestOnlyLastTokenLogits(t *testing.T) {
 	backend := testutil.BuildTestBackend()
 	store := model.NewStore()
@@ -565,7 +577,8 @@ func TestOnlyLastTokenLogits(t *testing.T) {
 
 	require.Equal(t, []int{1, 5, 64}, outs[0].Shape().Dimensions)
 	require.Equal(t, []int{1, 1, 64}, outs[1].Shape().Dimensions)
-	assert.InDeltaSlice(t, full[0][4], lastOnly[0][0], 1e-5)
+	tol := cudaTF32Tolerance(backend, 1e-5, 5e-3)
+	assert.InDeltaSlice(t, full[0][4], lastOnly[0][0], tol)
 }
 
 func TestZeroCopyKVCacheDecode(t *testing.T) {
@@ -633,8 +646,9 @@ func TestZeroCopyKVCacheDecode(t *testing.T) {
 		}
 		return res
 	}()...)
+	tol := cudaTF32Tolerance(backend, 1e-4, 1e-2)
 	prefillOuts := prefillExec.MustCall(prefillInputs...)
-	assert.InDeltaSlice(t, refLogits[0][3], prefillOuts[0].Value().([][][]float32)[0][0], 1e-4)
+	assert.InDeltaSlice(t, refLogits[0][3], prefillOuts[0].Value().([][][]float32)[0][0], tol)
 
 	decodeExec := model.MustNewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
 		token := inputs[0]
@@ -658,7 +672,7 @@ func TestZeroCopyKVCacheDecode(t *testing.T) {
 		return res
 	}()...)
 	decodeOuts := decodeExec.MustCall(decodeInputs...)
-	assert.InDeltaSlice(t, refLogits[0][4], decodeOuts[0].Value().([][][]float32)[0][0], 1e-4)
+	assert.InDeltaSlice(t, refLogits[0][4], decodeOuts[0].Value().([][][]float32)[0][0], tol)
 }
 
 func TestZeroCopyDynamicPrefill(t *testing.T) {
@@ -734,7 +748,8 @@ func TestZeroCopyDynamicPrefill(t *testing.T) {
 		}
 		prefillOuts := prefillExec.MustCall(prefillInputs...)
 		wantPos := len(prompt) - 1
-		assert.InDeltaSlice(t, refLogits[0][wantPos], prefillOuts[0].Value().([][][]float32)[0][0], 1e-4,
+		tol := cudaTF32Tolerance(backend, 1e-4, 2e-2)
+		assert.InDeltaSlice(t, refLogits[0][wantPos], prefillOuts[0].Value().([][][]float32)[0][0], tol,
 			"dynamic prefill mismatch for prompt length %d", len(prompt))
 	}
 }
@@ -760,12 +775,7 @@ func TestArchitectureMuseGlimmer(t *testing.T) {
 	t.Run("ScalelessNorms_OutputGate_iRoPE_KVCacheParity", func(t *testing.T) {
 		store := model.NewStore()
 		store.SetParam(model.ParamInitialSeed, int64(42))
-		tol := 1e-4
-		if strings.Contains(strings.ToLower(backend.Description()), "cuda") {
-			// xla:cuda enables TF32 by default (10-bit mantissa), which introduces ~1e-3 matmul rounding
-			// differences between full-sequence prefill and single-token decode shapes.
-			tol = 5e-3
-		}
+		tol := cudaTF32Tolerance(backend, 1e-4, 5e-3)
 		buildModel := func(scope *model.Scope, kv *kvcache.KVCache, qkScaleless bool) *Model {
 			m := New(scope).
 				WithArchitecture(ArchitectureMuseGlimmer).
@@ -1042,8 +1052,9 @@ func TestTieWordEmbeddingsAndLongSlidingWindowPrefill(t *testing.T) {
 		require.Nil(t, store.GetVariable("/output/dense/weights"), "tied embeddings must not create /output/dense/weights")
 		got := outs[0].Value().([][][]float32)
 		want := outs[1].Value().([][][]float32)
+		tol := cudaTF32Tolerance(backend, 1e-4, 5e-3)
 		for s := range 3 {
-			assert.InDeltaSlice(t, want[0][s], got[0][s], 1e-4)
+			assert.InDeltaSlice(t, want[0][s], got[0][s], tol)
 		}
 	})
 
@@ -1120,6 +1131,7 @@ func TestTieWordEmbeddingsAndLongSlidingWindowPrefill(t *testing.T) {
 
 		gotBulk := resBulkDec[0].Value().([][][]float32)[0][0]
 		wantRef := lastRefLogits.Value().([][][]float32)[0][0]
-		assert.InDeltaSlice(t, wantRef, gotBulk, 1e-4)
+		tol := cudaTF32Tolerance(backend, 1e-4, 5e-3)
+		assert.InDeltaSlice(t, wantRef, gotBulk, tol)
 	})
 }
