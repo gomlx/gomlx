@@ -3,6 +3,9 @@
 ## Unreleased
 
 - 2026-12-25:
+  - `ml/zoo/transformer/generate`, `ml/zoo/transformer/generate/draft`, `ml/zoo/transformer/dflash`:
+    - Added optional `draft.KVCacheDrafter` interface (`KVCacheConfig`, `ContextLen`, `IsSliceable`, `CompactSeqLen`, `TargetSeqLen`, `ExtractKVCache`, `RestoreKVCache`) and implemented it on `*dflash.Drafter` (including sliding-window wrap sliceability bounds `contextLen <= SlidingWindow` and constant `SlidingWindow + 2*BlockSize` padding).
+    - Added `DecodeOptions.InitialDraftKVCache`, `InitialDraftPosition`, and `OnFinalDraftKVCache` in `generate.Generator.Generate` for zero-copy extraction and prefix restoration of speculative drafter KV caches (resetting the drafter automatically if multi-chunk prefill drops intermediate hidden states). Added unit tests in `dflash_test.go` and `draft_decode_test.go`.
   - `core/graph`:
     - Added `Eye`, `DynamicEye`, `EyeLike`, and `EyeOptions` in `core/graph/ops_util.go` for constructing 2D (and batched via `EyeLike`) rectangular or square identity/diagonal matrices with optional `DiagonalOffset` (and optional `DType` override in `EyeLike`), supporting both static and dynamic shapes, and refactored `Diagonal` to delegate to `Eye`. Added unit tests in `core/graph/ops_util_test.go`.
   - `ml/layers/attention/kvcache`, `ml/zoo/transformer`, `ml/zoo/transformer/generate`:

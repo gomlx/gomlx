@@ -65,6 +65,14 @@ type DecodeOptions struct {
 	InitialKVCache  kvcache.KVCacheTensors
 	InitialPosition int
 
+	// InitialDraftKVCache optionally provides a pre-populated speculative drafter KV cache
+	// (for drafters implementing [draft.KVCacheDrafter], such as DFlash / DFlash2) covering
+	// the first InitialDraftPosition tokens of prompt (must equal InitialPosition when set).
+	// Ownership transfers to Generate, which restores it into the drafter or finalizes it
+	// if unused or on error.
+	InitialDraftKVCache  kvcache.KVCacheTensors
+	InitialDraftPosition int
+
 	// PrefillChunkSize optionally splits prompt prefill into chunks aligned to multiples
 	// of PrefillChunkSize (e.g. 512). Chunking bounds peak prefill activation memory and
 	// emits intermediate KV-cache checkpoints at every aligned multiple of PrefillChunkSize.
@@ -86,6 +94,13 @@ type DecodeOptions struct {
 	// If it returns false, Generate retains ownership and falls back to OnKVCacheCheckpoint
 	// (if set) before finalizing kv.
 	OnFinalKVCache func(committedTokens []int32, kv kvcache.KVCacheTensors) bool
+
+	// OnFinalDraftKVCache, if non-nil, is invoked once when speculative generation finishes
+	// (immediately before OnFinalKVCache) with the drafter's live KV-cache tensors and the
+	// exact committed token prefix they cover (length draftContextLen <= len(targetCommitted)).
+	// Returning true transfers ownership of draftKV to the caller (zero-copy); returning
+	// false causes Generate to finalize draftKV.
+	OnFinalDraftKVCache func(committedTokens []int32, draftKV kvcache.KVCacheTensors) bool
 }
 
 // DecodeResult reports generated tokens and execution metrics from [Generator.Generate].
@@ -174,6 +189,10 @@ func (gen *Generator) Generate(
 		if opts.InitialKVCache != nil {
 			finalizeKVCache(opts.InitialKVCache)
 			opts.InitialKVCache = nil
+		}
+		if opts.InitialDraftKVCache != nil {
+			finalizeKVCache(opts.InitialDraftKVCache)
+			opts.InitialDraftKVCache = nil
 		}
 	}
 
@@ -310,6 +329,10 @@ func (gen *Generator) Generate(
 
 	if gen.Drafter != nil && !gen.KVCache.HasLinearLayers() {
 		return gen.generateOptionsWithDraft(ctx, backend, scope, promptIDs, initPos, maxLen, hostOpts, stopSet, opts)
+	}
+	if opts.InitialDraftKVCache != nil {
+		finalizeKVCache(opts.InitialDraftKVCache)
+		opts.InitialDraftKVCache = nil
 	}
 	return gen.generateOptionsStandard(ctx, backend, scope, promptIDs, initPos, maxLen, hostOpts, stopSet, opts)
 }
@@ -883,7 +906,18 @@ func (gen *Generator) generateOptionsWithDraft(
 	gen.lastDraftStats = draft.Stats{
 		AcceptedPerPos: make([]int, max(0, blockSize-1)),
 	}
-	gen.Drafter.Reset()
+	if opts.InitialDraftKVCache != nil {
+		if kvd, ok := gen.Drafter.(draft.KVCacheDrafter); ok && opts.InitialDraftPosition > 0 && opts.InitialDraftPosition == initPos {
+			kvd.RestoreKVCache(opts.InitialDraftKVCache, opts.InitialDraftPosition)
+			opts.InitialDraftKVCache = nil
+		} else {
+			finalizeKVCache(opts.InitialDraftKVCache)
+			opts.InitialDraftKVCache = nil
+			gen.Drafter.Reset()
+		}
+	} else {
+		gen.Drafter.Reset()
+	}
 
 	initSeqLen := promptLen + blockSize
 	if maxLen > initSeqLen && maxLen <= 4096 {
@@ -908,11 +942,34 @@ func (gen *Generator) generateOptionsWithDraft(
 	committedLen := initPos
 	var committedTokens []int32
 	checkpointedFinal := false
+	draftCheckpointedFinal := false
+	emitFinalDraft := func(tokens []int32, maxCommitted int) {
+		if draftCheckpointedFinal || opts.OnFinalDraftKVCache == nil {
+			return
+		}
+		kvd, ok := gen.Drafter.(draft.KVCacheDrafter)
+		if !ok {
+			return
+		}
+		draftKV, draftCtxLen := kvd.ExtractKVCache()
+		if len(draftKV) == 0 || draftCtxLen <= 0 {
+			return
+		}
+		if draftCtxLen <= maxCommitted && len(tokens) >= draftCtxLen {
+			draftCheckpointedFinal = true
+			if !opts.OnFinalDraftKVCache(tokens[:draftCtxLen], draftKV) {
+				finalizeKVCache(draftKV)
+			}
+			return
+		}
+		finalizeKVCache(draftKV)
+	}
 	defer func() {
 		if pendingHidden != nil {
 			pendingHidden.FinalizeAll()
 		}
 		if !checkpointedFinal && kvCacheTensors != nil && committedLen > initPos && len(committedTokens) >= committedLen {
+			emitFinalDraft(committedTokens, committedLen)
 			if opts.OnFinalKVCache != nil && opts.OnFinalKVCache(committedTokens[:committedLen], kvCacheTensors) {
 				kvCacheTensors = nil
 			} else if opts.OnKVCacheCheckpoint != nil {
@@ -1065,6 +1122,10 @@ func (gen *Generator) generateOptionsWithDraft(
 			if chunkHidden != nil {
 				chunkHidden.FinalizeAll()
 			}
+			// Non-final prefill chunks discard their intermediate hidden states, so any restored
+			// draft KV cache from initPos would have a gap across [curPos, nextPos). Reset the
+			// drafter so Propose anchors the final chunk's hidden states at promptLen - finalChunkLen.
+			gen.Drafter.Reset()
 		}
 
 		if opts.OnKVCacheCheckpoint != nil && chunkSize > 0 && nextPos%chunkSize == 0 {
@@ -1297,6 +1358,7 @@ func (gen *Generator) generateOptionsWithDraft(
 	decodeDur := max(time.Since(decodeStart)-decodeCheckpointDur, 0)
 
 	if kvCacheTensors != nil && committedLen > initPos && len(outputTokens) >= committedLen {
+		emitFinalDraft(outputTokens, committedLen)
 		if opts.OnFinalKVCache != nil && opts.OnFinalKVCache(outputTokens[:committedLen], kvCacheTensors) {
 			kvCacheTensors = nil
 			checkpointedFinal = true

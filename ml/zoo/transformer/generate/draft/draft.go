@@ -12,6 +12,7 @@ package draft
 import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/gomlx/core/tensors"
+	"github.com/gomlx/gomlx/ml/layers/attention/kvcache"
 )
 
 // Drafter proposes multi-token continuation blocks for speculative decoding.
@@ -73,6 +74,42 @@ type Drafter interface {
 // draft graph / CUDA Graph across all verify steps regardless of numCommitted).
 type FixedContextHiddenDrafter interface {
 	AcceptsUnslicedContextHidden() bool
+}
+
+// KVCacheDrafter is an optional interface implemented by stateful [Drafter]s (such as
+// [github.com/gomlx/gomlx/ml/zoo/transformer/dflash.Drafter]) that maintain a persistent
+// KV cache which can be extracted for prefix caching and restored before generation.
+type KVCacheDrafter interface {
+	// KVCacheConfig returns the drafter's KV cache configuration (scopes, layer types, layout).
+	KVCacheConfig() *kvcache.KVCache
+
+	// ContextLen returns the number of leading target-model tokens currently reflected
+	// in the drafter's persistent KV cache (0 if empty).
+	ContextLen() int
+
+	// IsSliceable reports whether a draft KV cache snapshot captured at contextLen tokens
+	// can be losslessly rewound (sliced) to any shorter prefix 0 < prefixLen <= contextLen.
+	// For sliding-window drafters, this returns false once the draft ring buffer may have
+	// wrapped (contextLen > SlidingWindow).
+	IsSliceable(contextLen int) bool
+
+	// CompactSeqLen returns the number of persistent sequence slots to retain when compacting
+	// a draft KV cache snapshot captured at contextLen tokens (excluding any ephemeral draft
+	// block tail slots).
+	CompactSeqLen(contextLen int) int
+
+	// TargetSeqLen returns the minimum sequence tensor length expected by the drafter when
+	// restoring a cached draft KV for an upcoming generation of total length targetSeqLen.
+	TargetSeqLen(targetSeqLen int) int
+
+	// ExtractKVCache detaches and returns ownership of the drafter's live KV cache tensors
+	// along with their contextLen, resetting the drafter's internal state.
+	// Returns (nil, 0) if the drafter has no cached KV tensors.
+	ExtractKVCache() (kv kvcache.KVCacheTensors, contextLen int)
+
+	// RestoreKVCache installs pre-populated KV cache tensors covering the first contextLen
+	// target tokens (taking ownership of kv and finalizing any previously held draft KV).
+	RestoreKVCache(kv kvcache.KVCacheTensors, contextLen int)
 }
 
 // Stats records speculative decoding efficiency metrics for the most recent generation call.
