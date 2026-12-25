@@ -58,6 +58,8 @@ exec.WithDynamicAxes(
 ### Iota & Generation
 - `DynamicIota(g, dtype, iotaAxis, specs...)`: Creates a sequence tensor with dynamic target dimensions.
 - `IotaLike(refNode, iotaAxis)`: Creates an `iota` matching `refNode`'s shape.
+- `Eye(g, dtype, height, width, options...)` / `DynamicEye(g, dtype, heightSpec, widthSpec, options...)`: Creates a 2D identity/diagonal matrix (falls back to static `Eye` when both specs are static).
+- `EyeLike(refNode, options...)`: Creates an identity/diagonal tensor matching `refNode`'s shape (`rank >= 2`, diagonal on last two axes, static or dynamic; `EyeOptions.DType` optionally overrides `refNode.DType()`).
 
 ### Padding & Data-Dependent Ops
 - `DynamicPad(operand, fillVal, padSpecs...)`: Pads with dynamic or static padding amounts.

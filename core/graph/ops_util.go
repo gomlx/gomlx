@@ -804,10 +804,7 @@ func UpperTriangular(g *Graph, dim int) *Node {
 //
 // This can be combined with `Where` to select values of any arbitrary other matrix.
 func Diagonal(g *Graph, dim int) *Node {
-	shapeInt := shapes.Make(dtypes.Int64, dim, dim)
-	rows := Iota(g, shapeInt, 0)
-	cols := Iota(g, shapeInt, 1)
-	return Equal(cols, rows)
+	return Eye(g, dtypes.Bool, dim, dim)
 }
 
 // DiagonalWithValue returns a diagonal matrix of shape `[dim, dim]` with
@@ -817,6 +814,147 @@ func DiagonalWithValue(scalar *Node, dim int) *Node {
 	g := scalar.Graph()
 	matrix := BroadcastPrefix(scalar, dim, dim)
 	return Where(Diagonal(g, dim), matrix, ZerosLike(matrix))
+}
+
+// EyeOptions configures optional parameters for Eye, DynamicEye, and EyeLike.
+type EyeOptions struct {
+	// DiagonalOffset shifts the diagonal:
+	//   - 0 (default): main diagonal (col == row)
+	//   - > 0: upper/superdiagonal (col - row == DiagonalOffset)
+	//   - < 0: lower/subdiagonal (row - col == -DiagonalOffset)
+	DiagonalOffset int
+
+	// DType overrides the output dtype for EyeLike.
+	// If left as dtypes.InvalidDType (the zero value), EyeLike defaults to operand.DType().
+	// For Eye and DynamicEye, dtype is passed as a parameter; if DType is also set here
+	// and differs from the dtype parameter, Eye and DynamicEye panic.
+	DType dtypes.DType
+}
+
+func parseEyeOptions(fnName string, options []*EyeOptions) EyeOptions {
+	if len(options) > 1 {
+		exceptions.Panicf("%s takes at most one *EyeOptions, but %d were provided", fnName, len(options))
+	}
+	var opt EyeOptions
+	if len(options) == 1 && options[0] != nil {
+		opt = *options[0]
+	}
+	return opt
+}
+
+func eyeMaskToDType(mask *Node, dtype dtypes.DType) *Node {
+	if dtype == dtypes.Bool {
+		return mask
+	}
+	if dtype.IsComplex() {
+		realPart := ConvertDType(mask, dtype.RealDType())
+		return Complex(realPart, ZerosLike(realPart))
+	}
+	return ConvertDType(mask, dtype)
+}
+
+// Eye returns a 2D tensor of shape `[height, width]` with the given dtype, with ones
+// (or true for dtypes.Bool) on the diagonal and zeros (or false) elsewhere.
+//
+// An optional *EyeOptions can be provided to shift the diagonal via DiagonalOffset:
+//   - DiagonalOffset == 0 (default): main diagonal
+//   - DiagonalOffset > 0: upper/superdiagonal
+//   - DiagonalOffset < 0: lower/subdiagonal
+//
+// Examples:
+//
+//	Eye(g, dtypes.Float32, 2, 3) => [][]float32{{1, 0, 0}, {0, 1, 0}}
+//	Eye(g, dtypes.Int32, 2, 3, &EyeOptions{DiagonalOffset: 1}) => [][]int32{{0, 1, 0}, {0, 0, 1}}
+//	Eye(g, dtypes.Bool, 3, 2, &EyeOptions{DiagonalOffset: -1}) => [][]bool{{false, false}, {true, false}, {false, true}}
+func Eye(g *Graph, dtype dtypes.DType, height, width int, options ...*EyeOptions) *Node {
+	g.impl.AssertBuilding()
+	opt := parseEyeOptions("Eye", options)
+	if dtype == dtypes.InvalidDType {
+		exceptions.Panicf("Eye: invalid dtype %s", dtype)
+	}
+	if opt.DType != dtypes.InvalidDType && opt.DType != dtype {
+		exceptions.Panicf("Eye: EyeOptions.DType (%s) conflicts with dtype parameter (%s)", opt.DType, dtype)
+	}
+	if height < 0 || width < 0 {
+		exceptions.Panicf("Eye: height (%d) and width (%d) must be non-negative", height, width)
+	}
+
+	rows := Iota(g, shapes.Make(dtypes.Int64, height, 1), 0)
+	if opt.DiagonalOffset != 0 {
+		rows = AddScalar(rows, opt.DiagonalOffset)
+	}
+	cols := Iota(g, shapes.Make(dtypes.Int64, 1, width), 1)
+	mask := Equal(cols, rows)
+	return eyeMaskToDType(mask, dtype)
+}
+
+// DynamicEye returns a 2D tensor with the given dtype and dynamic or static `[height, width]`
+// dimensions, with ones (or true for dtypes.Bool) on the diagonal and zeros (or false) elsewhere.
+//
+// If both height and width are static, it delegates directly to Eye (so it works on static-only
+// backends as well).
+//
+// An optional *EyeOptions can be provided to shift the diagonal via DiagonalOffset.
+func DynamicEye(g *Graph, dtype dtypes.DType, height, width DimensionSpec, options ...*EyeOptions) *Node {
+	g.impl.AssertBuilding()
+	opt := parseEyeOptions("DynamicEye", options)
+	if dtype == dtypes.InvalidDType {
+		exceptions.Panicf("DynamicEye: invalid dtype %s", dtype)
+	}
+	if opt.DType != dtypes.InvalidDType && opt.DType != dtype {
+		exceptions.Panicf("DynamicEye: EyeOptions.DType (%s) conflicts with dtype parameter (%s)", opt.DType, dtype)
+	}
+	if height.IsInferred() || width.IsInferred() {
+		exceptions.Panicf("DynamicEye: inferred dimensions are not supported (got height=%s, width=%s)", height, width)
+	}
+	if height.IsStatic() && width.IsStatic() {
+		return Eye(g, dtype, height.Static(), width.Static(), &EyeOptions{DiagonalOffset: opt.DiagonalOffset})
+	}
+	if height.IsDynamic() && height.dynamic.Graph() != g {
+		exceptions.Panicf("DynamicEye: height dynamic node belongs to graph %d, expected graph %d",
+			height.dynamic.Graph().GraphId(), g.GraphId())
+	}
+	if width.IsDynamic() && width.dynamic.Graph() != g {
+		exceptions.Panicf("DynamicEye: width dynamic node belongs to graph %d, expected graph %d",
+			width.dynamic.Graph().GraphId(), g.GraphId())
+	}
+
+	rows := DynamicIota(g, dtypes.Int64, 0, height, StaticDim(1))
+	if opt.DiagonalOffset != 0 {
+		rows = AddScalar(rows, opt.DiagonalOffset)
+	}
+	cols := DynamicIota(g, dtypes.Int64, 1, StaticDim(1), width)
+	mask := Equal(cols, rows)
+	return eyeMaskToDType(mask, dtype)
+}
+
+// EyeLike returns a tensor with the same shape as operand (rank >= 2), with ones (or true for
+// dtypes.Bool) on the diagonal of the last two axes `[..., height, width]` and zeros (or false)
+// elsewhere.
+//
+// By default, the output has the same dtype as operand and uses the main diagonal
+// (DiagonalOffset == 0). An optional *EyeOptions can override DType and/or set DiagonalOffset.
+//
+// It works seamlessly with both static and dynamic shapes (extracting dynamic sizes automatically).
+func EyeLike(operand *Node, options ...*EyeOptions) *Node {
+	g := validateBuildingGraphFromInputs(operand)
+	opt := parseEyeOptions("EyeLike", options)
+	rank := operand.Rank()
+	if rank < 2 {
+		exceptions.Panicf("EyeLike requires operand with rank >= 2, got shape %s", operand.Shape())
+	}
+	dtype := operand.DType()
+	if opt.DType != dtypes.InvalidDType {
+		dtype = opt.DType
+	}
+
+	height := DimensionSpecFor(operand, rank-2)
+	width := DimensionSpecFor(operand, rank-1)
+	eye2D := DynamicEye(g, dtype, height, width, &EyeOptions{DiagonalOffset: opt.DiagonalOffset})
+	if rank == 2 {
+		return eye2D
+	}
+	return BroadcastLike(eye2D, operand)
 }
 
 // ShapedLowerTriangular returns a triangular boolean matrix (rows x column) (not necessarily rows == columns), where

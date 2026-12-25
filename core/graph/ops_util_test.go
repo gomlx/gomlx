@@ -147,6 +147,347 @@ func TestDiagonalWithValue(t *testing.T) {
 		}}, -1)
 }
 
+func TestEye(t *testing.T) {
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		t.Run("SquareAndRectangular", func(t *testing.T) {
+			graphtest.RunTestGraphFnWithBackend(t, "Eye_SquareAndRectangular", backend,
+				func(g *Graph) (inputs, outputs []*Node) {
+					outputs = []*Node{
+						Eye(g, dtypes.Float32, 3, 3),
+						Eye(g, dtypes.Int32, 2, 4),
+						Eye(g, dtypes.Bool, 4, 2),
+						Eye(g, dtypes.Float64, 2, 3, nil),
+					}
+					return
+				}, []any{
+					[][]float32{
+						{1, 0, 0},
+						{0, 1, 0},
+						{0, 0, 1},
+					},
+					[][]int32{
+						{1, 0, 0, 0},
+						{0, 1, 0, 0},
+					},
+					[][]bool{
+						{true, false},
+						{false, true},
+						{false, false},
+						{false, false},
+					},
+					[][]float64{
+						{1, 0, 0},
+						{0, 1, 0},
+					},
+				}, -1)
+		})
+
+		t.Run("DiagonalOffsets", func(t *testing.T) {
+			graphtest.RunTestGraphFnWithBackend(t, "Eye_DiagonalOffsets", backend,
+				func(g *Graph) (inputs, outputs []*Node) {
+					outputs = []*Node{
+						Eye(g, dtypes.Int32, 2, 3, &EyeOptions{DiagonalOffset: 1}),
+						Eye(g, dtypes.Int32, 2, 3, &EyeOptions{DiagonalOffset: 2}),
+						Eye(g, dtypes.Int32, 2, 3, &EyeOptions{DiagonalOffset: 3}),
+						Eye(g, dtypes.Int32, 3, 2, &EyeOptions{DiagonalOffset: -1}),
+						Eye(g, dtypes.Int32, 3, 2, &EyeOptions{DiagonalOffset: -2}),
+						Eye(g, dtypes.Int32, 3, 2, &EyeOptions{DiagonalOffset: -5}),
+					}
+					return
+				}, []any{
+					[][]int32{
+						{0, 1, 0},
+						{0, 0, 1},
+					},
+					[][]int32{
+						{0, 0, 1},
+						{0, 0, 0},
+					},
+					[][]int32{
+						{0, 0, 0},
+						{0, 0, 0},
+					},
+					[][]int32{
+						{0, 0},
+						{1, 0},
+						{0, 1},
+					},
+					[][]int32{
+						{0, 0},
+						{0, 0},
+						{1, 0},
+					},
+					[][]int32{
+						{0, 0},
+						{0, 0},
+						{0, 0},
+					},
+				}, -1)
+		})
+
+		t.Run("HalfPrecisionAndComplex", func(t *testing.T) {
+			if backend.Capabilities().DTypes[dtypes.Float16] {
+				f16Zero := float16.FromFloat32(0)
+				f16One := float16.FromFloat32(1)
+				graphtest.RunTestGraphFnWithBackend(t, "Eye_Float16", backend,
+					func(g *Graph) (inputs, outputs []*Node) {
+						outputs = []*Node{Eye(g, dtypes.Float16, 2, 3, &EyeOptions{DiagonalOffset: 1})}
+						return
+					}, []any{
+						[][]float16.Float16{
+							{f16Zero, f16One, f16Zero},
+							{f16Zero, f16Zero, f16One},
+						},
+					}, -1)
+			}
+			if backend.Capabilities().DTypes[dtypes.BFloat16] {
+				bf16Zero := bfloat16.FromFloat32(0)
+				bf16One := bfloat16.FromFloat32(1)
+				graphtest.RunTestGraphFnWithBackend(t, "Eye_BFloat16", backend,
+					func(g *Graph) (inputs, outputs []*Node) {
+						outputs = []*Node{Eye(g, dtypes.BFloat16, 2, 2)}
+						return
+					}, []any{
+						[][]bfloat16.BFloat16{
+							{bf16One, bf16Zero},
+							{bf16Zero, bf16One},
+						},
+					}, -1)
+			}
+			if backend.Capabilities().DTypes[dtypes.Complex64] {
+				graphtest.RunTestGraphFnWithBackend(t, "Eye_Complex64", backend,
+					func(g *Graph) (inputs, outputs []*Node) {
+						outputs = []*Node{Eye(g, dtypes.Complex64, 2, 3)}
+						return
+					}, []any{
+						[][]complex64{
+							{1 + 0i, 0 + 0i, 0 + 0i},
+							{0 + 0i, 1 + 0i, 0 + 0i},
+						},
+					}, -1)
+			}
+		})
+
+		t.Run("ZeroSized", func(t *testing.T) {
+			exec, err := NewExec(backend, func(g *Graph) []*Node {
+				return []*Node{
+					Eye(g, dtypes.Float32, 0, 3),
+					Eye(g, dtypes.Float32, 3, 0, &EyeOptions{DiagonalOffset: 1}),
+					Eye(g, dtypes.Bool, 0, 0),
+				}
+			})
+			require.NoError(t, err)
+			outs, err := exec.Call()
+			require.NoError(t, err)
+			require.Equal(t, shapes.Make(dtypes.Float32, 0, 3), outs[0].Shape())
+			require.Equal(t, shapes.Make(dtypes.Float32, 3, 0), outs[1].Shape())
+			require.Equal(t, shapes.Make(dtypes.Bool, 0, 0), outs[2].Shape())
+		})
+
+		t.Run("StaticDynamicEye", func(t *testing.T) {
+			graphtest.RunTestGraphFnWithBackend(t, "DynamicEye_Static", backend,
+				func(g *Graph) (inputs, outputs []*Node) {
+					outputs = []*Node{
+						DynamicEye(g, dtypes.Float32, StaticDim(2), StaticDim(3), &EyeOptions{DiagonalOffset: 1}),
+					}
+					return
+				}, []any{
+					[][]float32{
+						{0, 1, 0},
+						{0, 0, 1},
+					},
+				}, -1)
+		})
+
+		t.Run("EyeLikeStatic", func(t *testing.T) {
+			graphtest.RunTestGraphFnWithBackend(t, "EyeLike_Static", backend,
+				func(g *Graph) (inputs, outputs []*Node) {
+					x2d := Zeros(g, shapes.Make(dtypes.Float32, 2, 3))
+					x3d := Zeros(g, shapes.Make(dtypes.Int32, 2, 2, 3))
+					inputs = []*Node{x2d, x3d}
+					outputs = []*Node{
+						EyeLike(x2d),
+						EyeLike(x2d, &EyeOptions{DType: dtypes.Bool, DiagonalOffset: 1}),
+						EyeLike(x3d, &EyeOptions{DiagonalOffset: -1}),
+						EyeLike(x3d, &EyeOptions{DType: dtypes.Float32}),
+					}
+					return
+				}, []any{
+					[][]float32{
+						{1, 0, 0},
+						{0, 1, 0},
+					},
+					[][]bool{
+						{false, true, false},
+						{false, false, true},
+					},
+					[][][]int32{
+						{
+							{0, 0, 0},
+							{1, 0, 0},
+						},
+						{
+							{0, 0, 0},
+							{1, 0, 0},
+						},
+					},
+					[][][]float32{
+						{
+							{1, 0, 0},
+							{0, 1, 0},
+						},
+						{
+							{1, 0, 0},
+							{0, 1, 0},
+						},
+					},
+				}, -1)
+		})
+
+		t.Run("DynamicShapes", func(t *testing.T) {
+			if !backend.Capabilities().HasDynamicShapes() {
+				t.Skipf("Backend %q does not support DynamicShapes", backend.Name())
+			}
+
+			t.Run("DynamicEye_BothDynamic", func(t *testing.T) {
+				exec, err := NewExec(backend, func(h, w *Node) []*Node {
+					g := h.Graph()
+					return []*Node{
+						DynamicEye(g, dtypes.Float32, DynamicDim(h), DynamicDim(w)),
+						DynamicEye(g, dtypes.Int32, DynamicDim(h), DynamicDim(w), &EyeOptions{DiagonalOffset: 1}),
+						DynamicEye(g, dtypes.Bool, NamedDynamicDim("n", h), NamedDynamicDim("n", h)),
+					}
+				})
+				require.NoError(t, err)
+
+				outs, err := exec.Call(int64(2), int64(3))
+				require.NoError(t, err)
+				require.Equal(t, [][]float32{{1, 0, 0}, {0, 1, 0}}, outs[0].Value())
+				require.Equal(t, [][]int32{{0, 1, 0}, {0, 0, 1}}, outs[1].Value())
+				require.Equal(t, [][]bool{{true, false}, {false, true}}, outs[2].Value())
+
+				// Run again with different dimensions (including zero width).
+				outs2, err := exec.Call(int64(3), int64(2))
+				require.NoError(t, err)
+				require.Equal(t, [][]float32{{1, 0}, {0, 1}, {0, 0}}, outs2[0].Value())
+				require.Equal(t, [][]int32{{0, 1}, {0, 0}, {0, 0}}, outs2[1].Value())
+				require.Equal(t, [][]bool{{true, false, false}, {false, true, false}, {false, false, true}}, outs2[2].Value())
+
+				outsZero, err := exec.Call(int64(2), int64(0))
+				require.NoError(t, err)
+				require.Equal(t, shapes.Make(dtypes.Float32, 2, 0), outsZero[0].Shape())
+				require.Equal(t, shapes.Make(dtypes.Int32, 2, 0), outsZero[1].Shape())
+			})
+
+			t.Run("DynamicEye_MixedStaticAndDynamic", func(t *testing.T) {
+				exec, err := NewExec(backend, func(w *Node) *Node {
+					return DynamicEye(w.Graph(), dtypes.Int32, StaticDim(2), DynamicDim(w), &EyeOptions{DiagonalOffset: -1})
+				})
+				require.NoError(t, err)
+
+				outs, err := exec.Call(int64(3))
+				require.NoError(t, err)
+				require.Equal(t, [][]int32{{0, 0, 0}, {1, 0, 0}}, outs[0].Value())
+			})
+
+			t.Run("EyeLike_Dynamic2DAndBatched3D", func(t *testing.T) {
+				exec2D, err := NewExec(backend, func(x *Node) []*Node {
+					return []*Node{
+						EyeLike(x),
+						EyeLike(x, &EyeOptions{DType: dtypes.Bool, DiagonalOffset: 1}),
+					}
+				})
+				require.NoError(t, err)
+				exec2D.WithDynamicAxes([]string{"h", "w"})
+
+				outs2D, err := exec2D.Call([][]float32{{9, 9, 9}, {9, 9, 9}})
+				require.NoError(t, err)
+				require.Equal(t, [][]float32{{1, 0, 0}, {0, 1, 0}}, outs2D[0].Value())
+				require.Equal(t, [][]bool{{false, true, false}, {false, false, true}}, outs2D[1].Value())
+
+				exec3D, err := NewExec(backend, func(x *Node) *Node {
+					return EyeLike(x, &EyeOptions{DType: dtypes.Int32, DiagonalOffset: -1})
+				})
+				require.NoError(t, err)
+				exec3D.WithDynamicAxes([]string{"batch", "h", "w"})
+
+				outs3D, err := exec3D.Call([][][]float32{
+					{{0, 0}, {0, 0}, {0, 0}},
+					{{0, 0}, {0, 0}, {0, 0}},
+				})
+				require.NoError(t, err)
+				require.Equal(t, [][][]int32{
+					{{0, 0}, {1, 0}, {0, 1}},
+					{{0, 0}, {1, 0}, {0, 1}},
+				}, outs3D[0].Value())
+			})
+		})
+	})
+
+	t.Run("Panics", func(t *testing.T) {
+		backend := graphtest.BuildTestBackend()
+
+		t.Run("Eye_MultipleOptions", func(t *testing.T) {
+			require.Panics(t, func() {
+				g := NewGraph(backend, "test")
+				defer g.Finalize()
+				Eye(g, dtypes.Float32, 2, 2, &EyeOptions{}, &EyeOptions{})
+			})
+		})
+		t.Run("Eye_InvalidDType", func(t *testing.T) {
+			require.Panics(t, func() {
+				g := NewGraph(backend, "test")
+				defer g.Finalize()
+				Eye(g, dtypes.InvalidDType, 2, 2)
+			})
+		})
+		t.Run("Eye_ConflictingDTypeOption", func(t *testing.T) {
+			require.Panics(t, func() {
+				g := NewGraph(backend, "test")
+				defer g.Finalize()
+				Eye(g, dtypes.Float32, 2, 2, &EyeOptions{DType: dtypes.Int32})
+			})
+		})
+		t.Run("Eye_NegativeDim", func(t *testing.T) {
+			require.Panics(t, func() {
+				g := NewGraph(backend, "test")
+				defer g.Finalize()
+				Eye(g, dtypes.Float32, -1, 2)
+			})
+		})
+		t.Run("DynamicEye_InferredDim", func(t *testing.T) {
+			require.Panics(t, func() {
+				g := NewGraph(backend, "test")
+				defer g.Finalize()
+				DynamicEye(g, dtypes.Float32, InferredDim(), StaticDim(2))
+			})
+		})
+		t.Run("DynamicEye_ConflictingDTypeOption", func(t *testing.T) {
+			require.Panics(t, func() {
+				g := NewGraph(backend, "test")
+				defer g.Finalize()
+				DynamicEye(g, dtypes.Float32, StaticDim(2), StaticDim(2), &EyeOptions{DType: dtypes.Bool})
+			})
+		})
+		t.Run("EyeLike_RankLessThan2", func(t *testing.T) {
+			require.Panics(t, func() {
+				g := NewGraph(backend, "test")
+				defer g.Finalize()
+				x := Zeros(g, shapes.Make(dtypes.Float32, 3))
+				EyeLike(x)
+			})
+		})
+		t.Run("EyeLike_MultipleOptions", func(t *testing.T) {
+			require.Panics(t, func() {
+				g := NewGraph(backend, "test")
+				defer g.Finalize()
+				x := Zeros(g, shapes.Make(dtypes.Float32, 2, 2))
+				EyeLike(x, &EyeOptions{}, &EyeOptions{})
+			})
+		})
+	})
+}
+
 func TestClip(t *testing.T) {
 	testFuncOneInputDefaultBackend(t, "Clip({0, 3, 6}, 2, 4)",
 		func(g *Graph) (input, output *Node) {
