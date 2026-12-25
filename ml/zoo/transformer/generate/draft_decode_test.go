@@ -3,6 +3,7 @@
 package generate_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/gomlx/compute"
@@ -14,6 +15,7 @@ import (
 	"github.com/gomlx/gomlx/ml/layers/attention/kvcache"
 	"github.com/gomlx/gomlx/ml/model"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/generate"
+	"github.com/gomlx/gomlx/ml/zoo/transformer/generate/draft"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/generate/sample"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -532,4 +534,159 @@ func TestGeneratorWithTeacherTokens(t *testing.T) {
 		stats := gen.LastDraftStats()
 		assert.Equal(t, 6, stats.DraftSteps) // 11 remaining tokens at 2 committed/step = 6 steps
 	})
+}
+
+type mockKVCacheDrafter struct {
+	mockDrafter
+	kvCfg      *kvcache.KVCache
+	kv         kvcache.KVCacheTensors
+	contextLen int
+	restoredAt int
+	extracted  int
+}
+
+var _ draft.KVCacheDrafter = (*mockKVCacheDrafter)(nil)
+
+func (m *mockKVCacheDrafter) KVCacheConfig() *kvcache.KVCache { return m.kvCfg }
+func (m *mockKVCacheDrafter) ContextLen() int                 { return m.contextLen }
+func (m *mockKVCacheDrafter) IsSliceable(n int) bool          { return n > 0 }
+func (m *mockKVCacheDrafter) CompactSeqLen(n int) int         { return n }
+func (m *mockKVCacheDrafter) TargetSeqLen(n int) int          { return n + m.blockSize }
+
+func (m *mockKVCacheDrafter) Reset() {
+	m.mockDrafter.Reset()
+	for _, t := range m.kv {
+		if t != nil {
+			t.FinalizeAll()
+		}
+	}
+	m.kv = nil
+	m.contextLen = 0
+}
+
+func (m *mockKVCacheDrafter) Propose(
+	backend compute.Backend,
+	anchorToken int32,
+	position int,
+	contextHidden *tensors.Tensor,
+) ([]int32, [][]float32, error) {
+	if m.kv == nil {
+		m.kv = m.kvCfg.InitializeTensors(1, 1, 4, dtypes.Float32, max(position, 8))
+	}
+	m.contextLen = position
+	return m.mockDrafter.Propose(backend, anchorToken, position, contextHidden)
+}
+
+func (m *mockKVCacheDrafter) ExtractKVCache() (kvcache.KVCacheTensors, int) {
+	if len(m.kv) == 0 || m.contextLen <= 0 {
+		return nil, 0
+	}
+	kv := m.kv
+	n := m.contextLen
+	m.kv = nil
+	m.contextLen = 0
+	m.extracted++
+	return kv, n
+}
+
+func (m *mockKVCacheDrafter) RestoreKVCache(kv kvcache.KVCacheTensors, contextLen int) {
+	m.Reset()
+	m.kv = kv
+	m.contextLen = contextLen
+	m.restoredAt = contextLen
+}
+
+func TestGenerate_DraftKVCacheExtractRestore(t *testing.T) {
+	backend, err := gobackend.New("")
+	require.NoError(t, err)
+	defer backend.Finalize()
+
+	const (
+		vocabSize = 32
+		hiddenDim = 8
+	)
+	makeKV := func(scope string) *kvcache.KVCache {
+		return kvcache.NewKVCache().
+			WithOrderedScopes([]string{scope}).
+			WithLayerTypes(map[string]attention.LayerType{scope: attention.GlobalLayer}).
+			WithMaxSeqLenPerLayerType([]int{64, 64}).
+			WithMinSeqLenPerLayerType([]int{8, 8}).
+			WithSinkPositions(0)
+	}
+
+	store := model.NewStore()
+	targetKV := makeKV("/layer_0")
+	draftKV := makeKV("/dflash/layer_0/attn")
+	specFn, _ := buildKVCacheDependentTarget(targetKV, vocabSize, hiddenDim)
+
+	drafter := &mockKVCacheDrafter{
+		mockDrafter: mockDrafter{
+			blockSize: 4,
+			proposeFn: func(anchor int32, _ int, _ *tensors.Tensor) []int32 {
+				return []int32{anchor, (anchor + 1) % vocabSize, (anchor + 2) % vocabSize, (anchor + 3) % vocabSize}
+			},
+		},
+		kvCfg: draftKV,
+	}
+	defer drafter.Reset()
+
+	gen := generate.New(specFn).
+		WithKVCache(targetKV, 1, 4, dtypes.Float32).
+		WithMaxLength(20).
+		WithStrategy(sample.StrategyGreedy).
+		WithDrafter(drafter)
+	defer gen.Finalize()
+
+	// Turn 1: capture both target and draft final KV caches via callbacks.
+	var (
+		savedTargetKV  kvcache.KVCacheTensors
+		savedTargetLen int
+		savedDraftKV   kvcache.KVCacheTensors
+		savedDraftLen  int
+	)
+	res1, err := gen.Generate(context.Background(), backend, store.RootScope(), []int32{1, 2, 3, 4}, &generate.DecodeOptions{
+		MaxNewTokens: 8,
+		OnFinalDraftKVCache: func(committed []int32, kv kvcache.KVCacheTensors) bool {
+			savedDraftKV = kv
+			savedDraftLen = len(committed)
+			return true
+		},
+		OnFinalKVCache: func(committed []int32, kv kvcache.KVCacheTensors) bool {
+			savedTargetKV = kv
+			savedTargetLen = len(committed)
+			return true
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, savedTargetKV)
+	require.NotNil(t, savedDraftKV)
+	assert.Greater(t, savedDraftLen, 0)
+	assert.LessOrEqual(t, savedDraftLen, savedTargetLen)
+	assert.Equal(t, 1, drafter.extracted)
+
+	// Turn 2: restore target sliced to savedDraftLen + draft restored at exact savedDraftLen!
+	initTarget, err := targetKV.SliceTensors(savedTargetKV, savedTargetLen, savedDraftLen)
+	require.NoError(t, err)
+	for _, ct := range savedTargetKV {
+		ct.FinalizeAll()
+	}
+
+	turn2Prompt := append(append([]int32(nil), res1.Tokens[:savedDraftLen]...), 10, 11)
+	res2, err := gen.Generate(context.Background(), backend, store.RootScope(), turn2Prompt, &generate.DecodeOptions{
+		MaxNewTokens:         4,
+		InitialKVCache:       initTarget,
+		InitialPosition:      savedDraftLen,
+		InitialDraftKVCache:  savedDraftKV,
+		InitialDraftPosition: savedDraftLen,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, savedDraftLen, res2.CachedPromptTokens)
+	assert.Equal(t, savedDraftLen, drafter.restoredAt)
+
+	// Reference uncached run on the exact same Turn 2 prompt must produce identical tokens.
+	refRes2, err := gen.Generate(context.Background(), backend, store.RootScope(), turn2Prompt, &generate.DecodeOptions{
+		MaxNewTokens: 4,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, refRes2.Tokens, res2.Tokens)
 }

@@ -721,6 +721,165 @@ func TestDrafter_HalfPrecisionKVCache(t *testing.T) {
 	}
 }
 
+func TestDrafter_ExtractRestoreKVCache(t *testing.T) {
+	backend, err := gobackend.New("")
+	require.NoError(t, err)
+	defer backend.Finalize()
+
+	const (
+		vocabSize  = 32
+		hiddenSize = 24
+		numLayers  = 2
+		numHeads   = 4
+		numKVHeads = 2
+		headDim    = 6
+		blockSize  = 4
+	)
+	targetLayers := []int{0, 1}
+	featDim := len(targetLayers) * hiddenSize
+
+	for _, slidingWin := range []int{0, 8} {
+		name := "Global"
+		if slidingWin > 0 {
+			name = "SlidingWindow8"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := model.NewStore()
+			store.SetParam(model.ParamInitialSeed, int64(777))
+
+			newDM := func() *Model {
+				return New(store.RootScope().In("dflash")).
+					WithVocabSize(vocabSize).
+					WithHiddenSize(hiddenSize).
+					WithIntermediateSize(48).
+					WithNumLayers(numLayers).
+					WithNumHeads(numHeads).
+					WithNumKVHeads(numKVHeads).
+					WithHeadDim(headDim).
+					WithSlidingWindow(slidingWin).
+					WithRoPE(10000).
+					WithQKNorm(true).
+					WithTransposedWeights(true).
+					WithBlockSize(blockSize).
+					WithMaskTokenID(31).
+					WithTargetLayerIDs(targetLayers).
+					WithConv(2, 6).
+					WithCandidateSelector(8, 4)
+			}
+
+			// Helper: slice [1, S, D] rows [start:end).
+			sliceH := func(src []float32, start, end int) *tensors.Tensor {
+				n := end - start
+				sub := make([]float32, n*featDim)
+				copy(sub, src[start*featDim:end*featDim])
+				return tensors.FromFlatDataAndDimensions(sub, 1, n, featDim)
+			}
+			fullData := make([]float32, 24*featDim)
+			for i := range fullData {
+				fullData[i] = float32(((i*11 + 3) % 17) - 8) * 0.05
+			}
+
+			// 1. Pre-wrap check (pos=6 <= 8): extract, compact, restore exact AND restore rewound to 4.
+			ref := NewDrafter(newDM())
+			defer ref.Finalize()
+			h06 := sliceH(fullData, 0, 6)
+			defer h06.FinalizeAll()
+			_, _, err := ref.Propose(backend, 3, 6, h06)
+			require.NoError(t, err)
+			assert.Equal(t, 6, ref.ContextLen())
+			assert.True(t, ref.IsSliceable(6))
+			assert.Equal(t, 6, ref.CompactSeqLen(6))
+
+			// Snapshot at pos=6 via host CompactTensors before ref advances further.
+			compacted6, err := ref.KVCacheConfig().CompactTensors(ref.kvCacheTensors, ref.CompactSeqLen(6))
+			require.NoError(t, err)
+			defer func() {
+				for _, ct := range compacted6 {
+					ct.FinalizeAll()
+				}
+			}()
+
+			// Advance ref from 6 -> 8 and get reference candidate block.
+			h68 := sliceH(fullData, 6, 8)
+			defer h68.FinalizeAll()
+			wantAt8, _, err := ref.Propose(backend, 5, 8, h68)
+			require.NoError(t, err)
+
+			// Restore compacted6 into a brand new Drafter and verify identical proposal at pos=8!
+			restoredExact := NewDrafter(newDM())
+			defer restoredExact.Finalize()
+			cloned6, err := restoredExact.KVCacheConfig().CloneTensors(compacted6)
+			require.NoError(t, err)
+			restoredExact.RestoreKVCache(cloned6, 6)
+			gotAt8, _, err := restoredExact.Propose(backend, 5, 8, h68)
+			require.NoError(t, err)
+			assert.Equal(t, wantAt8, gotAt8, "exact pre-wrap restore diverged")
+
+			// Rewind compacted6 -> 4 tokens, restore into fresh Drafter, advance 4 -> 8, verify identical!
+			sliced4, err := restoredExact.KVCacheConfig().SliceTensors(compacted6, 6, 4)
+			require.NoError(t, err)
+			restoredRewind := NewDrafter(newDM())
+			defer restoredRewind.Finalize()
+			restoredRewind.RestoreKVCache(sliced4, 4)
+			h48 := sliceH(fullData, 4, 8)
+			defer h48.FinalizeAll()
+			gotRewindAt8, _, err := restoredRewind.Propose(backend, 5, 8, h48)
+			require.NoError(t, err)
+			assert.Equal(t, wantAt8, gotRewindAt8, "rewound pre-wrap restore diverged")
+
+			// 2. Post-wrap check (advance ref across pos=8 -> 11 -> 14 > slidingWin=8).
+			h811 := sliceH(fullData, 8, 11)
+			defer h811.FinalizeAll()
+			_, _, err = ref.Propose(backend, 7, 11, h811)
+			require.NoError(t, err)
+			h1114 := sliceH(fullData, 11, 14)
+			defer h1114.FinalizeAll()
+			_, _, err = ref.Propose(backend, 9, 14, h1114)
+			require.NoError(t, err)
+			assert.Equal(t, 14, ref.ContextLen())
+			if slidingWin > 0 {
+				assert.False(t, ref.IsSliceable(14), "wrapped sliding-window draft cache must not be sliceable")
+				assert.Equal(t, slidingWin+blockSize, ref.CompactSeqLen(14))
+				assert.Equal(t, slidingWin+2*blockSize, ref.TargetSeqLen(14))
+			} else {
+				assert.True(t, ref.IsSliceable(14))
+				assert.Equal(t, 14, ref.CompactSeqLen(14))
+			}
+
+			// Extract live KV from ref, compact, restore into fresh Drafter, and compare against a
+			// cloned ref advancing 14 -> 16!
+			extractedKV, extractedLen := ref.ExtractKVCache()
+			require.Equal(t, 14, extractedLen)
+			assert.Equal(t, 0, ref.ContextLen())
+			assert.Nil(t, ref.kvCacheTensors)
+
+			compacted14, err := ref.KVCacheConfig().CompactTensors(extractedKV, ref.CompactSeqLen(extractedLen))
+			require.NoError(t, err)
+			// Restore extractedKV back into ref to generate reference at pos=16.
+			ref.RestoreKVCache(extractedKV, extractedLen)
+			h1416 := sliceH(fullData, 14, 16)
+			defer h1416.FinalizeAll()
+			wantAt16, _, err := ref.Propose(backend, 11, 16, h1416)
+			require.NoError(t, err)
+
+			// Pad compacted14 to TargetSeqLen and restore into a fresh Drafter.
+			padded14, err := ref.KVCacheConfig().PadTensors(compacted14, ref.TargetSeqLen(16))
+			require.NoError(t, err)
+			for p, oldT := range compacted14 {
+				if newT, ok := padded14[p]; ok && newT != oldT {
+					oldT.FinalizeAll()
+				}
+			}
+			restoredPostWrap := NewDrafter(newDM())
+			defer restoredPostWrap.Finalize()
+			restoredPostWrap.RestoreKVCache(padded14, 14)
+			gotAt16, _, err := restoredPostWrap.Propose(backend, 11, 16, h1416)
+			require.NoError(t, err)
+			assert.Equal(t, wantAt16, gotAt16, "post-wrap exact restore diverged")
+		})
+	}
+}
+
 func makeHiddenTensor(batch, seqLen, hiddenDim int, scale float32) *tensors.Tensor {
 	data := make([]float32, batch*seqLen*hiddenDim)
 	for i := range data {

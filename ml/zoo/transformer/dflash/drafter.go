@@ -14,10 +14,12 @@ import (
 	"github.com/pkg/errors"
 )
 
-// Compile-time checks that *Drafter implements draft.Drafter and draft.FixedContextHiddenDrafter.
+// Compile-time checks that *Drafter implements draft.Drafter, draft.FixedContextHiddenDrafter,
+// and draft.KVCacheDrafter.
 var (
 	_ draft.Drafter                   = (*Drafter)(nil)
 	_ draft.FixedContextHiddenDrafter = (*Drafter)(nil)
+	_ draft.KVCacheDrafter            = (*Drafter)(nil)
 )
 
 // Drafter wraps a [Model] as a stateful [draft.Drafter] for use with
@@ -78,6 +80,95 @@ func (d *Drafter) Reset() {
 	}
 	d.kvCacheTensors = nil
 	d.contextLen = 0
+}
+
+// KVCacheConfig implements [draft.KVCacheDrafter], returning the draft model's KV cache
+// configuration (ensuring OrderedScopes, LayerTypes, and sliding-window bounds are populated).
+func (d *Drafter) KVCacheConfig() *kvcache.KVCache {
+	d.model.PopulateKVCacheConfigs()
+	return d.model.KVCache
+}
+
+// Model returns the underlying DFlash / DFlash2 [Model] configuration.
+func (d *Drafter) Model() *Model {
+	return d.model
+}
+
+// ContextLen implements [draft.KVCacheDrafter], returning the number of leading target tokens
+// currently projected into the drafter's persistent KV cache.
+func (d *Drafter) ContextLen() int {
+	return d.contextLen
+}
+
+// IsSliceable implements [draft.KVCacheDrafter].
+//
+// For sliding-window drafters (SlidingWindow > 0), the persistent context ring buffer has
+// capacity ctxCap = SlidingWindow + BlockSize and unsliced verify steps may write up to
+// BlockSize-1 trailing slots ahead of contextLen. A snapshot is therefore losslessly sliceable
+// back to any shorter prefix strictly while contextLen <= SlidingWindow (no wrap has occurred).
+// Once contextLen > SlidingWindow, the snapshot can only be restored at its exact contextLen.
+func (d *Drafter) IsSliceable(contextLen int) bool {
+	if contextLen <= 0 {
+		return false
+	}
+	if d.model.SlidingWindow > 0 {
+		return contextLen <= d.model.SlidingWindow
+	}
+	d.model.PopulateKVCacheConfigs()
+	return d.model.KVCache.IsSliceable(contextLen)
+}
+
+// CompactSeqLen implements [draft.KVCacheDrafter], returning the number of persistent context
+// sequence slots to retain when compacting a draft KV snapshot (excluding the ephemeral
+// BlockSize tail slots).
+func (d *Drafter) CompactSeqLen(contextLen int) int {
+	if contextLen <= 0 {
+		return 0
+	}
+	if d.model.SlidingWindow > 0 {
+		ctxCap := d.model.SlidingWindow + d.model.BlockSize
+		return min(contextLen, ctxCap)
+	}
+	return contextLen
+}
+
+// TargetSeqLen implements [draft.KVCacheDrafter], returning the minimum KV tensor sequence
+// length expected when restoring a cached draft KV for an upcoming generation.
+func (d *Drafter) TargetSeqLen(targetSeqLen int) int {
+	if d.model.SlidingWindow > 0 {
+		return d.model.SlidingWindow + 2*d.model.BlockSize
+	}
+	return max(targetSeqLen, d.model.BlockSize) + d.model.BlockSize
+}
+
+// ExtractKVCache implements [draft.KVCacheDrafter], transferring ownership of the live draft
+// KV cache tensors and resetting the drafter's internal state.
+func (d *Drafter) ExtractKVCache() (kvcache.KVCacheTensors, int) {
+	if len(d.kvCacheTensors) == 0 || d.contextLen <= 0 {
+		d.Reset()
+		return nil, 0
+	}
+	kv := d.kvCacheTensors
+	n := d.contextLen
+	d.kvCacheTensors = nil
+	d.contextLen = 0
+	return kv, n
+}
+
+// RestoreKVCache implements [draft.KVCacheDrafter], installing pre-populated draft KV cache
+// tensors covering the first contextLen target tokens.
+func (d *Drafter) RestoreKVCache(kv kvcache.KVCacheTensors, contextLen int) {
+	d.Reset()
+	if len(kv) == 0 || contextLen <= 0 {
+		for _, t := range kv {
+			if t != nil {
+				t.FinalizeAll()
+			}
+		}
+		return
+	}
+	d.kvCacheTensors = kv
+	d.contextLen = contextLen
 }
 
 // Finalize releases the draft KV cache and all cached compiled executors.
@@ -265,6 +356,11 @@ func (d *Drafter) Propose(
 	// verify hidden writes never overwrite live sliding-window tokens.
 	blockSize := d.model.BlockSize
 	requiredCtx := max(position, contextPos+newCtxLen, blockSize)
+	if d.model.SlidingWindow > 0 {
+		// Keep a constant ctxCap = SlidingWindow + BlockSize (totalCap = SlidingWindow + 2*BlockSize)
+		// whether initializing fresh or restoring from a compacted pre-wrap snapshot.
+		requiredCtx = max(requiredCtx, d.model.SlidingWindow+blockSize)
+	}
 	if d.kvCacheTensors == nil {
 		initCtx := requiredCtx
 		if d.model.SlidingWindow > 0 {
