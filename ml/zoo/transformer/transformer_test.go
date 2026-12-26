@@ -1135,3 +1135,314 @@ func TestTieWordEmbeddingsAndLongSlidingWindowPrefill(t *testing.T) {
 		assert.InDeltaSlice(t, wantRef, gotBulk, tol)
 	})
 }
+
+func TestKVSharedLayerPruning(t *testing.T) {
+	backend := testutil.BuildTestBackend()
+	tol := cudaTF32Tolerance(backend, 1e-4, 5e-3)
+
+	const (
+		vocabSize  = 32
+		embedDim   = 16
+		ffnDim     = 32
+		pleDim     = 8
+		slidingWin = 4
+	)
+
+	newGemma4Model := func(scope *model.Scope, kv *kvcache.KVCache) *Model {
+		m := New(scope).
+			WithArchitecture(ArchitectureGemma4).
+			WithVocabSize(vocabSize).
+			WithEmbedDim(embedDim).
+			WithNumLayers(4).
+			WithNumHeads(2).
+			WithNumKVHeads(1).
+			WithHeadDim(8).
+			WithGlobalHeadDim(8).
+			WithFFNDim(ffnDim).
+			WithRoPE(10000).
+			WithCausalMask(true).
+			WithLayerTypes([]LayerType{LocalLayer, GlobalLayer, LocalLayer, GlobalLayer}).
+			WithSlidingWindow(slidingWin).
+			WithNumKVSharedLayers(2).
+			WithUseDoubleWideMLP(true).
+			WithHiddenSizePerLayerInput(pleDim).
+			WithVocabSizePerLayerInput(vocabSize).
+			WithNormalization(layers.NormalizationRMSNorm).
+			WithFinalNormalization(layers.NormalizationRMSNorm).
+			WithBias(false).
+			WithTieWordEmbeddings(true)
+		if kv != nil {
+			m.KVCache = kv
+			m.PopulateKVCacheConfigs()
+		}
+		return m
+	}
+
+	t.Run("UncachedStaticAndBatched", func(t *testing.T) {
+		store := model.NewStore()
+		store.SetParam(model.ParamInitialSeed, int64(123))
+
+		// Verify pruning actually shrinks shared-layer hidden states to seqLen=1 and matches full logits.
+		exec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) []*Node {
+			m := newGemma4Model(scope, nil)
+			fullLogits, _ := m.Forward(tokens, CallOptions{})
+
+			m2 := newGemma4Model(scope.ResetVisited(), nil)
+			_, rawLayers, _, pruned := m2.allLayersWithRawOutputs(tokens, CallOptions{OnlyLastTokenLogits: true}, true)
+			require.True(t, pruned, "expected KV-shared layer pruning to be enabled")
+			require.Equal(t, 7, rawLayers[1].Shape().Dimensions[1], "layer 0 (non-shared) must keep full seqLen")
+			require.Equal(t, 7, rawLayers[2].Shape().Dimensions[1], "layer 1 (non-shared) must keep full seqLen")
+			require.Equal(t, 1, rawLayers[3].Shape().Dimensions[1], "layer 2 (shared) must be pruned to seqLen=1")
+			require.Equal(t, 1, rawLayers[4].Shape().Dimensions[1], "layer 3 (shared) must be pruned to seqLen=1")
+
+			m3 := newGemma4Model(scope.ResetVisited(), nil)
+			prunedLogits, _ := m3.Forward(tokens, CallOptions{OnlyLastTokenLogits: true})
+			return []*Node{fullLogits, prunedLogits}
+		})
+
+		// Batch=1, promptLen=7 (> slidingWindow=4).
+		outs1 := exec.MustCall([][]int32{{2, 4, 7, 1, 9, 3, 5}})
+		full1 := outs1[0].Value().([][][]float32)
+		pruned1 := outs1[1].Value().([][][]float32)
+		require.Equal(t, []int{1, 1, vocabSize}, outs1[1].Shape().Dimensions)
+		assert.InDeltaSlice(t, full1[0][6], pruned1[0][0], tol)
+
+		// Batch=2, promptLen=7 (> slidingWindow=4).
+		outs2 := exec.MustCall([][]int32{
+			{2, 4, 7, 1, 9, 3, 5},
+			{8, 1, 6, 3, 2, 10, 4},
+		})
+		full2 := outs2[0].Value().([][][]float32)
+		pruned2 := outs2[1].Value().([][][]float32)
+		require.Equal(t, []int{2, 1, vocabSize}, outs2[1].Shape().Dimensions)
+		assert.InDeltaSlice(t, full2[0][6], pruned2[0][0], tol)
+		assert.InDeltaSlice(t, full2[1][6], pruned2[1][0], tol)
+
+		// Scalar SeqLen=5 inside padded length-7 input.
+		execSeqLen := model.MustNewExec(backend, store, func(scope *model.Scope, tokens, seqLen *Node) []*Node {
+			m := newGemma4Model(scope, nil)
+			fullLogits, _ := m.Forward(tokens, CallOptions{SeqLen: seqLen})
+			m2 := newGemma4Model(scope.ResetVisited(), nil)
+			prunedLogits, _ := m2.Forward(tokens, CallOptions{SeqLen: seqLen, OnlyLastTokenLogits: true})
+			return []*Node{fullLogits, prunedLogits}
+		})
+		outsSL := execSeqLen.MustCall([][]int32{{2, 4, 7, 1, 9, 0, 0}}, []int32{5})
+		fullSL := outsSL[0].Value().([][][]float32)
+		prunedSL := outsSL[1].Value().([][][]float32)
+		require.Equal(t, []int{1, 1, vocabSize}, outsSL[1].Shape().Dimensions)
+		assert.InDeltaSlice(t, fullSL[0][4], prunedSL[0][0], tol)
+	})
+
+	t.Run("CachedPrefillSuffixAndDecode", func(t *testing.T) {
+		store := model.NewStore()
+		store.SetParam(model.ParamInitialSeed, int64(456))
+
+		seq := []int32{2, 4, 7, 1, 9, 3, 5, 6}
+
+		// Reference: uncached full-sequence logits over all 8 tokens.
+		refExec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) *Node {
+			m := newGemma4Model(scope, nil)
+			logits, _ := m.Forward(tokens, CallOptions{})
+			return logits
+		})
+		refLogits := refExec.MustCall([][]int32{seq})[0].Value().([][][]float32)[0]
+
+		kv := kvcache.NewKVCache().
+			WithLayout(attention.LayoutBSHD).
+			WithSinkPositions(0).
+			WithMaxSeqLenPerLayerType([]int{16, slidingWin}).
+			WithMinSeqLenPerLayerType([]int{16, slidingWin})
+		initM := newGemma4Model(store.RootScope(), kv)
+		kvCfg := initM.KVCache
+
+		stepExec := model.MustNewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+			tokens := inputs[0]
+			posNode := inputs[1]
+			cache := kvCfg.DeserializeNodes(inputs[2:])
+			m := newGemma4Model(scope, kvCfg)
+			logits, updated := m.Forward(tokens, CallOptions{
+				PositionIds:         posNode,
+				Cache:               cache,
+				OnlyLastTokenLogits: true,
+			})
+			ser, err := kvCfg.SerializeNodes(updated)
+			require.NoError(t, err)
+			return append([]*Node{logits}, ser...)
+		})
+
+		toAny := func(ts []*tensors.Tensor) []any {
+			out := make([]any, len(ts))
+			for i, x := range ts {
+				out[i] = x
+			}
+			return out
+		}
+		newInitKV := func() []*tensors.Tensor {
+			initT := kvCfg.InitializeTensors(1, 1, 8, dtypes.Float32, 16)
+			ser, err := kvCfg.SerializeTensors(initT)
+			require.NoError(t, err)
+			return ser
+		}
+
+		// 1. Single-shot prefill of 7 tokens (> slidingWin=4), then decode token 7.
+		pre1 := stepExec.MustCall(append([]any{[][]int32{seq[:7]}, int32(0)}, toAny(newInitKV())...)...)
+		assert.InDeltaSlice(t, refLogits[6], pre1[0].Value().([][][]float32)[0][0], tol)
+
+		dec1 := stepExec.MustCall(append([]any{[][]int32{seq[7:8]}, int32(7)}, toAny(pre1[1:])...)...)
+		assert.InDeltaSlice(t, refLogits[7], dec1[0].Value().([][][]float32)[0][0], tol)
+
+		// 2. Prefix (3 tokens) + suffix (4 tokens, crossing slidingWin=4 wrap boundary) + decode token 7.
+		chunk1 := stepExec.MustCall(append([]any{[][]int32{seq[:3]}, int32(0)}, toAny(newInitKV())...)...)
+		assert.InDeltaSlice(t, refLogits[2], chunk1[0].Value().([][][]float32)[0][0], tol)
+
+		chunk2 := stepExec.MustCall(append([]any{[][]int32{seq[3:7]}, int32(3)}, toAny(chunk1[1:])...)...)
+		assert.InDeltaSlice(t, refLogits[6], chunk2[0].Value().([][][]float32)[0][0], tol)
+
+		dec2 := stepExec.MustCall(append([]any{[][]int32{seq[7:8]}, int32(7)}, toAny(chunk2[1:])...)...)
+		assert.InDeltaSlice(t, refLogits[7], dec2[0].Value().([][][]float32)[0][0], tol)
+	})
+
+	t.Run("CachedWithLargerLocalCache", func(t *testing.T) {
+		// Local cache capacity (8) > slidingWindow (4) disables useZeroCopyDecode on shared local
+		// layers and exercises KVCache.BuildAttentionMask via sourceLayerScopePath.
+		store := model.NewStore()
+		store.SetParam(model.ParamInitialSeed, int64(789))
+
+		seq := []int32{3, 1, 5, 2, 8, 4, 7}
+		refExec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) *Node {
+			m := newGemma4Model(scope, nil)
+			logits, _ := m.Forward(tokens, CallOptions{})
+			return logits
+		})
+		refLogits := refExec.MustCall([][]int32{seq})[0].Value().([][][]float32)[0]
+
+		kv := kvcache.NewKVCache().
+			WithLayout(attention.LayoutBSHD).
+			WithSinkPositions(0).
+			WithMaxSeqLenPerLayerType([]int{16, 8}).
+			WithMinSeqLenPerLayerType([]int{16, 8})
+		initM := newGemma4Model(store.RootScope(), kv)
+		kvCfg := initM.KVCache
+
+		initT := kvCfg.InitializeTensors(1, 1, 8, dtypes.Float32, 16)
+		serInit, err := kvCfg.SerializeTensors(initT)
+		require.NoError(t, err)
+
+		exec := model.MustNewExec(backend, store, func(scope *model.Scope, inputs []*Node) *Node {
+			tokens := inputs[0]
+			cache := kvCfg.DeserializeNodes(inputs[1:])
+			m := newGemma4Model(scope, kvCfg)
+			logits, _ := m.Forward(tokens, CallOptions{
+				PositionIds:         Const(tokens.Graph(), int32(0)),
+				Cache:               cache,
+				OnlyLastTokenLogits: true,
+			})
+			return logits
+		})
+		args := make([]any, 0, 1+len(serInit))
+		args = append(args, [][]int32{seq})
+		for _, x := range serInit {
+			args = append(args, x)
+		}
+		got := exec.MustCall(args...)[0].Value().([][][]float32)[0][0]
+		assert.InDeltaSlice(t, refLogits[len(seq)-1], got, tol)
+	})
+
+	t.Run("DynamicShapeCachedAndUncached", func(t *testing.T) {
+		if !backend.Capabilities().HasDynamicShapes() {
+			t.Skipf("backend %q does not support dynamic shapes", backend.Name())
+		}
+		store := model.NewStore()
+		store.SetParam(model.ParamInitialSeed, int64(321))
+
+		refExec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) *Node {
+			m := newGemma4Model(scope, nil)
+			logits, _ := m.Forward(tokens, CallOptions{})
+			return logits
+		})
+
+		kv := kvcache.NewKVCache().
+			WithLayout(attention.LayoutBSHD).
+			WithSinkPositions(0).
+			WithMaxSeqLenPerLayerType([]int{16, slidingWin}).
+			WithMinSeqLenPerLayerType([]int{16, slidingWin})
+		initM := newGemma4Model(store.RootScope(), kv)
+		kvCfg := initM.KVCache
+
+		dynUncached := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) *Node {
+			m := newGemma4Model(scope, nil)
+			logits, _ := m.Forward(tokens, CallOptions{OnlyLastTokenLogits: true})
+			return logits
+		}).WithDynamicAxes([]string{"", "seq"})
+
+		dynCached := model.MustNewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+			tokens := inputs[0]
+			posNode := inputs[1]
+			cache := kvCfg.DeserializeNodes(inputs[2:])
+			m := newGemma4Model(scope, kvCfg)
+			logits, updated := m.Forward(tokens, CallOptions{
+				PositionIds:         posNode,
+				Cache:               cache,
+				OnlyLastTokenLogits: true,
+			})
+			ser, err := kvCfg.SerializeNodes(updated)
+			require.NoError(t, err)
+			return append([]*Node{logits}, ser...)
+		}).WithDynamicAxes([]string{"", "seq"})
+
+		for _, seq := range [][]int32{
+			{2, 4, 7},
+			{2, 4, 7, 1, 9, 3, 5},
+		} {
+			ref := refExec.MustCall([][]int32{seq})[0].Value().([][][]float32)[0]
+			gotUncached := dynUncached.MustCall([][]int32{seq})[0].Value().([][][]float32)[0][0]
+			assert.InDeltaSlice(t, ref[len(seq)-1], gotUncached, tol)
+
+			initT := kvCfg.InitializeTensors(1, 1, 8, dtypes.Float32, 16)
+			serInit, err := kvCfg.SerializeTensors(initT)
+			require.NoError(t, err)
+			args := make([]any, 0, 2+len(serInit))
+			args = append(args, [][]int32{seq}, int32(0))
+			for _, x := range serInit {
+				args = append(args, x)
+			}
+			gotCached := dynCached.MustCall(args...)[0].Value().([][][]float32)[0][0]
+			assert.InDeltaSlice(t, ref[len(seq)-1], gotCached, tol)
+		}
+	})
+
+	t.Run("CaptureHiddenLayers", func(t *testing.T) {
+		store := model.NewStore()
+		store.SetParam(model.ParamInitialSeed, int64(654))
+		seq := [][]int32{{2, 4, 7, 1, 9, 3, 5}}
+
+		exec := model.MustNewExec(backend, store, func(scope *model.Scope, tokens *Node) []*Node {
+			mRef := newGemma4Model(scope, nil)
+			fullLogits, _ := mRef.Forward(tokens, CallOptions{})
+
+			// Capturing only non-shared layers (< 2) still prunes shared layers while keeping full captured seqLen.
+			mPre := newGemma4Model(scope.ResetVisited(), nil)
+			logitsPre, capPre, _ := mPre.ForwardWithHiddenStates(tokens, CallOptions{
+				OnlyLastTokenLogits: true,
+				CaptureHiddenLayers: []int{0, 1},
+			})
+
+			// Capturing a shared layer (>= 2) disables pruning so captured hidden states span full seqLen.
+			mPost := newGemma4Model(scope.ResetVisited(), nil)
+			logitsPost, capPost, _ := mPost.ForwardWithHiddenStates(tokens, CallOptions{
+				OnlyLastTokenLogits: true,
+				CaptureHiddenLayers: []int{1, 3},
+			})
+			return []*Node{fullLogits, logitsPre, capPre, logitsPost, capPost}
+		})
+
+		outs := exec.MustCall(seq)
+		fullLogits := outs[0].Value().([][][]float32)[0][6]
+		require.Equal(t, []int{1, 1, vocabSize}, outs[1].Shape().Dimensions)
+		require.Equal(t, []int{1, 7, 2 * embedDim}, outs[2].Shape().Dimensions)
+		require.Equal(t, []int{1, 1, vocabSize}, outs[3].Shape().Dimensions)
+		require.Equal(t, []int{1, 7, 2 * embedDim}, outs[4].Shape().Dimensions)
+		assert.InDeltaSlice(t, fullLogits, outs[1].Value().([][][]float32)[0][0], tol)
+		assert.InDeltaSlice(t, fullLogits, outs[3].Value().([][][]float32)[0][0], tol)
+	})
+}

@@ -874,7 +874,7 @@ func (m *Model) ForwardWithHiddenStates(
 	tokens *Node,
 	options CallOptions,
 ) (logits *Node, capturedHidden *Node, updatedCache KVCacheNodes) {
-	embeddings, layerOutputs, updatedCache := m.allLayersWithRawOutputs(tokens, options)
+	embeddings, layerOutputs, updatedCache, prunedShared := m.allLayersWithRawOutputs(tokens, options, true)
 
 	if len(options.CaptureHiddenLayers) > 0 {
 		captured := make([]*Node, len(options.CaptureHiddenLayers))
@@ -892,7 +892,7 @@ func (m *Model) ForwardWithHiddenStates(
 		}
 	}
 
-	if options.OnlyLastTokenLogits {
+	if options.OnlyLastTokenLogits && !prunedShared {
 		if options.SeqLen != nil {
 			// Extract the last valid token per sequence: index seqLen - 1.
 			seqLenI32 := ConvertDType(options.SeqLen, dtypes.Int32)
@@ -994,17 +994,79 @@ func MakeKVCacheHiddenModelFn(m *Model, captureLayers []int) generate.KVCacheHid
 //   - allLayers: the input to the first layer and the output of each layer.
 //   - updatedCache: the updated KVCacheNodes map.
 func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, allLayers []*Node, updatedCache KVCacheNodes) {
-	lastLayer, allLayers, updatedCache = m.allLayersWithRawOutputs(tokens, options)
+	lastLayer, allLayers, updatedCache, _ = m.allLayersWithRawOutputs(tokens, options, false)
 	if m.FinalNormalization != layers.NormalizationNone && len(allLayers) > 0 {
 		allLayers[len(allLayers)-1] = lastLayer
 	}
 	return lastLayer, allLayers, updatedCache
 }
 
+// canPruneSharedLayers reports whether non-output prompt tokens can be pruned right before the
+// first KV-shared layer (m.NumLayers - m.NumKVSharedLayers).
+//
+// KV-shared layers read K/V exclusively from earlier non-shared layers and never write to the KV
+// cache, so when only the final token's logits are requested (and no hidden states from the
+// shared layers are captured), all preceding tokens in the shared layers are dead computation.
+func (m *Model) canPruneSharedLayers(x *Node, options CallOptions, allowPruneShared bool) bool {
+	if !allowPruneShared || !options.OnlyLastTokenLogits {
+		return false
+	}
+	if m.NumKVSharedLayers <= 0 || m.NumKVSharedLayers >= m.NumLayers {
+		return false
+	}
+	// Single-token decode already has seqLen == 1; nothing to prune.
+	if x.Shape().Dimensions[1] == 1 {
+		return false
+	}
+	// External masks or padded SeqLen with a KV cache (where KVCache.Update writes all tokens.Dim(1)
+	// entries into the cache) fall back to post-loop slicing.
+	if options.AttentionMask != nil {
+		return false
+	}
+	if options.Cache != nil && options.SeqLen != nil {
+		return false
+	}
+	// Per-batch heterogeneous SeqLen requires distinct per-batch RoPE positions, which cannot be
+	// represented by a single scalar positionNode.
+	if options.SeqLen != nil && options.SeqLen.Rank() > 0 && x.Shape().Dimensions[0] != 1 {
+		return false
+	}
+	// Dynamic Gather requires static non-gathered axes (batch axis).
+	if x.Shape().Dimensions[0] == shapes.DynamicDim && (x.Shape().Dimensions[1] == shapes.DynamicDim || options.SeqLen != nil) {
+		return false
+	}
+	firstSharedLayer := m.NumLayers - m.NumKVSharedLayers
+	for _, layerIdx := range options.CaptureHiddenLayers {
+		if layerIdx >= firstSharedLayer {
+			return false
+		}
+	}
+	for i := firstSharedLayer; i < m.NumLayers; i++ {
+		if m.getLayerType(i) == LinearLayer {
+			return false
+		}
+	}
+	return true
+}
+
+// extractLastToken3D extracts the single sequence element at scalar int32 index lastIdx
+// from a 3D tensor x of shape [B, S, D], returning shape [B, 1, D].
+func extractLastToken3D(x, lastIdx *Node) *Node {
+	if x.Shape().Dimensions[0] == 1 {
+		// Fast zero-transpose path for batch=1: [1, S, D] -> [S, D] -> Gather -> [1, 1, D].
+		flat := DynamicReshape(x, DimensionSpecFor(x, 1), StaticDim(x.Shape().Dimensions[2]))
+		return ExpandAxes(Gather(flat, lastIdx), 0, 1)
+	}
+	// General batch path: [B, S, D] -> [S, B, D] -> Gather -> [B, 1, D].
+	transposed := Transpose(x, 0, 1)
+	return ExpandDims(Gather(transposed, lastIdx), 1)
+}
+
 // allLayersWithRawOutputs runs all transformer layers and FinalNormalization, returning
 // the final normalized hidden state alongside rawLayers where rawLayers[0] is the post-embed
-// input and rawLayers[i+1] is the pre-FinalNormalization output of layer i.
-func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions) (lastLayer *Node, rawLayers []*Node, updatedCache KVCacheNodes) {
+// input and rawLayers[i+1] is the pre-FinalNormalization output of layer i, plus whether
+// tokens were pruned to the last token before the KV-shared layers.
+func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions, allowPruneShared bool) (lastLayer *Node, rawLayers []*Node, updatedCache KVCacheNodes, prunedShared bool) {
 	m.validate(options)
 
 	if tokens == nil {
@@ -1101,8 +1163,60 @@ func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions) (last
 		ropeTables: make(map[ropeCacheKey]*pos.RoPEWithCosSin),
 	}
 
+	pruneShared := m.canPruneSharedLayers(x, options, allowPruneShared)
+	firstSharedLayer := m.NumLayers - m.NumKVSharedLayers
+
 	// Apply all layers.
 	for layerNum := range m.NumLayers {
+		if pruneShared && layerNum == firstSharedLayer {
+			var lastIdx *Node
+			if options.SeqLen != nil {
+				lastIdx = SubScalar(ConvertDType(options.SeqLen, dtypes.Int32), 1)
+				if lastIdx.Rank() == 1 {
+					lastIdx = Squeeze(lastIdx, 0)
+				}
+			} else if x.Shape().Dimensions[1] != shapes.DynamicDim {
+				lastIdx = Const(g, int32(x.Shape().Dimensions[1]-1))
+			} else {
+				lastIdx = SubScalar(ConvertDType(DimensionSize(x, 1), dtypes.Int32), 1)
+			}
+
+			if options.SeqLen == nil && x.Shape().Dimensions[1] != shapes.DynamicDim {
+				x = Slice(x, AxisRange(), AxisRange(-1), AxisRange())
+			} else {
+				x = extractLastToken3D(x, lastIdx)
+			}
+
+			if perLayerInputs != nil {
+				if perLayerInputsTransposed {
+					if options.SeqLen == nil && perLayerInputs.Shape().Dimensions[2] != shapes.DynamicDim {
+						perLayerInputs = Slice(perLayerInputs, AxisRange(), AxisRange(), AxisRange(-1), AxisRange())
+					} else {
+						perLayerInputs = GatherAxis(perLayerInputs, ExpandAxes(lastIdx, 0), 2)
+					}
+				} else {
+					if options.SeqLen == nil && perLayerInputs.Shape().Dimensions[1] != shapes.DynamicDim {
+						perLayerInputs = Slice(perLayerInputs, AxisRange(), AxisRange(-1), AxisRange(), AxisRange())
+					} else {
+						perLayerInputs = GatherAxis(perLayerInputs, ExpandAxes(lastIdx, 0), 1)
+					}
+				}
+			}
+
+			if kvcache.IsConstZeroInt(positionNode) {
+				positionNode = lastIdx
+			} else {
+				positionNode = Add(ConvertDType(positionNode, dtypes.Int32), lastIdx)
+			}
+
+			// Reset cached RoPE tables/masks since sequence length changed from S to 1.
+			passCache = &forwardPassCache{
+				ropeTables:    make(map[ropeCacheKey]*pos.RoPEWithCosSin),
+				prunedLastIdx: lastIdx,
+			}
+			prunedShared = true
+		}
+
 		layerScope := m.Scope.In("layer_%d", layerNum)
 		var perLayerInput *Node
 		if perLayerInputs != nil {
@@ -1122,7 +1236,7 @@ func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions) (last
 		}
 		x = m.normalizeWithParams(m.Scope.In("final_norm"), x, m.FinalNormalization, m.NormEpsilon, finalOffset)
 	}
-	return x, allLayers, updatedCache
+	return x, allLayers, updatedCache, prunedShared
 }
 
 // EmbedTokens returns the token embeddings for the given tokens using a lookup table.
@@ -1266,11 +1380,13 @@ type ropeCacheKey struct {
 // forwardPassCache holds graph nodes shared across layers within a single AllLayers call
 // (such as position indices and precomputed RoPE cos/sin tables) to avoid redundant ops per layer.
 type forwardPassCache struct {
-	posIndices        *Node
-	ropeTables        map[ropeCacheKey]*pos.RoPEWithCosSin
-	localPrefillMask  *Node // shared [B, S, S] causal+sliding mask for position==0 unwrapped local prefill
-	localConcatMask   *Node // shared [B, S, C+S] mask for position>0 concat local prefill
-	localConcatCapLen int
+	posIndices              *Node
+	ropeTables              map[ropeCacheKey]*pos.RoPEWithCosSin
+	localPrefillMask        *Node // shared [B, S, S] causal+sliding mask for position==0 unwrapped local prefill
+	localConcatMask         *Node // shared [B, S, C+S] mask for position>0 concat local prefill
+	localConcatCapLen       int
+	prunedLastIdx           *Node // scalar int32 index of the single surviving token after KV-shared pruning
+	prunedLocalUncachedMask *Node // shared [B, 1, S] mask for uncached local KV-shared layers after pruning
 }
 
 func (m *Model) applyQKEncoder(
@@ -1417,40 +1533,7 @@ func (m *Model) forwardLayerStandard(layerScope *model.Scope, layerNum int, x *N
 	if cache != nil {
 		attn = m.buildCachedAttention(attnScope, layerNum, x, queryProjected, keyProjected, valueProjected, nil, position, cache, sharedKVs, passCache, isShared, sourceLayerNum, sourceLayerScopePath, layerType, kvHeads, headDim, options)
 	} else {
-		batchSpec := DimensionSpecFor(x, 0)
-		seqSpec := DimensionSpecFor(x, 1)
-		qReshaped := DynamicReshape(queryProjected, batchSpec, seqSpec, StaticDim(m.NumHeads*headDim))
-		kReshaped := DynamicReshape(keyProjected, batchSpec, seqSpec, StaticDim(kvHeads*headDim))
-		vReshaped := DynamicReshape(valueProjected, batchSpec, seqSpec, StaticDim(kvHeads*headDim))
-
-		attnBuilder := attention.MultiHeadAttention(attnScope, qReshaped, kReshaped, vReshaped, m.NumHeads, headDim).
-			UseTransposedWeights(m.TransposedProjections).
-			WithNumKVHeads(kvHeads).
-			WithPreProjected(true).
-			WithOutputDim(m.EmbedDim).
-			WithScoreSoftCap(m.AttentionScoreSoftCap).
-			WithQueryKeyScale(m.QueryKeyScale)
-		if options.AttentionMask != nil {
-			attnBuilder.WithMask(options.AttentionMask)
-		}
-		if options.SeqLen != nil {
-			attnBuilder.WithSeqLens(options.SeqLen, options.SeqLen)
-		}
-		if m.UseCausalMask {
-			attnBuilder.WithCausalMask(true)
-		}
-
-		if layerType == LocalLayer && m.SlidingWindow > 0 {
-			attnBuilder.WithSlidingWindow(m.SlidingWindow)
-		}
-		if !m.UseBias {
-			attnBuilder.UseProjectionBias(false)
-		}
-		if m.Dropout > 0 {
-			dropoutRate := Scalar(x.Graph(), x.DType(), m.Dropout)
-			attnBuilder.WithDropout(dropoutRate)
-		}
-		attn = attnBuilder.Done()
+		attn = m.buildUncachedAttention(attnScope, x, queryProjected, keyProjected, valueProjected, nil, layerType, kvHeads, headDim, isShared, passCache, options)
 	}
 
 	x = Add(residual, attn)
@@ -1609,43 +1692,7 @@ func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node
 	if cache != nil {
 		attn = m.buildCachedAttention(selfAttnScope, layerNum, x, queryProjected, keyProjected, valueProjected, outputGate, position, cache, sharedKVs, passCache, isShared, sourceLayerNum, sourceLayerScopePath, layerType, kvHeads, headDim, options)
 	} else {
-		batchSpec := DimensionSpecFor(x, 0)
-		seqSpec := DimensionSpecFor(x, 1)
-		qReshaped := DynamicReshape(queryProjected, batchSpec, seqSpec, StaticDim(m.NumHeads*headDim))
-		kReshaped := DynamicReshape(keyProjected, batchSpec, seqSpec, StaticDim(kvHeads*headDim))
-		vReshaped := DynamicReshape(valueProjected, batchSpec, seqSpec, StaticDim(kvHeads*headDim))
-
-		attnBuilder := attention.MultiHeadAttention(selfAttnScope, qReshaped, kReshaped, vReshaped, m.NumHeads, headDim).
-			UseTransposedWeights(m.TransposedProjections).
-			WithNumKVHeads(kvHeads).
-			WithPreProjected(true).
-			WithOutputDim(m.EmbedDim).
-			WithScoreSoftCap(m.AttentionScoreSoftCap).
-			WithQueryKeyScale(m.QueryKeyScale)
-		if outputGate != nil {
-			attnBuilder.WithOutputGate(outputGate)
-		}
-		if options.AttentionMask != nil {
-			attnBuilder.WithMask(options.AttentionMask)
-		}
-		if options.SeqLen != nil {
-			attnBuilder.WithSeqLens(options.SeqLen, options.SeqLen)
-		}
-		if m.UseCausalMask {
-			attnBuilder.WithCausalMask(true)
-		}
-
-		if layerType == LocalLayer && m.SlidingWindow > 0 {
-			attnBuilder.WithSlidingWindow(m.SlidingWindow)
-		}
-		if !m.UseBias {
-			attnBuilder.UseProjectionBias(false)
-		}
-		if m.Dropout > 0 {
-			dropoutRate := Scalar(x.Graph(), x.DType(), m.Dropout)
-			attnBuilder.WithDropout(dropoutRate)
-		}
-		attn = attnBuilder.Done()
+		attn = m.buildUncachedAttention(selfAttnScope, x, queryProjected, keyProjected, valueProjected, outputGate, layerType, kvHeads, headDim, isShared, passCache, options)
 	}
 
 	postNormEps := m.PostNormEpsilon
@@ -1702,6 +1749,91 @@ func (m *Model) forwardLayerGemma(layerScope *model.Scope, layerNum int, x *Node
 	}
 
 	return x
+}
+
+// buildUncachedAttention computes multi-head attention without a KV cache, handling both
+// full-sequence layers and pruned KV-shared layers (where query has length 1 at logical index
+// passCache.prunedLastIdx while key/value retain the full prefill sequence length).
+func (m *Model) buildUncachedAttention(
+	attnScope *model.Scope,
+	x, queryProjected, keyProjected, valueProjected, outputGate *Node,
+	layerType LayerType,
+	kvHeads, headDim int,
+	isShared bool,
+	passCache *forwardPassCache,
+	options CallOptions,
+) *Node {
+	batchSpec := DimensionSpecFor(x, 0)
+	qSeqSpec := DimensionSpecFor(x, 1)
+	kSeqSpec := DimensionSpecFor(keyProjected, 1)
+	qReshaped := DynamicReshape(queryProjected, batchSpec, qSeqSpec, StaticDim(m.NumHeads*headDim))
+	kReshaped := DynamicReshape(keyProjected, batchSpec, kSeqSpec, StaticDim(kvHeads*headDim))
+	vReshaped := DynamicReshape(valueProjected, batchSpec, kSeqSpec, StaticDim(kvHeads*headDim))
+
+	attnBuilder := attention.MultiHeadAttention(attnScope, qReshaped, kReshaped, vReshaped, m.NumHeads, headDim).
+		UseTransposedWeights(m.TransposedProjections).
+		WithNumKVHeads(kvHeads).
+		WithPreProjected(true).
+		WithOutputDim(m.EmbedDim).
+		WithScoreSoftCap(m.AttentionScoreSoftCap).
+		WithQueryKeyScale(m.QueryKeyScale)
+	if outputGate != nil {
+		attnBuilder.WithOutputGate(outputGate)
+	}
+
+	slidingWindow := 0
+	if layerType == LocalLayer {
+		slidingWindow = m.SlidingWindow
+	}
+
+	if isShared && passCache != nil && passCache.prunedLastIdx != nil {
+		g := x.Graph()
+		lastIdx := passCache.prunedLastIdx
+		if slidingWindow > 0 {
+			mask := passCache.prunedLocalUncachedMask
+			if mask == nil {
+				kIdx := DynamicIota(g, dtypes.Int32, 0, kSeqSpec)
+				var valid *Node
+				if m.UseCausalMask {
+					valid = LogicalAnd(LessOrEqual(kIdx, lastIdx), LessThan(Sub(lastIdx, kIdx), Const(g, int32(slidingWindow))))
+				} else {
+					valid = LessThan(Abs(Sub(lastIdx, kIdx)), Const(g, int32(slidingWindow)))
+					if options.SeqLen != nil {
+						valid = LogicalAnd(valid, LessOrEqual(kIdx, lastIdx))
+					}
+				}
+				mask = DynamicBroadcastInDim(valid, []int{2}, batchSpec, qSeqSpec, kSeqSpec)
+				passCache.prunedLocalUncachedMask = mask
+			}
+			attnBuilder.WithQueryKeyMatrixMask(mask)
+		} else if m.UseCausalMask || options.SeqLen != nil {
+			qLenNode := DynamicBroadcastInDim(Const(g, int32(1)), nil, batchSpec)
+			kvLenNode := DynamicBroadcastInDim(AddScalar(lastIdx, 1), nil, batchSpec)
+			attnBuilder.WithSeqLens(qLenNode, kvLenNode)
+		}
+	} else {
+		if options.AttentionMask != nil {
+			attnBuilder.WithMask(options.AttentionMask)
+		}
+		if options.SeqLen != nil {
+			attnBuilder.WithSeqLens(options.SeqLen, options.SeqLen)
+		}
+		if m.UseCausalMask {
+			attnBuilder.WithCausalMask(true)
+		}
+		if slidingWindow > 0 {
+			attnBuilder.WithSlidingWindow(slidingWindow)
+		}
+	}
+
+	if !m.UseBias {
+		attnBuilder.UseProjectionBias(false)
+	}
+	if m.Dropout > 0 {
+		dropoutRate := Scalar(x.Graph(), x.DType(), m.Dropout)
+		attnBuilder.WithDropout(dropoutRate)
+	}
+	return attnBuilder.Done()
 }
 
 // buildCachedAttention computes multi-head attention against the KV cache.
@@ -1980,7 +2112,11 @@ func (m *Model) buildCachedAttention(
 			attnBuilder.WithCausalMask(true)
 		}
 	} else {
-		customMask := m.KVCache.BuildAttentionMask(attnScope, cache, x, position, m.UseCausalMask, slidingWindow)
+		maskScope := attnScope
+		if isShared {
+			maskScope = attnScope.Store().Scope(sourceLayerScopePath)
+		}
+		customMask := m.KVCache.BuildAttentionMask(maskScope, cache, x, position, m.UseCausalMask, slidingWindow)
 		if options.AttentionMask != nil {
 			expandedMask := ExpandDims(options.AttentionMask, 1)
 			expandedMask = BroadcastLike(expandedMask, customMask)
