@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 2026-12-26:
+  - `ml/zoo/transformer`:
+    - Added KV-shared layer token pruning (`canPruneSharedLayers`, `extractLastToken3D`, `buildUncachedAttention`) in `transformer.go`: when `OnlyLastTokenLogits` is enabled on any model with `NumKVSharedLayers > 0` (e.g. Gemma 4 E2B / E4B) and no `CaptureHiddenLayers` targets a shared layer, non-output prompt tokens are pruned down to the final valid token right before `firstSharedLayer = NumLayers - NumKVSharedLayers`, updating `positionNode`, `perLayerInputs`, and resetting `forwardPassCache` for the length-1 shared layers. This eliminates 69.1% of prefill FLOPs on Gemma 4 E2B (41.7% on E4B) across all backends with mathematically identical logits.
+    - Fixed `buildCachedAttention` fallback to `KVCache.BuildAttentionMask` on KV-shared layers to look up `sourceLayerScopePath` instead of the shared layer's own scope. Added `TestKVSharedLayerPruning` covering static/dynamic shapes, batched/SeqLen, cached prefill/suffix/decode, larger local caches, and `CaptureHiddenLayers`.
+
 - 2026-12-25:
   - `ml/zoo/transformer/generate`, `ml/zoo/transformer/generate/draft`, `ml/zoo/transformer/dflash`:
     - Added optional `draft.KVCacheDrafter` interface (`KVCacheConfig`, `ContextLen`, `IsSliceable`, `CompactSeqLen`, `TargetSeqLen`, `ExtractKVCache`, `RestoreKVCache`) and implemented it on `*dflash.Drafter` (including sliding-window wrap sliceability bounds `contextLen <= SlidingWindow` and constant `SlidingWindow + 2*BlockSize` padding).
