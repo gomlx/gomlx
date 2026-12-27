@@ -72,6 +72,7 @@ const (
 	ArchitectureGemma4
 	ArchitectureQwen35
 	ArchitectureMuseGlimmer
+	ArchitectureDory2
 )
 
 //go:generate go tool enumer -type Architecture -trimprefix=Architecture -output=gen_architecture_enumer.go transformer.go
@@ -82,6 +83,7 @@ const (
 	GlobalLayer = attention.GlobalLayer
 	LocalLayer  = attention.LocalLayer
 	LinearLayer = attention.LinearLayer
+	MLPLayer    = attention.MLPLayer
 )
 
 type KVCacheNodes = kvcache.KVCacheNodes
@@ -195,8 +197,20 @@ type Model struct {
 	LinearValueHeadDim  int          // Value head dimension for linear_attention layers (e.g., 128).
 	LinearNumKeyHeads   int          // Number of key/query heads for linear_attention layers (e.g., 16).
 	LinearNumValueHeads int          // Number of value heads for linear_attention layers (e.g., 32).
-	LinearStateDType    dtypes.DType // Recurrent state dtype for linear_attention layers (defaults to Float32).
-	LinearTiledKVHeads  bool         // If true, repeat Q/K heads in tiled order [k0..k_{K-1}, k0..k_{K-1}] (GGUF/llama.cpp) instead of interleaved (HuggingFace).
+	LinearStateDType     dtypes.DType // Recurrent state dtype for linear_attention layers (defaults to Float32).
+	LinearTiledKVHeads   bool         // If true, repeat Q/K heads in tiled order [k0..k_{K-1}, k0..k_{K-1}] (GGUF/llama.cpp) instead of interleaved (HuggingFace).
+	LinearNumHouseholder int          // Number of Householder delta-rule steps per token for Gated Delta Product layers (default 1; 3 for Dory2.0).
+
+	// Looped / latent-recurrent transformer configuration (Dory2.0).
+	NumInputLayers             int    // Number of input-block layers run once before the recurrent block.
+	NumRecurrentLayers         int    // Number of shared recurrent-block layers looped NumRecurrentLoops times.
+	NumOutputLayers            int    // Number of output-block layers run once after the recurrent block.
+	NumRecurrentLoops          int    // Number of loops to execute over the recurrent block (e.g., 1..4).
+	RecurrentKVCacheMode       string // "per_loop" (default) or "last_loop" (share one KV cache across loops for recurrent attention layers).
+	LoopConditioningHiddenSize int    // Conditioning vector dimension for AdaLN / loop seam (e.g., 256).
+	LoopConditioningMaxLoops   int    // Normalization denominator for the loop budget embedding (e.g., 4).
+	LoopAdapterRank            int    // Low-rank adapter dimension inside loop-conditioned sublayers (0 disables adapter).
+	LoopInputMixing            bool   // Whether re-entry seam adds a conditioned mix of the input block output h_in.
 }
 
 // New creates a default transformer configuration.
@@ -309,7 +323,7 @@ func (m *Model) layerCacheScope(i int) string {
 	if m.getLayerType(i) == LinearLayer {
 		return m.Scope.At("layer_%d", i).At("linear_attn").Scope()
 	}
-	if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 || m.Architecture == ArchitectureQwen35 || m.Architecture == ArchitectureMuseGlimmer {
+	if m.Architecture == ArchitectureGemma || m.Architecture == ArchitectureGemma3 || m.Architecture == ArchitectureGemma4 || m.Architecture == ArchitectureQwen35 || m.Architecture == ArchitectureMuseGlimmer || m.Architecture == ArchitectureDory2 {
 		return m.Scope.At("layer_%d", i).At("self_attn").Scope()
 	}
 	return m.Scope.At("layer_%d", i).At("attn").Scope()
@@ -319,9 +333,16 @@ func (m *Model) populateOrderedScopes() {
 	if len(m.KVCache.OrderedScopes) > 0 {
 		return
 	}
-	scopes := make([]string, m.NumLayers)
+	if m.Architecture == ArchitectureDory2 {
+		m.populateDory2OrderedScopes()
+		return
+	}
+	scopes := make([]string, 0, m.NumLayers)
 	for i := range m.NumLayers {
-		scopes[i] = m.layerCacheScope(i)
+		if m.getLayerType(i) == MLPLayer {
+			continue
+		}
+		scopes = append(scopes, m.layerCacheScope(i))
 	}
 	m.KVCache.OrderedScopes = scopes
 }
@@ -329,13 +350,20 @@ func (m *Model) populateOrderedScopes() {
 func (m *Model) populateLayerTypes() {
 	hasLinear := false
 	if len(m.KVCache.LayerTypes) == 0 {
-		for i := range m.NumLayers {
-			path := m.layerCacheScope(i)
-			lt := m.getLayerType(i)
-			if lt == LinearLayer {
-				hasLinear = true
+		if m.Architecture == ArchitectureDory2 {
+			hasLinear = m.populateDory2LayerTypes()
+		} else {
+			for i := range m.NumLayers {
+				lt := m.getLayerType(i)
+				if lt == MLPLayer {
+					continue
+				}
+				path := m.layerCacheScope(i)
+				if lt == LinearLayer {
+					hasLinear = true
+				}
+				m.KVCache.LayerTypes[path] = lt
 			}
-			m.KVCache.LayerTypes[path] = lt
 		}
 	} else {
 		for _, lt := range m.KVCache.LayerTypes {
@@ -348,6 +376,8 @@ func (m *Model) populateLayerTypes() {
 	if hasLinear && m.KVCache.LinearState == nil {
 		keyDim := m.LinearNumKeyHeads * m.LinearKeyHeadDim
 		valueDim := m.LinearNumValueHeads * m.LinearValueHeadDim
+		householder := max(1, m.LinearNumHouseholder)
+		convDim := householder*valueDim + (householder+1)*keyDim
 		convKernel := m.LinearConvKernelDim
 		if convKernel <= 0 {
 			convKernel = 4
@@ -357,7 +387,7 @@ func (m *Model) populateLayerTypes() {
 			stateDType = dtypes.Float32
 		}
 		m.KVCache.WithLinearStateConfig(kvcache.LinearStateConfig{
-			ConvDim:        2*keyDim + valueDim,
+			ConvDim:        convDim,
 			ConvKernelSize: convKernel,
 			NumVHeads:      m.LinearNumValueHeads,
 			KeyHeadDim:     m.LinearKeyHeadDim,
@@ -806,6 +836,68 @@ func (m *Model) WithLinearTiledKVHeads(tiled bool) *Model {
 	return m
 }
 
+// WithLinearNumHouseholder sets the number of Householder delta-rule updates per token for
+// Gated Delta Product (GDP) linear attention layers (e.g., 3 for Dory2.0).
+func (m *Model) WithLinearNumHouseholder(num int) *Model {
+	m.LinearNumHouseholder = num
+	return m
+}
+
+// WithNumInputLayers sets the number of input-block layers run once before the recurrent block in looped models.
+func (m *Model) WithNumInputLayers(n int) *Model {
+	m.NumInputLayers = n
+	return m
+}
+
+// WithNumRecurrentLayers sets the number of shared layers in the recurrent block of looped models.
+func (m *Model) WithNumRecurrentLayers(n int) *Model {
+	m.NumRecurrentLayers = n
+	return m
+}
+
+// WithNumOutputLayers sets the number of output-block layers run once after the recurrent block in looped models.
+func (m *Model) WithNumOutputLayers(n int) *Model {
+	m.NumOutputLayers = n
+	return m
+}
+
+// WithNumRecurrentLoops sets the number of times the shared recurrent block runs per forward pass.
+func (m *Model) WithNumRecurrentLoops(loops int) *Model {
+	m.NumRecurrentLoops = loops
+	return m
+}
+
+// WithRecurrentKVCacheMode sets how recurrent attention layers cache KV entries across loops:
+// "per_loop" (default, independent cache per loop) or "last_loop" (single shared cache holding the last loop's KV).
+func (m *Model) WithRecurrentKVCacheMode(mode string) *Model {
+	m.RecurrentKVCacheMode = mode
+	return m
+}
+
+// WithLoopConditioningHiddenSize sets the hidden dimension of the loop conditioning vector (e.g., 256).
+func (m *Model) WithLoopConditioningHiddenSize(dim int) *Model {
+	m.LoopConditioningHiddenSize = dim
+	return m
+}
+
+// WithLoopConditioningMaxLoops sets the budget normalization denominator for loop conditioning (e.g., 4).
+func (m *Model) WithLoopConditioningMaxLoops(maxLoops int) *Model {
+	m.LoopConditioningMaxLoops = maxLoops
+	return m
+}
+
+// WithLoopAdapterRank sets the low-rank adapter bottleneck dimension inside loop-conditioned sublayers (0 disables it).
+func (m *Model) WithLoopAdapterRank(rank int) *Model {
+	m.LoopAdapterRank = rank
+	return m
+}
+
+// WithLoopInputMixing controls whether the re-entry seam mixes the input-block output h_in back into the loop input.
+func (m *Model) WithLoopInputMixing(enabled bool) *Model {
+	m.LoopInputMixing = enabled
+	return m
+}
+
 func (m *Model) getLayerType(layerNum int) LayerType {
 	if layerNum < len(m.LayerTypes) {
 		return m.LayerTypes[layerNum]
@@ -1166,68 +1258,72 @@ func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions, allow
 	pruneShared := m.canPruneSharedLayers(x, options, allowPruneShared)
 	firstSharedLayer := m.NumLayers - m.NumKVSharedLayers
 
-	// Apply all layers.
-	for layerNum := range m.NumLayers {
-		if pruneShared && layerNum == firstSharedLayer {
-			var lastIdx *Node
-			if options.SeqLen != nil {
-				lastIdx = SubScalar(ConvertDType(options.SeqLen, dtypes.Int32), 1)
-				if lastIdx.Rank() == 1 {
-					lastIdx = Squeeze(lastIdx, 0)
+	if m.Architecture == ArchitectureDory2 {
+		x, allLayers = m.forwardDory2Layers(x, positionNode, updatedCache, passCache, options, allLayers)
+	} else {
+		// Apply all layers.
+		for layerNum := range m.NumLayers {
+			if pruneShared && layerNum == firstSharedLayer {
+				var lastIdx *Node
+				if options.SeqLen != nil {
+					lastIdx = SubScalar(ConvertDType(options.SeqLen, dtypes.Int32), 1)
+					if lastIdx.Rank() == 1 {
+						lastIdx = Squeeze(lastIdx, 0)
+					}
+				} else if x.Shape().Dimensions[1] != shapes.DynamicDim {
+					lastIdx = Const(g, int32(x.Shape().Dimensions[1]-1))
+				} else {
+					lastIdx = SubScalar(ConvertDType(DimensionSize(x, 1), dtypes.Int32), 1)
 				}
-			} else if x.Shape().Dimensions[1] != shapes.DynamicDim {
-				lastIdx = Const(g, int32(x.Shape().Dimensions[1]-1))
-			} else {
-				lastIdx = SubScalar(ConvertDType(DimensionSize(x, 1), dtypes.Int32), 1)
+
+				if options.SeqLen == nil && x.Shape().Dimensions[1] != shapes.DynamicDim {
+					x = Slice(x, AxisRange(), AxisRange(-1), AxisRange())
+				} else {
+					x = extractLastToken3D(x, lastIdx)
+				}
+
+				if perLayerInputs != nil {
+					if perLayerInputsTransposed {
+						if options.SeqLen == nil && perLayerInputs.Shape().Dimensions[2] != shapes.DynamicDim {
+							perLayerInputs = Slice(perLayerInputs, AxisRange(), AxisRange(), AxisRange(-1), AxisRange())
+						} else {
+							perLayerInputs = GatherAxis(perLayerInputs, ExpandAxes(lastIdx, 0), 2)
+						}
+					} else {
+						if options.SeqLen == nil && perLayerInputs.Shape().Dimensions[1] != shapes.DynamicDim {
+							perLayerInputs = Slice(perLayerInputs, AxisRange(), AxisRange(-1), AxisRange(), AxisRange())
+						} else {
+							perLayerInputs = GatherAxis(perLayerInputs, ExpandAxes(lastIdx, 0), 1)
+						}
+					}
+				}
+
+				if kvcache.IsConstZeroInt(positionNode) {
+					positionNode = lastIdx
+				} else {
+					positionNode = Add(ConvertDType(positionNode, dtypes.Int32), lastIdx)
+				}
+
+				// Reset cached RoPE tables/masks since sequence length changed from S to 1.
+				passCache = &forwardPassCache{
+					ropeTables:    make(map[ropeCacheKey]*pos.RoPEWithCosSin),
+					prunedLastIdx: lastIdx,
+				}
+				prunedShared = true
 			}
 
-			if options.SeqLen == nil && x.Shape().Dimensions[1] != shapes.DynamicDim {
-				x = Slice(x, AxisRange(), AxisRange(-1), AxisRange())
-			} else {
-				x = extractLastToken3D(x, lastIdx)
-			}
-
+			layerScope := m.Scope.In("layer_%d", layerNum)
+			var perLayerInput *Node
 			if perLayerInputs != nil {
 				if perLayerInputsTransposed {
-					if options.SeqLen == nil && perLayerInputs.Shape().Dimensions[2] != shapes.DynamicDim {
-						perLayerInputs = Slice(perLayerInputs, AxisRange(), AxisRange(), AxisRange(-1), AxisRange())
-					} else {
-						perLayerInputs = GatherAxis(perLayerInputs, ExpandAxes(lastIdx, 0), 2)
-					}
+					perLayerInput = Squeeze(Slice(perLayerInputs, AxisElem(layerNum), AxisRange(), AxisRange(), AxisRange()), 0)
 				} else {
-					if options.SeqLen == nil && perLayerInputs.Shape().Dimensions[1] != shapes.DynamicDim {
-						perLayerInputs = Slice(perLayerInputs, AxisRange(), AxisRange(-1), AxisRange(), AxisRange())
-					} else {
-						perLayerInputs = GatherAxis(perLayerInputs, ExpandAxes(lastIdx, 0), 1)
-					}
+					perLayerInput = Squeeze(Slice(perLayerInputs, AxisRange(), AxisRange(), AxisElem(layerNum), AxisRange()), 2)
 				}
 			}
-
-			if kvcache.IsConstZeroInt(positionNode) {
-				positionNode = lastIdx
-			} else {
-				positionNode = Add(ConvertDType(positionNode, dtypes.Int32), lastIdx)
-			}
-
-			// Reset cached RoPE tables/masks since sequence length changed from S to 1.
-			passCache = &forwardPassCache{
-				ropeTables:    make(map[ropeCacheKey]*pos.RoPEWithCosSin),
-				prunedLastIdx: lastIdx,
-			}
-			prunedShared = true
+			x = m.forwardLayer(layerScope, layerNum, x, positionNode, updatedCache, perLayerInput, sharedKVs, passCache, options)
+			allLayers = append(allLayers, x)
 		}
-
-		layerScope := m.Scope.In("layer_%d", layerNum)
-		var perLayerInput *Node
-		if perLayerInputs != nil {
-			if perLayerInputsTransposed {
-				perLayerInput = Squeeze(Slice(perLayerInputs, AxisElem(layerNum), AxisRange(), AxisRange(), AxisRange()), 0)
-			} else {
-				perLayerInput = Squeeze(Slice(perLayerInputs, AxisRange(), AxisRange(), AxisElem(layerNum), AxisRange()), 2)
-			}
-		}
-		x = m.forwardLayer(layerScope, layerNum, x, positionNode, updatedCache, perLayerInput, sharedKVs, passCache, options)
-		allLayers = append(allLayers, x)
 	}
 	if m.FinalNormalization != layers.NormalizationNone {
 		finalOffset := m.RMSNormOffset
@@ -1858,6 +1954,29 @@ func (m *Model) buildCachedAttention(
 	kvHeads, headDim int,
 	options CallOptions,
 ) *Node {
+	return m.buildCachedAttentionWithCacheScope(
+		attnScope, attnScope, layerNum,
+		x, queryProjected, keyProjected, valueProjected, outputGate, position,
+		cache, sharedKVs, passCache, isShared, sourceLayerNum, sourceLayerScopePath,
+		layerType, kvHeads, headDim, options,
+	)
+}
+
+func (m *Model) buildCachedAttentionWithCacheScope(
+	attnScope *model.Scope,
+	cacheScope *model.Scope,
+	layerNum int,
+	x, queryProjected, keyProjected, valueProjected, outputGate, position *Node,
+	cache KVCacheNodes,
+	sharedKVs KVCacheNodes,
+	passCache *forwardPassCache,
+	isShared bool,
+	sourceLayerNum int,
+	sourceLayerScopePath string,
+	layerType LayerType,
+	kvHeads, headDim int,
+	options CallOptions,
+) *Node {
 	batchSpec := DimensionSpecFor(x, 0)
 	seqSpec := DimensionSpecFor(x, 1)
 	qSeqLen := x.Shape().Dimensions[1]
@@ -2031,8 +2150,8 @@ func (m *Model) buildCachedAttention(
 	if isShared {
 		fullKey, fullValue = m.KVCache.Get(cache, sourceLayerScopePath)
 	} else {
-		m.KVCache.Update(attnScope, cache, keyProjected, valueProjected, position)
-		fullKey, fullValue = m.KVCache.Get(cache, attnScope.Scope())
+		m.KVCache.Update(cacheScope, cache, keyProjected, valueProjected, position)
+		fullKey, fullValue = m.KVCache.Get(cache, cacheScope.Scope())
 	}
 
 	// KVCache stores tensors in either BSHD [B, cacheSeqLen, kvHeads, headDim] (zero-transpose)
@@ -2112,7 +2231,7 @@ func (m *Model) buildCachedAttention(
 			attnBuilder.WithCausalMask(true)
 		}
 	} else {
-		maskScope := attnScope
+		maskScope := cacheScope
 		if isShared {
 			maskScope = attnScope.Store().Scope(sourceLayerScopePath)
 		}

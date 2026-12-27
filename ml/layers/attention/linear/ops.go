@@ -140,6 +140,47 @@ func RMSNormGated(x, z, weight *Node, eps float64) *Node {
 	return ConvertDType(Mul(Mul(normed, w), gate), origDType)
 }
 
+// RMSNormGatedGroup applies SiLU gating first and then grouped RMS normalization followed by
+// per-channel scaling (matching Dory2.0 / FLA RMSNormGated with norm_before_gate=false):
+//
+//	y      = x_f32 * silu(z_f32)
+//	normed = rms_norm_per_group(y, numGroups, eps)
+//	out    = (normed * weight_f32).to(origDType)
+//
+// x and z have shape [..., D], weight has shape [D] (one-centered, NO +1.0 offset),
+// and D must be divisible by numGroups.
+func RMSNormGatedGroup(x, z, weight *Node, numGroups int, eps float64) *Node {
+	origDType := x.DType()
+	workDType := dtypes.Float32
+	if origDType == dtypes.Float64 {
+		workDType = dtypes.Float64
+	}
+	dim := x.Shape().Dim(-1)
+	groupSize := dim / numGroups
+
+	xW := ConvertDType(x, workDType)
+	zW := ConvertDType(z, workDType)
+	gated := Mul(xW, activation.Apply(activation.TypeSilu, zW))
+
+	origSpecs := DimensionSpecsFor(gated)
+	groupedSpecs := make([]DimensionSpec, len(origSpecs)+1)
+	copy(groupedSpecs, origSpecs[:len(origSpecs)-1])
+	groupedSpecs[len(origSpecs)-1] = StaticDim(numGroups)
+	groupedSpecs[len(origSpecs)] = StaticDim(groupSize)
+
+	grouped := DynamicReshape(gated, groupedSpecs...)
+	normed := nn.RMSNorm(grouped, nil, []int{-1}, eps, 0, workDType)
+	normed = DynamicReshape(normed, origSpecs...)
+
+	wDims := make([]int, x.Rank())
+	for i := range x.Rank() - 1 {
+		wDims[i] = 1
+	}
+	wDims[x.Rank()-1] = dim
+	w := Reshape(ConvertDType(weight, workDType), wDims...)
+	return ConvertDType(Mul(normed, w), origDType)
+}
+
 // L2NormLastAxis normalizes x along its last axis: x * rsqrt(sum(x², -1) + eps).
 func L2NormLastAxis(x *Node, eps float64) *Node {
 	sqSum := ReduceAndKeep(Square(x), ReduceSum, -1)

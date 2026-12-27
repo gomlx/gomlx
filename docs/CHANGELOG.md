@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+- 2026-12-27:
+  - `ml/layers/activation`:
+    - Added `TypeRelu2` (`Relu2(x) = Square(Relu(x))`, aliased as `"squared_relu"`) with forward and gradient unit tests in `activation_test.go`.
+  - `ml/layers/attention`, `ml/layers/attention/linear`:
+    - Added `attention.MLPLayer` to `LayerType` for standalone feed-forward sublayers with no attention KV cache or linear recurrent state.
+    - Added `linear.RMSNormGatedGroup` (`norm_before_gate=false` grouped gated RMSNorm) in `ops.go` and `linear.GatedDeltaProduct` (`gdp.go`) implementing Gated Delta Product (GDP) linear attention with `m` Householder delta-rule steps per token via virtual-sequence execution over `linear.Core` / `FusedLinearAttention`, separate per-role input projections (`q_proj`, `k_proj`, `v_proj`, `z_proj`, `b_proj`, `a_proj`), `[v, k, q]` causal depthwise Conv1d + SiLU, and gated grouped RMSNorm. Added unit tests in `gdp_test.go`.
+  - `ml/zoo/transformer`:
+    - Added looped / latent-recurrent transformer support via `ArchitectureDory2` (`dory2.go`, `dory2_test.go`) for NVIDIA Dory2.0: input/recurrent/output layer partitioning (`WithNumInputLayers`, `WithNumRecurrentLayers`, `WithNumOutputLayers`), configurable loop count (`WithNumRecurrentLoops`), `RecurrentKVCachePerLoop` (`"per_loop"`) and `RecurrentKVCacheLastLoop` (`"last_loop"`) KV cache modes (`WithRecurrentKVCacheMode`), sinusoidal loop conditioning network (`WithLoopConditioningHiddenSize`, `WithLoopConditioningMaxLoops`), AdaLN + gated low-rank sublayer adapters (`WithLoopAdapterRank`), re-entry/exit loop seam with optional input mixing (`WithLoopInputMixing`), learned state-update gate, NoPE GQA, `MLPLayer` squared-ReLU sublayers, and `WithLinearNumHouseholder` for Gated Delta Product layers. Added `buildCachedAttentionWithCacheScope` to decouple shared weight scopes from per-loop cache scopes.
+
 - 2026-12-26:
   - `ml/zoo/transformer`:
     - Added KV-shared layer token pruning (`canPruneSharedLayers`, `extractLastToken3D`, `buildUncachedAttention`) in `transformer.go`: when `OnlyLastTokenLogits` is enabled on any model with `NumKVSharedLayers > 0` (e.g. Gemma 4 E2B / E4B) and no `CaptureHiddenLayers` targets a shared layer, non-output prompt tokens are pruned down to the final valid token right before `firstSharedLayer = NumLayers - NumKVSharedLayers`, updating `positionNode`, `perLayerInputs`, and resetting `forwardPassCache` for the length-1 shared layers. This eliminates 69.1% of prefill FLOPs on Gemma 4 E2B (41.7% on E4B) across all backends with mathematically identical logits.

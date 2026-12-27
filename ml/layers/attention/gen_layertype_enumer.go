@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-const _LayerTypeName = "GlobalLayerLocalLayerLinearLayer"
+const _LayerTypeName = "GlobalLayerLocalLayerLinearLayerMLPLayer"
 
-var _LayerTypeIndex = [...]uint8{0, 11, 21, 32}
+var _LayerTypeIndex = [...]uint8{0, 11, 21, 32, 40}
 
-const _LayerTypeLowerName = "globallayerlocallayerlinearlayer"
+const _LayerTypeLowerName = "globallayerlocallayerlinearlayermlplayer"
 
 func (i LayerType) String() string {
 	if i < 0 || i >= LayerType(len(_LayerTypeIndex)-1) {
@@ -27,9 +27,10 @@ func _LayerTypeNoOp() {
 	_ = x[GlobalLayer-(0)]
 	_ = x[LocalLayer-(1)]
 	_ = x[LinearLayer-(2)]
+	_ = x[MLPLayer-(3)]
 }
 
-var _LayerTypeValues = []LayerType{GlobalLayer, LocalLayer, LinearLayer}
+var _LayerTypeValues = []LayerType{GlobalLayer, LocalLayer, LinearLayer, MLPLayer}
 
 var _LayerTypeNameToValueMap = map[string]LayerType{
 	_LayerTypeName[0:11]:       GlobalLayer,
@@ -38,12 +39,15 @@ var _LayerTypeNameToValueMap = map[string]LayerType{
 	_LayerTypeLowerName[11:21]: LocalLayer,
 	_LayerTypeName[21:32]:      LinearLayer,
 	_LayerTypeLowerName[21:32]: LinearLayer,
+	_LayerTypeName[32:40]:      MLPLayer,
+	_LayerTypeLowerName[32:40]: MLPLayer,
 }
 
 var _LayerTypeNames = []string{
 	_LayerTypeName[0:11],
 	_LayerTypeName[11:21],
 	_LayerTypeName[21:32],
+	_LayerTypeName[32:40],
 }
 
 // LayerTypeString retrieves an enum value from the enum constants string name.
