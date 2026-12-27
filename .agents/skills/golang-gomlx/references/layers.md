@@ -11,6 +11,7 @@ This table maps common machine learning layers and functions from `ml/layers` an
 | **Activations** (`ml/layers/activation`) | | |
 | `activation.Apply(type, x)` | Applies an activation function specified by an `activation.Type`. | `torch.nn.functional.<activation>(x)` |
 | `activation.Relu(x)` | Applies Rectified Linear Unit activation. | `torch.nn.ReLU()` or `torch.nn.functional.relu(x)` |
+| `activation.Relu2(x)` | Applies Squared ReLU activation (`max(x, 0)^2`, aliased as `"squared_relu"`), dispatching to `compute.ActivationRelu2` with decomposed fallback. | `torch.nn.functional.relu(x).square()` |
 | `activation.Sigmoid(x)` | Applies Sigmoid activation. | `torch.nn.Sigmoid()` or `torch.nn.functional.sigmoid(x)` |
 | `activation.Tanh(x)` | Applies Hyperbolic Tangent activation. | `torch.nn.Tanh()` or `torch.nn.functional.tanh(x)` |
 | `activation.Swish(x)` | Applies Swish activation (`x * sigmoid(x)`). | `torch.nn.SiLU()` or `torch.nn.functional.silu(x)` |

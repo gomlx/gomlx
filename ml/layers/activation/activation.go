@@ -90,6 +90,8 @@ func (t Type) ToBackend() compute.ActivationConfig {
 		return compute.ActivationConfig{Type: compute.ActivationSwiGLU}
 	case TypeSoftplus:
 		return compute.ActivationConfig{Type: compute.ActivationSoftplus}
+	case TypeRelu2:
+		return compute.ActivationConfig{Type: compute.ActivationRelu2}
 	default:
 		return compute.ActivationConfig{Type: compute.ActivationNone}
 	}
@@ -231,7 +233,9 @@ func Relu(x *graph.Node) *graph.Node {
 
 // Relu2 (squared ReLU) activation function. It returns Max(x, 0)^2.
 func Relu2(x *graph.Node) *graph.Node {
-	return graph.Square(Relu(x))
+	return applyActivation(x, TypeRelu2, func() *graph.Node {
+		return graph.Square(Relu(x))
+	})
 }
 
 // LeakyRelu activation function. It allows a small gradient when the unit is not active (x < 0).

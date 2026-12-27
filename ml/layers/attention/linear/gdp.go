@@ -229,29 +229,6 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 	bProj := b.dense(b.scope.In("b_proj"), x, m*b.numVHeads)
 	aProj := b.dense(b.scope.In("a_proj"), x, b.numVHeads)
 
-	// Conv1d input layout: [v_0..v_{m-1}, k_0..k_{m-1}, q].
-	mixed := Concatenate([]*Node{vProj, kProj, qProj}, -1) // [B, S, convDim]
-	if validMask != nil && b.useBias {
-		mixed = Where(BroadcastLike(ExpandDims(validMask, -1), mixed), mixed, ZerosLike(mixed))
-	}
-
-	// Causal depthwise Conv1d + activation.
-	if b.convKernelSize > 0 {
-		convWeightVar := reuseOrCreateFloatVar(b.scope, "conv1d_weight", origDType, nil, convDim, 1, b.convKernelSize)
-		convWeightKC := Transpose(Squeeze(convWeightVar.NodeValue(g), 1), 0, 1) // [K, convDim]
-		convSeqLen := b.seqLen
-		if convSeqLen == nil && validMask != nil {
-			convSeqLen = ReduceSum(ConvertDType(validMask, dtypes.Int32), 1)
-		}
-		mixed, newConvState = causalDepthwiseConv1D(mixed, b.convState, convWeightKC, convSeqLen, b.convKernelSize, b.returnState)
-		if b.act != activation.TypeNone {
-			mixed = activation.Apply(b.act, mixed)
-		}
-	}
-	if validMask != nil {
-		mixed = Where(BroadcastLike(ExpandDims(validMask, -1), mixed), mixed, ZerosLike(mixed))
-	}
-
 	// Virtual sequence length: S * m.
 	var virtualSeqSpec DimensionSpec
 	if seqDim != shapes.DynamicDim {
@@ -260,16 +237,86 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 		virtualSeqSpec = DynamicDim(MulScalar(DimensionSize(x, 1), m))
 	}
 
-	// Extract [v_0..v_{m-1}, k_0..k_{m-1}, q] into virtual [B, S*m, H, D] layout.
-	vVirtual := DynamicReshape(
-		Slice(mixed, AxisRange().Spacer(), AxisRange(0, m*valueDim)),
-		batchSpec, virtualSeqSpec, StaticDim(b.numVHeads), StaticDim(b.headVDim),
-	)
-	kVirtual := DynamicReshape(
-		Slice(mixed, AxisRange().Spacer(), AxisRange(m*valueDim, m*valueDim+m*keyDim)),
-		batchSpec, virtualSeqSpec, StaticDim(b.numKHeads), StaticDim(b.headKDim),
-	)
-	qReal := Slice(mixed, AxisRange().Spacer(), AxisRange(m*valueDim+m*keyDim, convDim))
+	var vConv, kConv, qReal *Node
+	if seqDim != 1 {
+		// Prefill / dynamic-S path: depthwise Conv1d + activation are channel-independent, so apply
+		// them directly to vProj, kProj, qProj without materializing a concatenated [B, S, convDim]
+		// buffer and immediately slicing it back into v, k, q.
+		vConv, kConv, qReal = vProj, kProj, qProj
+		if validMask != nil && b.useBias {
+			mask3D := ExpandDims(validMask, -1)
+			vConv = Where(BroadcastLike(mask3D, vConv), vConv, ZerosLike(vConv))
+			kConv = Where(BroadcastLike(mask3D, kConv), kConv, ZerosLike(kConv))
+			qReal = Where(BroadcastLike(mask3D, qReal), qReal, ZerosLike(qReal))
+		}
+		if b.convKernelSize > 0 {
+			convWeightVar := reuseOrCreateFloatVar(b.scope, "conv1d_weight", origDType, nil, convDim, 1, b.convKernelSize)
+			convWeightKC := Transpose(Squeeze(convWeightVar.NodeValue(g), 1), 0, 1) // [K, convDim]
+			wV := Slice(convWeightKC, AxisRange(), AxisRange(0, m*valueDim))
+			wK := Slice(convWeightKC, AxisRange(), AxisRange(m*valueDim, m*valueDim+m*keyDim))
+			wQ := Slice(convWeightKC, AxisRange(), AxisRange(m*valueDim+m*keyDim, convDim))
+
+			var csV, csK, csQ *Node
+			if b.convState != nil {
+				csV = Slice(b.convState, AxisRange().Spacer(), AxisRange(0, m*valueDim))
+				csK = Slice(b.convState, AxisRange().Spacer(), AxisRange(m*valueDim, m*valueDim+m*keyDim))
+				csQ = Slice(b.convState, AxisRange().Spacer(), AxisRange(m*valueDim+m*keyDim, convDim))
+			}
+
+			convSeqLen := b.seqLen
+			if convSeqLen == nil && validMask != nil {
+				convSeqLen = ReduceSum(ConvertDType(validMask, dtypes.Int32), 1)
+			}
+
+			var nsV, nsK, nsQ *Node
+			implicitPad := !b.scope.IsTraining(g)
+			vConv, nsV = causalDepthwiseConv1D(vConv, csV, wV, convSeqLen, b.convKernelSize, b.returnState, implicitPad)
+			kConv, nsK = causalDepthwiseConv1D(kConv, csK, wK, convSeqLen, b.convKernelSize, b.returnState, implicitPad)
+			qReal, nsQ = causalDepthwiseConv1D(qReal, csQ, wQ, convSeqLen, b.convKernelSize, b.returnState, implicitPad)
+			if b.returnState && nsV != nil {
+				newConvState = Concatenate([]*Node{nsV, nsK, nsQ}, -1)
+			}
+			if b.act != activation.TypeNone {
+				vConv = activation.Apply(b.act, vConv)
+				kConv = activation.Apply(b.act, kConv)
+				qReal = activation.Apply(b.act, qReal)
+			}
+		}
+		if validMask != nil {
+			mask3D := ExpandDims(validMask, -1)
+			vConv = Where(BroadcastLike(mask3D, vConv), vConv, ZerosLike(vConv))
+			kConv = Where(BroadcastLike(mask3D, kConv), kConv, ZerosLike(kConv))
+			qReal = Where(BroadcastLike(mask3D, qReal), qReal, ZerosLike(qReal))
+		}
+	} else {
+		// Decode (S == 1) path: concatenate [v_0..v_{m-1}, k_0..k_{m-1}, q] for a single tiny conv step.
+		mixed := Concatenate([]*Node{vProj, kProj, qProj}, -1) // [B, 1, convDim]
+		if validMask != nil && b.useBias {
+			mixed = Where(BroadcastLike(ExpandDims(validMask, -1), mixed), mixed, ZerosLike(mixed))
+		}
+		if b.convKernelSize > 0 {
+			convWeightVar := reuseOrCreateFloatVar(b.scope, "conv1d_weight", origDType, nil, convDim, 1, b.convKernelSize)
+			convWeightKC := Transpose(Squeeze(convWeightVar.NodeValue(g), 1), 0, 1) // [K, convDim]
+			convSeqLen := b.seqLen
+			if convSeqLen == nil && validMask != nil {
+				convSeqLen = ReduceSum(ConvertDType(validMask, dtypes.Int32), 1)
+			}
+			mixed, newConvState = causalDepthwiseConv1D(mixed, b.convState, convWeightKC, convSeqLen, b.convKernelSize, b.returnState, false)
+			if b.act != activation.TypeNone {
+				mixed = activation.Apply(b.act, mixed)
+			}
+		}
+		if validMask != nil {
+			mixed = Where(BroadcastLike(ExpandDims(validMask, -1), mixed), mixed, ZerosLike(mixed))
+		}
+		vConv = Slice(mixed, AxisRange().Spacer(), AxisRange(0, m*valueDim))
+		kConv = Slice(mixed, AxisRange().Spacer(), AxisRange(m*valueDim, m*valueDim+m*keyDim))
+		qReal = Slice(mixed, AxisRange().Spacer(), AxisRange(m*valueDim+m*keyDim, convDim))
+	}
+
+	// Reshape [v_0..v_{m-1}, k_0..k_{m-1}, q] into virtual [B, S*m, H, D] layout.
+	vVirtual := DynamicReshape(vConv, batchSpec, virtualSeqSpec, StaticDim(b.numVHeads), StaticDim(b.headVDim))
+	kVirtual := DynamicReshape(kConv, batchSpec, virtualSeqSpec, StaticDim(b.numKHeads), StaticDim(b.headKDim))
 	var qVirtual *Node
 	if m == 1 {
 		qVirtual = DynamicReshape(qReal, batchSpec, seqSpec, StaticDim(b.numKHeads), StaticDim(b.headKDim))
