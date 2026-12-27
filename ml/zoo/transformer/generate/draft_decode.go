@@ -407,9 +407,16 @@ func (gen *Generator) generateSamplingWithDraft(
 			return nil, err
 		}
 
-		// 3. Prepare verify inputs. Skip donation for layers whose sliding-window ring buffer
-		// will wrap during this verify block so rejected wrapped slots can be restored losslessly.
-		blockTensor := tensors.FromFlatDataAndDimensions(slices.Clone(candidateBlock), 1, blockSize)
+		// 3. Prepare verify inputs (pad variable-length dynamic candidateBlock to fixed blockSize).
+		// Skip donation for layers whose sliding-window ring buffer will wrap during this verify
+		// block so rejected wrapped slots can be restored losslessly.
+		actualBlock := len(candidateBlock)
+		if actualBlock < 2 || actualBlock > blockSize {
+			return nil, errors.Errorf("drafter returned block length %d, expected [2, %d]", actualBlock, blockSize)
+		}
+		verifyTokens := make([]int32, blockSize)
+		copy(verifyTokens, candidateBlock)
+		blockTensor := tensors.FromFlatDataAndDimensions(verifyTokens, 1, blockSize)
 		posTensor := tensors.FromValue(int32(anchorPos))
 		var commitTensor *tensors.Tensor
 		cacheInputOffset := 2
@@ -498,22 +505,23 @@ func (gen *Generator) generateSamplingWithDraft(
 		}
 
 		// 5. Verify proposed tokens against teacher sequence (if configured) or target logits.
+		activeLogits := logits2D[:actualBlock]
 		genIdx := len(outputTokens[0]) - promptLen
 		inTeacher := useTeacher && genIdx < len(gen.teacherTokens)
 		var verifyRes draft.VerifyResult
 		if inTeacher {
-			verifyRes = draft.VerifyTeacherForced(candidateBlock, logits2D, gen.teacherTokens[genIdx:])
+			verifyRes = draft.VerifyTeacherForced(candidateBlock, activeLogits, gen.teacherTokens[genIdx:])
 		} else if gen.Strategy == sample.StrategyGreedy {
-			verifyRes = draft.VerifyGreedy(candidateBlock, logits2D)
+			verifyRes = draft.VerifyGreedy(candidateBlock, activeLogits)
 		} else {
 			verifyRes = draft.VerifyStochastic(
-				candidateBlock, logits2D, draftProbs,
+				candidateBlock, activeLogits, draftProbs,
 				gen.Strategy, float64(gen.Temperature), gen.TopK, float64(gen.TopP), rng,
 			)
 		}
 
 		gen.lastDraftStats.DraftSteps++
-		gen.lastDraftStats.TokensProposed += blockSize - 1
+		gen.lastDraftStats.TokensProposed += actualBlock - 1
 		gen.lastDraftStats.TokensAccepted += verifyRes.NumDraftAccepted
 		for i := 0; i < verifyRes.NumDraftAccepted && i < len(gen.lastDraftStats.AcceptedPerPos); i++ {
 			gen.lastDraftStats.AcceptedPerPos[i]++

@@ -1212,7 +1212,13 @@ func (gen *Generator) generateOptionsWithDraft(
 				return nil, err
 			}
 
-			blockTensor := tensors.FromFlatDataAndDimensions(slices.Clone(candidateBlock), 1, blockSize)
+			actualBlock := len(candidateBlock)
+			if actualBlock < 2 || actualBlock > blockSize {
+				return nil, errors.Errorf("drafter returned block length %d, expected [2, %d]", actualBlock, blockSize)
+			}
+			verifyTokens := make([]int32, blockSize)
+			copy(verifyTokens, candidateBlock)
+			blockTensor := tensors.FromFlatDataAndDimensions(verifyTokens, 1, blockSize)
 			posTensor := tensors.FromValue(int32(anchorPos))
 			var commitTensor *tensors.Tensor
 			cacheInputOffset := 2
@@ -1300,18 +1306,19 @@ func (gen *Generator) generateOptionsWithDraft(
 				return nil, lErr
 			}
 
+			activeLogits := logits2D[:actualBlock]
 			var verifyRes draft.VerifyResult
 			if hostOpts.Strategy == sample.StrategyGreedy {
-				verifyRes = draft.VerifyGreedy(candidateBlock, logits2D)
+				verifyRes = draft.VerifyGreedy(candidateBlock, activeLogits)
 			} else {
 				verifyRes = draft.VerifyStochastic(
-					candidateBlock, logits2D, draftProbs,
+					candidateBlock, activeLogits, draftProbs,
 					hostOpts.Strategy, hostOpts.Temperature, hostOpts.TopK, hostOpts.TopP, hostOpts.RNG,
 				)
 			}
 
 			gen.lastDraftStats.DraftSteps++
-			gen.lastDraftStats.TokensProposed += blockSize - 1
+			gen.lastDraftStats.TokensProposed += actualBlock - 1
 			gen.lastDraftStats.TokensAccepted += verifyRes.NumDraftAccepted
 			for i := 0; i < verifyRes.NumDraftAccepted && i < len(gen.lastDraftStats.AcceptedPerPos); i++ {
 				gen.lastDraftStats.AcceptedPerPos[i]++

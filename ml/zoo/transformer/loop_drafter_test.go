@@ -112,5 +112,30 @@ func TestDory2LoopDrafterGreedyParity(t *testing.T) {
 		gotLastTokens := tensors.MustCopyFlatData[int32](specLastOut)
 		specLastOut.FinalizeAll()
 		assert.Equal(t, wantLastTokens, gotLastTokens, "LoopDrafter (last_loop + DonateStore) must match standard greedy K=3 decoding")
+
+		// 5. Verify confidence-gated dynamic draft length (maxBlock=6, threshold=0.05 to trigger
+		// multi-step dynamic proposals and threshold=0.99 to trigger early-stop at length 2)
+		// matches standard greedy K=4 decoding token-for-token!
+		for _, thresh := range []float32{0.05, 0.99} {
+			targetDyn := buildTestDory2Model(store.RootScope(), 4, RecurrentKVCachePerLoop)
+			targetDyn.KVCache.WithSinkPositions(0)
+			targetDyn.PopulateKVCacheConfigs()
+
+			drafterDyn := NewLoopDrafter(targetDyn, 1, 6).WithConfidenceThreshold(thresh).WithDonateStore(true)
+			defer drafterDyn.Finalize()
+
+			genDyn := generate.New(MakeKVCacheLinearVerifyModelFn(targetDyn)).
+				WithKVCache(targetDyn.KVCache, targetDyn.NumKVHeads, targetDyn.HeadDim, targetDyn.DType).
+				WithDrafter(drafterDyn).
+				WithStrategy(sample.StrategyGreedy).
+				WithMaxLength(maxLen)
+
+			dynRes, err := genDyn.Generate(context.Background(), backend, store.RootScope(), promptIDs, &generate.DecodeOptions{
+				MaxLength: maxLen,
+				Strategy:  &greedy,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, wantTokens, dynRes.Tokens, "LoopDrafter dynamic confidence (thresh=%.2f) must match standard greedy K=4 decoding", thresh)
+		}
 	})
 }

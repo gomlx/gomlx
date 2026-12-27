@@ -32,10 +32,11 @@ type LoopDrafter struct {
 	targetModel *Model
 	draftModel  *Model
 	kvCache     *kvcache.KVCache
-	draftLoops  int
-	blockSize   int
-	donateStore bool
-	initSeqLen  int
+	draftLoops          int
+	blockSize           int
+	confidenceThreshold float32
+	donateStore         bool
+	initSeqLen          int
 
 	// Compiled executors (created lazily on first use for a backend).
 	backend            compute.Backend
@@ -43,13 +44,17 @@ type LoopDrafter struct {
 	prefillDynamic     bool
 	proposeExec        *model.Exec
 	proposeCatchupExec *model.Exec
+	step0Exec          *model.Exec
+	step0CatchupExec   *model.Exec
+	stepNextExec       *model.Exec
 
 	// Sequence-local mutable state (cleared on Reset / Finalize).
-	cache         kvcache.KVCacheTensors
-	prevCommitIdx int32
-	hasCatchup    bool
-	catchupToken  int32
-	lastTailToken int32
+	cache          kvcache.KVCacheTensors
+	prevCommitIdx  int32
+	hasCatchup     bool
+	catchupToken   int32
+	lastTailToken  int32
+	lastDraftedLen int
 }
 
 var (
@@ -132,6 +137,25 @@ func (d *LoopDrafter) WithInitSeqLen(seqLen int) *LoopDrafter {
 	return d
 }
 
+// WithConfidenceThreshold enables confidence-gated dynamic draft length when threshold > 0
+// (in (0, 1]). At each draft step, the drafter multiplies the running cumulative confidence
+// by the drafted token's top-1 softmax probability and stops drafting early once the cumulative
+// confidence drops below threshold (returning between 2 and BlockSize() tokens per round).
+// Setting threshold <= 0 restores fixed-length fused drafting of BlockSize() tokens.
+func (d *LoopDrafter) WithConfidenceThreshold(threshold float32) *LoopDrafter {
+	d.confidenceThreshold = threshold
+	return d
+}
+
+// ConfidenceThreshold returns the configured cumulative confidence threshold (0 if fixed-length).
+func (d *LoopDrafter) ConfidenceThreshold() float32 {
+	return d.confidenceThreshold
+}
+
+func (d *LoopDrafter) useDynamicConfidence() bool {
+	return d.confidenceThreshold > 0 && d.blockSize > 2
+}
+
 // BlockSize returns the total verification block size (1 anchor + blockSize-1 speculated tokens).
 func (d *LoopDrafter) BlockSize() int {
 	return d.blockSize
@@ -149,26 +173,25 @@ func (d *LoopDrafter) Reset() {
 	d.hasCatchup = false
 	d.catchupToken = 0
 	d.lastTailToken = 0
+	d.lastDraftedLen = 0
 }
 
 // Finalize releases all sequence caches and compiled executors (leaving shared Store weights intact).
 func (d *LoopDrafter) Finalize() {
 	d.Reset()
-	if d.prefillExec != nil {
-		d.prefillExec.SetStore(nil)
-		d.prefillExec.Finalize()
-		d.prefillExec = nil
+	finalizeExec := func(e **model.Exec) {
+		if *e != nil {
+			(*e).SetStore(nil)
+			(*e).Finalize()
+			*e = nil
+		}
 	}
-	if d.proposeExec != nil {
-		d.proposeExec.SetStore(nil)
-		d.proposeExec.Finalize()
-		d.proposeExec = nil
-	}
-	if d.proposeCatchupExec != nil {
-		d.proposeCatchupExec.SetStore(nil)
-		d.proposeCatchupExec.Finalize()
-		d.proposeCatchupExec = nil
-	}
+	finalizeExec(&d.prefillExec)
+	finalizeExec(&d.proposeExec)
+	finalizeExec(&d.proposeCatchupExec)
+	finalizeExec(&d.step0Exec)
+	finalizeExec(&d.step0CatchupExec)
+	finalizeExec(&d.stepNextExec)
 	d.backend = nil
 }
 
@@ -323,6 +346,105 @@ func (d *LoopDrafter) buildProposeGraph(scope *model.Scope, inputs []*Node, with
 	return out
 }
 
+// updateHistoryCacheSlot writes a single step's linear states into writeSlot of historyCache
+// via DynamicUpdateSlice (enabling zero-copy in-place buffer reuse on donated caches).
+// When writeFullConv is true (step 0, writeSlot == 0), the full [B, padLen, convDim] state is
+// written at axis-1 offset 0; otherwise only the newest frame [B, 1, convDim] is written at
+// offset (padLen - 1 + writeSlot).
+func (d *LoopDrafter) updateHistoryCacheSlot(
+	g *Graph,
+	historyCache kvcache.KVCacheNodes,
+	stepCache kvcache.KVCacheNodes,
+	writeSlot *Node,
+	writeFullConv bool,
+) kvcache.KVCacheNodes {
+	histSlots := 1
+	if d.kvCache.LinearState != nil && d.kvCache.LinearState.HistorySlots > 1 {
+		histSlots = d.kvCache.LinearState.HistorySlots
+	}
+	if histSlots <= 1 {
+		return stepCache
+	}
+	zero := Const(g, int32(0))
+	padLen := d.kvCache.LinearState.ConvKernelSize - 1
+	var convWriteIdx *Node
+	if padLen > 0 && !writeFullConv {
+		convWriteIdx = AddScalar(ConvertDType(writeSlot, dtypes.Int32), int32(padLen-1))
+	}
+	out := make(kvcache.KVCacheNodes, len(stepCache))
+	for _, scopePath := range d.kvCache.OrderedScopes {
+		if d.kvCache.GetLayerType(scopePath) != attention.LinearLayer {
+			kKey := scopePath + kvcache.KeySuffix
+			vKey := scopePath + kvcache.ValueSuffix
+			out[kKey] = stepCache[kKey]
+			out[vKey] = stepCache[vKey]
+			continue
+		}
+		convKey := scopePath + kvcache.ConvStateSuffix
+		recKey := scopePath + kvcache.RecurrentStateSuffix
+		recUpd := ExpandDims(stepCache[recKey], 0)
+		out[recKey] = DynamicUpdateSlice(historyCache[recKey], recUpd, []*Node{writeSlot, zero, zero, zero, zero})
+		if padLen > 0 {
+			if writeFullConv {
+				out[convKey] = DynamicUpdateSlice(historyCache[convKey], stepCache[convKey], []*Node{zero, zero, zero})
+			} else {
+				lastFrame := Slice(stepCache[convKey], AxisRange(), AxisRange(padLen-1, padLen), AxisRange())
+				out[convKey] = DynamicUpdateSlice(historyCache[convKey], lastFrame, []*Node{zero, convWriteIdx, zero})
+			}
+		} else {
+			out[convKey] = stepCache[convKey]
+		}
+	}
+	return out
+}
+
+// argMaxAndConfidence computes greedy ArgMax token ID (scalar Int32) and exact top-1 softmax
+// probability (scalar Float32) on-device from logits shaped [1, 1, vocabSize].
+func argMaxAndConfidence(logits *Node) (pred *Node, conf *Node) {
+	logitsF32 := ConvertDType(Squeeze(logits, 0, 1), dtypes.Float32)
+	pred = ArgMax(logitsF32, -1, dtypes.Int32)
+	maxLogit := ReduceMax(logitsF32)
+	sumExp := ReduceSum(Exp(Sub(logitsF32, maxLogit)))
+	conf = Reciprocal(sumExp)
+	return pred, conf
+}
+
+func (d *LoopDrafter) buildDynamicStepGraph(scope *model.Scope, inputs []*Node, isStep0 bool) []*Node {
+	tokens := inputs[0]   // [1, 1] or [1, 2] (step0 catchup)
+	posNode := inputs[1]  // scalar Int32
+	readSlot := inputs[2] // scalar Int32
+	var writeSlot *Node
+	var cacheInputs []*Node
+	g := tokens.Graph()
+	if isStep0 {
+		writeSlot = Const(g, int32(0))
+		cacheInputs = inputs[3:]
+	} else {
+		writeSlot = inputs[3]
+		cacheInputs = inputs[4:]
+	}
+	historyCache := d.kvCache.DeserializeNodes(cacheInputs)
+	curCache := d.extractStepCache(g, historyCache, readSlot)
+
+	d.draftModel.Scope = scope.ResetVisited()
+	logits, updatedCache := d.draftModel.Forward(tokens, CallOptions{
+		PositionIds:         posNode,
+		Cache:               curCache,
+		OnlyLastTokenLogits: true,
+	})
+	pred, conf := argMaxAndConfidence(logits)
+	packedCache := d.updateHistoryCacheSlot(g, historyCache, updatedCache, writeSlot, isStep0)
+	ser, err := d.kvCache.SerializeNodes(packedCache)
+	if err != nil {
+		panic(err)
+	}
+	out := make([]*Node, 2+len(ser))
+	out[0] = pred
+	out[1] = conf
+	copy(out[2:], ser)
+	return out
+}
+
 func (d *LoopDrafter) ensureExecs(backend compute.Backend) error {
 	if d.backend != nil && d.backend != backend {
 		d.Finalize()
@@ -362,6 +484,46 @@ func (d *LoopDrafter) ensureExecs(backend compute.Backend) error {
 		}
 		d.prefillExec = exec
 		d.prefillDynamic = useDynamic
+	}
+
+	if d.useDynamicConfidence() {
+		if d.step0Exec == nil {
+			exec, err := model.NewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+				return d.buildDynamicStepGraph(scope, inputs, true)
+			})
+			if err != nil {
+				return errors.WithMessagef(err, "LoopDrafter: failed to create dynamic step0 exec")
+			}
+			if d.donateStore {
+				exec.DonateStore()
+			}
+			d.step0Exec = exec
+		}
+		if d.step0CatchupExec == nil {
+			exec, err := model.NewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+				return d.buildDynamicStepGraph(scope, inputs, true)
+			})
+			if err != nil {
+				return errors.WithMessagef(err, "LoopDrafter: failed to create dynamic step0-catchup exec")
+			}
+			if d.donateStore {
+				exec.DonateStore()
+			}
+			d.step0CatchupExec = exec
+		}
+		if d.stepNextExec == nil {
+			exec, err := model.NewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+				return d.buildDynamicStepGraph(scope, inputs, false)
+			})
+			if err != nil {
+				return errors.WithMessagef(err, "LoopDrafter: failed to create dynamic stepNext exec")
+			}
+			if d.donateStore {
+				exec.DonateStore()
+			}
+			d.stepNextExec = exec
+		}
+		return nil
 	}
 
 	if d.proposeExec == nil {
@@ -470,6 +632,10 @@ func (d *LoopDrafter) Propose(
 	}
 	d.cache = padded
 
+	if d.useDynamicConfidence() {
+		return d.proposeDynamic(backend, anchorToken, position)
+	}
+
 	kvSer, err := d.kvCache.SerializeTensors(d.cache)
 	if err != nil {
 		return nil, nil, err
@@ -527,18 +693,142 @@ func (d *LoopDrafter) Propose(
 	candidateBlock = make([]int32, d.blockSize)
 	candidateBlock[0] = anchorToken
 	copy(candidateBlock[1:], draftToks)
+	d.lastDraftedLen = d.blockSize
 	d.lastTailToken = candidateBlock[d.blockSize-1]
 	return candidateBlock, nil, nil
 }
 
+func (d *LoopDrafter) runDynamicStep(
+	backend compute.Backend,
+	exec *model.Exec,
+	tokens []int32,
+	position int,
+	readSlot int32,
+	writeSlot int32, // < 0 for step0 (writeSlot fixed to 0 in graph)
+) (pred int32, conf float32, err error) {
+	kvSer, err := d.kvCache.SerializeTensors(d.cache)
+	if err != nil {
+		return 0, 0, err
+	}
+	tokT := tensors.FromFlatDataAndDimensions(tokens, 1, len(tokens))
+	posT := tensors.FromValue(int32(position))
+	readT := tensors.FromValue(readSlot)
+	var writeT *tensors.Tensor
+	prefixLen := 3
+	if writeSlot >= 0 {
+		writeT = tensors.FromValue(writeSlot)
+		prefixLen = 4
+	}
+	inputs := make([]any, prefixLen+len(kvSer))
+	inputs[0] = tokT
+	inputs[1] = posT
+	inputs[2] = readT
+	if writeT != nil {
+		inputs[3] = writeT
+	}
+	for i, ct := range kvSer {
+		donated, dErr := DonateTensorBuffer(ct, backend, 0)
+		if dErr != nil {
+			tokT.FinalizeAll()
+			posT.FinalizeAll()
+			readT.FinalizeAll()
+			if writeT != nil {
+				writeT.FinalizeAll()
+			}
+			return 0, 0, dErr
+		}
+		inputs[prefixLen+i] = donated
+	}
+	d.cache = nil
+
+	outputs, err := exec.Call(inputs...)
+	tokT.FinalizeAll()
+	posT.FinalizeAll()
+	readT.FinalizeAll()
+	if writeT != nil {
+		writeT.FinalizeAll()
+	}
+	if err != nil {
+		return 0, 0, errors.WithMessagef(err, "LoopDrafter dynamic step failed at position %d", position)
+	}
+
+	predVal, err := tensors.CopyFlatData[int32](outputs[0])
+	outputs[0].FinalizeAll()
+	if err != nil {
+		for _, ct := range outputs[1:] {
+			ct.FinalizeAll()
+		}
+		return 0, 0, err
+	}
+	confVal, err := tensors.CopyFlatData[float32](outputs[1])
+	outputs[1].FinalizeAll()
+	if err != nil {
+		for _, ct := range outputs[2:] {
+			ct.FinalizeAll()
+		}
+		return 0, 0, err
+	}
+	d.cache = d.kvCache.DeserializeTensors(outputs[2:])
+	return predVal[0], confVal[0], nil
+}
+
+func (d *LoopDrafter) proposeDynamic(
+	backend compute.Backend,
+	anchorToken int32,
+	position int,
+) (candidateBlock []int32, draftProbs [][]float32, err error) {
+	maxDraft := d.blockSize - 1
+	candidateBlock = make([]int32, 1, d.blockSize)
+	candidateBlock[0] = anchorToken
+
+	var step0Pred int32
+	var step0Conf float32
+	if d.hasCatchup {
+		d.hasCatchup = false
+		step0Pred, step0Conf, err = d.runDynamicStep(
+			backend, d.step0CatchupExec, []int32{d.catchupToken, anchorToken}, position-1, d.prevCommitIdx, -1,
+		)
+	} else {
+		step0Pred, step0Conf, err = d.runDynamicStep(
+			backend, d.step0Exec, []int32{anchorToken}, position, d.prevCommitIdx, -1,
+		)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	candidateBlock = append(candidateBlock, step0Pred)
+	cumConf := step0Conf
+	curTok := step0Pred
+
+	for step := 1; step < maxDraft && cumConf >= d.confidenceThreshold; step++ {
+		nextPred, nextConf, sErr := d.runDynamicStep(
+			backend, d.stepNextExec, []int32{curTok}, position+step, int32(step-1), int32(step),
+		)
+		if sErr != nil {
+			return nil, nil, sErr
+		}
+		candidateBlock = append(candidateBlock, nextPred)
+		cumConf *= nextConf
+		curTok = nextPred
+	}
+
+	d.lastDraftedLen = len(candidateBlock)
+	d.lastTailToken = candidateBlock[len(candidateBlock)-1]
+	return candidateBlock, nil, nil
+}
+
 // Commit records how many tokens from the last proposed block were accepted by the target
-// (1 <= numCommitted <= BlockSize()), selecting the matching linear-state history slot for the
-// next round (and scheduling batched S=2 catchup when all BlockSize() tokens were committed).
+// (1 <= numCommitted <= lastDraftedLen), selecting the matching linear-state history slot for the
+// next round (and scheduling batched S=2 catchup when all drafted tokens were committed).
 func (d *LoopDrafter) Commit(numCommitted int) {
-	maxSlot := max(d.blockSize-2, 0)
+	draftedLen := d.lastDraftedLen
+	if draftedLen < 2 {
+		draftedLen = d.blockSize
+	}
+	maxSlot := max(draftedLen-2, 0)
 	slot := min(max(numCommitted-1, 0), maxSlot)
 	d.prevCommitIdx = int32(slot)
-	if numCommitted >= d.blockSize {
+	if numCommitted >= draftedLen {
 		d.hasCatchup = true
 		d.catchupToken = d.lastTailToken
 	} else {
@@ -603,6 +893,32 @@ func (d *LoopDrafter) CompileStep(backend compute.Backend, kvSeqLen int) error {
 	}()
 	ser, err := d.kvCache.SerializeTensors(dummy)
 	if err != nil {
+		return err
+	}
+	if d.useDynamicConfidence() {
+		s0Shapes := make([]shapes.Shape, 3+len(ser))
+		s0Shapes[0] = shapes.Make(dtypes.Int32, 1, 1)
+		s0Shapes[1] = shapes.Make(dtypes.Int32)
+		s0Shapes[2] = shapes.Make(dtypes.Int32)
+		for i, ct := range ser {
+			s0Shapes[3+i] = ct.Shape()
+		}
+		if _, err := d.step0Exec.Compile(s0Shapes...); err != nil {
+			return err
+		}
+		s0Shapes[0] = shapes.Make(dtypes.Int32, 1, 2)
+		if _, err := d.step0CatchupExec.Compile(s0Shapes...); err != nil {
+			return err
+		}
+		nextShapes := make([]shapes.Shape, 4+len(ser))
+		nextShapes[0] = shapes.Make(dtypes.Int32, 1, 1)
+		nextShapes[1] = shapes.Make(dtypes.Int32)
+		nextShapes[2] = shapes.Make(dtypes.Int32)
+		nextShapes[3] = shapes.Make(dtypes.Int32)
+		for i, ct := range ser {
+			nextShapes[4+i] = ct.Shape()
+		}
+		_, err = d.stepNextExec.Compile(nextShapes...)
 		return err
 	}
 	propShapes := make([]shapes.Shape, 3+len(ser))
