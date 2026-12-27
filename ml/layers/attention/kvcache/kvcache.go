@@ -54,6 +54,11 @@ type LinearStateConfig struct {
 	ValueHeadDim int
 	// StateDType is the dtype for the recurrent state matrix (defaults to Float32 if InvalidDType).
 	StateDType dtypes.DType
+	// HistorySlots, when > 1, allocates speculative rollback history buffers for multi-token
+	// verification: conv_state has shape [batchSize, ConvKernelSize-1+HistorySlots-1, ConvDim]
+	// and recurrent_state has shape [HistorySlots, batchSize, NumVHeads, KeyHeadDim, ValueHeadDim].
+	// Values <= 1 use standard single-slot states.
+	HistorySlots int
 }
 
 // KVCache configures and manages the attention Key-Value cache for transformer layers.
@@ -339,8 +344,14 @@ func (k *KVCache) InitializeTensors(batchSize, numKVHeads, headDim int, dtype dt
 				stateDType = dtypes.Float32
 			}
 			convStateLen := max(k.LinearState.ConvKernelSize-1, 0)
-			convShape := shapes.Make(dtype, batchSize, convStateLen, k.LinearState.ConvDim)
-			recShape := shapes.Make(stateDType, batchSize, k.LinearState.NumVHeads, k.LinearState.KeyHeadDim, k.LinearState.ValueHeadDim)
+			var convShape, recShape shapes.Shape
+			if k.LinearState.HistorySlots > 1 {
+				convShape = shapes.Make(dtype, batchSize, convStateLen+k.LinearState.HistorySlots-1, k.LinearState.ConvDim)
+				recShape = shapes.Make(stateDType, k.LinearState.HistorySlots, batchSize, k.LinearState.NumVHeads, k.LinearState.KeyHeadDim, k.LinearState.ValueHeadDim)
+			} else {
+				convShape = shapes.Make(dtype, batchSize, convStateLen, k.LinearState.ConvDim)
+				recShape = shapes.Make(stateDType, batchSize, k.LinearState.NumVHeads, k.LinearState.KeyHeadDim, k.LinearState.ValueHeadDim)
+			}
 			kv[scope+ConvStateSuffix] = tensors.FromShape(convShape)
 			kv[scope+RecurrentStateSuffix] = tensors.FromShape(recShape)
 			continue

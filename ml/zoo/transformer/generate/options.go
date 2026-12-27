@@ -464,6 +464,8 @@ func (gen *Generator) getDraftPromptAtPosExec(backend compute.Backend, scope *mo
 		var updatedCache kvcache.KVCacheNodes
 		if gen.cacheHiddenModelFn != nil {
 			logits, hiddenStates, updatedCache = gen.cacheHiddenModelFn(scope, tokens, positionNode, cache, true)
+		} else if gen.cacheLinearVerifyModelFn != nil {
+			logits, updatedCache = gen.cacheLinearVerifyModelFn(scope, tokens, positionNode, cache, nil, true)
 		} else {
 			logits, updatedCache = gen.cacheModelFn(scope, tokens, positionNode, cache)
 		}
@@ -903,6 +905,17 @@ func (gen *Generator) generateOptionsWithDraft(
 ) (*DecodeResult, error) {
 	promptLen := len(promptIDs)
 	blockSize := gen.Drafter.BlockSize()
+	hasLinear := gen.KVCache.HasLinearLayers()
+	if hasLinear && gen.cacheLinearVerifyModelFn == nil {
+		return nil, errors.Errorf("speculative draft decoding on hybrid linear-attention models requires KVCacheLinearVerifyModelFn")
+	}
+	if hasLinear && gen.KVCache.LinearState != nil {
+		prevHistorySlots := gen.KVCache.LinearState.HistorySlots
+		gen.KVCache.LinearState.HistorySlots = blockSize
+		defer func() {
+			gen.KVCache.LinearState.HistorySlots = prevHistorySlots
+		}()
+	}
 	gen.lastDraftStats = draft.Stats{
 		AcceptedPerPos: make([]int, max(0, blockSize-1)),
 	}
@@ -1151,6 +1164,13 @@ func (gen *Generator) generateOptionsWithDraft(
 	}
 
 	if !stoppedOnEOS && !cancelled && len(outputTokens) < maxLen {
+		tokenDrafter, isTokenDrafter := gen.Drafter.(draft.TokenDrafter)
+		if isTokenDrafter {
+			if pErr := tokenDrafter.Prefill(backend, promptIDs); pErr != nil {
+				return nil, errors.WithMessagef(pErr, "drafter Prefill failed")
+			}
+		}
+
 		verifyExec, vErr := gen.getDraftVerifyExec(backend, scope)
 		if vErr != nil {
 			return nil, vErr
@@ -1158,6 +1178,7 @@ func (gen *Generator) generateOptionsWithDraft(
 
 		anchorToken := firstToken
 		anchorPos := promptLen
+		prevCommitIdx := int32(0)
 		seqAxis := 2
 		if gen.KVCache.Layout == attention.LayoutBSHD {
 			seqAxis = 1
@@ -1193,40 +1214,58 @@ func (gen *Generator) generateOptionsWithDraft(
 
 			blockTensor := tensors.FromFlatDataAndDimensions(slices.Clone(candidateBlock), 1, blockSize)
 			posTensor := tensors.FromValue(int32(anchorPos))
-			verifyInputs := make([]any, 2+len(kvSerialized))
+			var commitTensor *tensors.Tensor
+			cacheInputOffset := 2
+			if hasLinear {
+				commitTensor = tensors.FromValue(prevCommitIdx)
+				cacheInputOffset = 3
+			}
+			verifyInputs := make([]any, cacheInputOffset+len(kvSerialized))
 			verifyInputs[0] = blockTensor
 			verifyInputs[1] = posTensor
+			if hasLinear {
+				verifyInputs[2] = commitTensor
+			}
 
 			var wrappedBackups map[string]*tensors.Tensor
 			for i, scopePath := range gen.KVCache.OrderedScopes {
-				kKey := scopePath + kvcache.KeySuffix
-				vKey := scopePath + kvcache.ValueSuffix
+				lt := gen.KVCache.GetLayerType(scopePath)
 				kT := kvSerialized[2*i]
 				vT := kvSerialized[2*i+1]
-				cacheSeqLen := kT.Shape().Dimensions[seqAxis]
-				if anchorPos+blockSize > cacheSeqLen {
+				willWrap := false
+				if lt != attention.LinearLayer {
+					cacheSeqLen := kT.Shape().Dimensions[seqAxis]
+					willWrap = anchorPos+blockSize > cacheSeqLen
+				}
+				if willWrap {
 					if wrappedBackups == nil {
 						wrappedBackups = make(map[string]*tensors.Tensor)
 					}
-					wrappedBackups[kKey] = kT
-					wrappedBackups[vKey] = vT
-					verifyInputs[2+2*i] = kT
-					verifyInputs[2+2*i+1] = vT
+					wrappedBackups[scopePath+kvcache.KeySuffix] = kT
+					wrappedBackups[scopePath+kvcache.ValueSuffix] = vT
+					verifyInputs[cacheInputOffset+2*i] = kT
+					verifyInputs[cacheInputOffset+2*i+1] = vT
 				} else {
 					donatedK, dErr := DonateTensorBuffer(kT, backend, 0)
 					if dErr != nil {
 						blockTensor.FinalizeAll()
 						posTensor.FinalizeAll()
+						if commitTensor != nil {
+							commitTensor.FinalizeAll()
+						}
 						return nil, dErr
 					}
 					donatedV, dErr := DonateTensorBuffer(vT, backend, 0)
 					if dErr != nil {
 						blockTensor.FinalizeAll()
 						posTensor.FinalizeAll()
+						if commitTensor != nil {
+							commitTensor.FinalizeAll()
+						}
 						return nil, dErr
 					}
-					verifyInputs[2+2*i] = donatedK
-					verifyInputs[2+2*i+1] = donatedV
+					verifyInputs[cacheInputOffset+2*i] = donatedK
+					verifyInputs[cacheInputOffset+2*i+1] = donatedV
 				}
 			}
 			kvCacheTensors = nil
@@ -1234,6 +1273,9 @@ func (gen *Generator) generateOptionsWithDraft(
 			verifyOutputs, callErr := verifyExec.Call(verifyInputs...)
 			blockTensor.FinalizeAll()
 			posTensor.FinalizeAll()
+			if commitTensor != nil {
+				commitTensor.FinalizeAll()
+			}
 			if callErr != nil {
 				finalizeKVCache(wrappedBackups)
 				return nil, errors.WithMessagef(callErr, "target verification pass failed at position %d", anchorPos)
@@ -1276,6 +1318,10 @@ func (gen *Generator) generateOptionsWithDraft(
 			}
 
 			numCommitted := 1 + verifyRes.NumDraftAccepted
+			prevCommitIdx = int32(numCommitted - 1)
+			if isTokenDrafter {
+				tokenDrafter.Commit(numCommitted)
+			}
 			if len(wrappedBackups) > 0 {
 				if numCommitted < blockSize {
 					if rErr := restoreWrappedKVSlots(kvCacheTensors, wrappedBackups, gen.KVCache.Layout, gen.KVCache.SinkPositions, anchorPos+numCommitted, anchorPos+blockSize); rErr != nil {

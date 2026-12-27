@@ -76,6 +76,19 @@ type FixedContextHiddenDrafter interface {
 	AcceptsUnslicedContextHidden() bool
 }
 
+// TokenDrafter is an optional interface implemented by autoregressive [Drafter]s (such as
+// Dory2.0 self-speculative loop_draft or small draft LLMs) that consume verified token IDs
+// directly rather than target-model intermediate hidden states.
+type TokenDrafter interface {
+	// Prefill initializes the drafter's internal caches with the prompt token IDs [p_0..p_{L-1}].
+	Prefill(backend compute.Backend, promptTokens []int32) error
+
+	// Commit informs the drafter how many tokens of the immediately preceding Propose
+	// candidateBlock were accepted/committed by the target model (1 <= numCommitted <= BlockSize(),
+	// where candidateBlock[0] is always committed). Called after verification, before the next Propose.
+	Commit(numCommitted int)
+}
+
 // KVCacheDrafter is an optional interface implemented by stateful [Drafter]s (such as
 // [github.com/gomlx/gomlx/ml/zoo/transformer/dflash.Drafter]) that maintain a persistent
 // KV cache which can be extracted for prefix caching and restored before generation.

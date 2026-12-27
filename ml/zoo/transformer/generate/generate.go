@@ -91,15 +91,29 @@ type KVCacheHiddenModelFn func(
 	onlyLastTokenLogits bool,
 ) (logits *Node, hiddenStates *Node, updatedCache kvcache.KVCacheNodes)
 
+// KVCacheLinearVerifyModelFn is like [KVCacheModelFn] for hybrid linear-attention models
+// (such as Dory2.0 with self-speculative loop drafting), additionally taking commitIdx
+// (scalar Int32 in [0, blockSize-1] during multi-token speculative verification, or nil
+// during prompt prefill / standard decoding) and onlyLastTokenLogits.
+type KVCacheLinearVerifyModelFn func(
+	scope *model.Scope,
+	newTokens *Node,
+	position *Node,
+	cache kvcache.KVCacheNodes,
+	commitIdx *Node,
+	onlyLastTokenLogits bool,
+) (logits *Node, updatedCache kvcache.KVCacheNodes)
+
 // Generator configures and executes autoregressive text generation.
 // Supports multiple sampling strategies (greedy, temperature, top-k, nucleus, beam search),
 // optional speculative (draft) decoding via [Generator.WithDrafter],
 // and incremental models, usually using some form of cache (e.g.: a "KV-cache").
 type Generator struct {
 	// Model functions (exactly one should be set)
-	naiveModelFn       NaiveModelFn         // Standard model for non-cached generation
-	cacheModelFn       KVCacheModelFn       // Incremental model for KV-cached generation
-	cacheHiddenModelFn KVCacheHiddenModelFn // Incremental model returning KV cache + captured target hidden states
+	naiveModelFn             NaiveModelFn               // Standard model for non-cached generation
+	cacheModelFn             KVCacheModelFn             // Incremental model for KV-cached generation
+	cacheHiddenModelFn       KVCacheHiddenModelFn       // Incremental model returning KV cache + captured target hidden states
+	cacheLinearVerifyModelFn KVCacheLinearVerifyModelFn // Incremental hybrid linear-attention model supporting speculative state rollback
 
 	KVCache    *kvcache.KVCache
 	numKVHeads int
@@ -183,7 +197,7 @@ type Generator struct {
 //		WithStrategy(sample.StrategyTemperature).WithTemperature(0.8)
 //	output, err := generator.Decode(prompt)
 func New[M interface {
-	NaiveModelFn | KVCacheModelFn | KVCacheHiddenModelFn
+	NaiveModelFn | KVCacheModelFn | KVCacheHiddenModelFn | KVCacheLinearVerifyModelFn
 }](modelFn M) *Generator {
 	var generator *Generator
 	switch typedModelFn := any(modelFn).(type) {
@@ -199,6 +213,10 @@ func New[M interface {
 	case KVCacheHiddenModelFn:
 		generator = &Generator{
 			cacheHiddenModelFn: typedModelFn,
+		}
+	case KVCacheLinearVerifyModelFn:
+		generator = &Generator{
+			cacheLinearVerifyModelFn: typedModelFn,
 		}
 	}
 
@@ -591,7 +609,7 @@ func (gen *Generator) WithStopTokens(tokenIds ...int) *Generator {
 
 // isCached returns true if this generator uses KV caching.
 func (gen *Generator) isCached() bool {
-	return gen.cacheModelFn != nil || gen.cacheHiddenModelFn != nil
+	return gen.cacheModelFn != nil || gen.cacheHiddenModelFn != nil || gen.cacheLinearVerifyModelFn != nil
 }
 
 // callCacheModel invokes the configured KV-cached model function, ignoring any captured hidden states.
@@ -599,6 +617,9 @@ func (gen *Generator) callCacheModel(scope *model.Scope, newTokens, position *No
 	if gen.cacheHiddenModelFn != nil {
 		logits, _, updatedCache := gen.cacheHiddenModelFn(scope, newTokens, position, cache, onlyLastTokenLogits)
 		return logits, updatedCache
+	}
+	if gen.cacheLinearVerifyModelFn != nil {
+		return gen.cacheLinearVerifyModelFn(scope, newTokens, position, cache, nil, onlyLastTokenLogits)
 	}
 	return gen.cacheModelFn(scope, newTokens, position, cache)
 }
@@ -623,8 +644,11 @@ func (gen *Generator) validate() error {
 	if gen.cacheHiddenModelFn != nil {
 		setCount++
 	}
+	if gen.cacheLinearVerifyModelFn != nil {
+		setCount++
+	}
 	if setCount == 0 {
-		return errors.Errorf("must set either NaiveModelFn, KVCacheModelFn, or KVCacheHiddenModelFn")
+		return errors.Errorf("must set either NaiveModelFn, KVCacheModelFn, KVCacheHiddenModelFn, or KVCacheLinearVerifyModelFn")
 	}
 	if setCount > 1 {
 		return errors.Errorf("cannot set multiple model functions on Generator")

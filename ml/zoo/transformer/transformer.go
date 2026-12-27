@@ -124,6 +124,12 @@ type CallOptions struct {
 	// (axis -1) by [Model.ForwardWithHiddenStates]. Used by hidden-state-conditioned speculative
 	// drafters such as DFlash / DFlash2 (e.g., [1, 13, 25, 37, 49] for Muse Glimmer 1.5).
 	CaptureHiddenLayers []int
+
+	// LinearStateCommitIdx, when non-nil (scalar Int32 in [0, H-1]), enables speculative multi-token
+	// verification with lossless linear-state rollback for hybrid linear-attention layers (such as
+	// Dory2.0 Gated Delta Product). Each linear layer reads its starting conv/recurrent state from
+	// slot LinearStateCommitIdx of its history buffer and writes all H per-token post-update states.
+	LinearStateCommitIdx *Node
 }
 
 // Model configures a cached transformer model.
@@ -1070,6 +1076,24 @@ func MakeKVCacheHiddenModelFn(m *Model, captureLayers []int) generate.KVCacheHid
 			Cache:               cache,
 			OnlyLastTokenLogits: onlyLastTokenLogits,
 			CaptureHiddenLayers: layersCopy,
+		})
+	}
+}
+
+// MakeKVCacheLinearVerifyModelFn returns a [generate.KVCacheLinearVerifyModelFn] for KV-cached
+// speculative decoding on hybrid linear-attention models (such as Dory2.0 with self-speculative
+// [LoopDrafter]), propagating commitIdx into [CallOptions.LinearStateCommitIdx].
+func MakeKVCacheLinearVerifyModelFn(m *Model) generate.KVCacheLinearVerifyModelFn {
+	return func(scope *model.Scope, newTokens *Node, position *Node, cache KVCacheNodes, commitIdx *Node, onlyLastTokenLogits bool) (*Node, KVCacheNodes) {
+		if scope.Store() != m.Scope.Store() {
+			exceptions.Panicf("KVCacheLinearVerifyModelFn called with a scope from a different Store")
+		}
+		m.Scope = m.Scope.ResetVisited()
+		return m.Forward(newTokens, CallOptions{
+			PositionIds:          position,
+			Cache:                cache,
+			OnlyLastTokenLogits:  onlyLastTokenLogits,
+			LinearStateCommitIdx: commitIdx,
 		})
 	}
 }

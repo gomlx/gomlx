@@ -7,6 +7,7 @@ import (
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	. "github.com/gomlx/gomlx/core/graph"
+	"github.com/gomlx/gomlx/core/tensors/images"
 	"github.com/gomlx/gomlx/ml/layers"
 	"github.com/gomlx/gomlx/ml/layers/activation"
 	"github.com/gomlx/gomlx/ml/model"
@@ -53,6 +54,7 @@ type GatedDeltaProductBuilder struct {
 	unrollChunks   *bool
 	convState      *Node
 	recurrentState *Node
+	stateCommitIdx *Node
 	returnState    bool
 	attentionMask  *Node
 	seqLen         *Node
@@ -151,12 +153,26 @@ func (b *GatedDeltaProductBuilder) WithUnrollChunks(unroll bool) *GatedDeltaProd
 	return b
 }
 
-// WithState supplies the previous causal convolution state ([B, K-1, convDim]) and recurrent state
-// ([B, numVHeads, headKDim, headVDim]) for incremental cached decoding.
+// WithState supplies the previous causal convolution state ([B, K-1, convDim], or history
+// [B, K-1+H-1, convDim]) and recurrent state ([B, numVHeads, headKDim, headVDim], or history
+// [H, B, numVHeads, headKDim, headVDim]) for incremental cached decoding.
 func (b *GatedDeltaProductBuilder) WithState(convState, recurrentState *Node) *GatedDeltaProductBuilder {
 	b.convState = convState
 	b.recurrentState = recurrentState
 	if convState != nil || recurrentState != nil {
+		b.returnState = true
+	}
+	return b
+}
+
+// WithStateCommitIdx enables speculative multi-token verification with lossless linear-state
+// rollback. When non-nil (scalar Int32 in [0, H-1]), convState must have shape
+// [B, K-1+H-1, convDim] and recurrentState must have shape [H, B, numVHeads, headKDim, headVDim],
+// where H == seqLen (static). The layer extracts its starting state from slot commitIdx and
+// returns updated history buffers containing all H per-token post-update states.
+func (b *GatedDeltaProductBuilder) WithStateCommitIdx(commitIdx *Node) *GatedDeltaProductBuilder {
+	b.stateCommitIdx = commitIdx
+	if commitIdx != nil {
 		b.returnState = true
 	}
 	return b
@@ -221,6 +237,48 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 	valueDim := b.numVHeads * b.headVDim
 	convDim := m*valueDim + (m+1)*keyDim
 
+	// Detect speculative history-buffered states ([B, K-1+H-1, convDim] and [H, B, HV, Dk, Dv]).
+	padLen := max(b.convKernelSize-1, 0)
+	historySlots := 0
+	if b.recurrentState != nil && b.recurrentState.Rank() == 5 {
+		historySlots = b.recurrentState.Shape().Dimensions[0]
+	}
+	specVerify := b.stateCommitIdx != nil
+	if specVerify {
+		if historySlots <= 1 {
+			exceptions.Panicf("linear.GatedDeltaProduct: WithStateCommitIdx requires rank-5 recurrentState history [H, B, HV, Dk, Dv] with H > 1, got %v", b.recurrentState)
+		}
+		if seqDim == shapes.DynamicDim || seqDim != historySlots {
+			exceptions.Panicf("linear.GatedDeltaProduct: WithStateCommitIdx requires static seqLen == historySlots (%d), got %d", historySlots, seqDim)
+		}
+		if b.convKernelSize > 0 && (b.convState == nil || b.convState.Rank() != 3 || b.convState.Shape().Dimensions[1] != padLen+historySlots-1) {
+			exceptions.Panicf("linear.GatedDeltaProduct: WithStateCommitIdx requires convState [B, %d, %d], got %v", padLen+historySlots-1, convDim, b.convState)
+		}
+	}
+
+	// Extract active starting (convState, recurrentState) from history buffers when historySlots > 1.
+	activeConvState := b.convState
+	activeRecState := b.recurrentState
+	if historySlots > 1 {
+		if specVerify {
+			commitIdx := ConvertDType(b.stateCommitIdx, dtypes.Int32)
+			if commitIdx.Rank() > 0 {
+				commitIdx = Squeeze(commitIdx)
+			}
+			activeRecState = Gather(b.recurrentState, commitIdx) // [B, HV, Dk, Dv]
+			if activeConvState != nil && padLen > 0 {
+				convIndices := Add(Iota(g, shapes.Make(dtypes.Int32, padLen), 0), commitIdx) // [padLen]
+				activeConvState = GatherAxis(b.convState, convIndices, 1)                   // [B, padLen, convDim]
+			}
+		} else {
+			// History-buffered prefill (position == 0): slot 0 holds initial state (zeros).
+			activeRecState = Squeeze(Slice(b.recurrentState, AxisElem(0), AxisRange(), AxisRange(), AxisRange(), AxisRange()), 0)
+			if activeConvState != nil && padLen > 0 {
+				activeConvState = Slice(b.convState, AxisRange(), AxisRange(0, padLen), AxisRange())
+			}
+		}
+	}
+
 	// Separate input projections (matches Dory2.0 BF16, GGUF, and per-matrix NVFP4/MXFP8 checkpoints).
 	vProj := b.dense(b.scope.In("v_proj"), x, m*valueDim)
 	kProj := b.dense(b.scope.In("k_proj"), x, m*keyDim)
@@ -238,7 +296,49 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 	}
 
 	var vConv, kConv, qReal *Node
-	if seqDim != 1 {
+	if specVerify {
+		// Speculative verify path (small static S == historySlots): single depthwise Conv1d
+		// preserving all H per-token conv states in padded[:, 1:padLen+H, :].
+		mixed := Concatenate([]*Node{vProj, kProj, qProj}, -1) // [B, H, convDim]
+		if validMask != nil && b.useBias {
+			mixed = Where(BroadcastLike(ExpandDims(validMask, -1), mixed), mixed, ZerosLike(mixed))
+		}
+		if b.convKernelSize > 0 {
+			convWeightVar := reuseOrCreateFloatVar(b.scope, "conv1d_weight", origDType, nil, convDim, 1, b.convKernelSize)
+			convWeightKC := Transpose(Squeeze(convWeightVar.NodeValue(g), 1), 0, 1) // [K, convDim]
+			var padded *Node
+			if activeConvState != nil {
+				padded = Concatenate([]*Node{activeConvState, mixed}, 1)
+			} else if padLen > 0 {
+				zeros := DynamicBroadcastInDim(ScalarZero(g, origDType), nil, batchSpec, StaticDim(padLen), StaticDim(convDim))
+				padded = Concatenate([]*Node{zeros, mixed}, 1)
+			} else {
+				padded = mixed
+			}
+			if padLen > 0 {
+				newConvState = Slice(padded, AxisRange(), AxisRange(1, padLen+historySlots), AxisRange())
+			}
+			workDType := origDType
+			if workDType.IsHalfPrecision() {
+				workDType = dtypes.Float32
+			}
+			kernel := Reshape(ConvertDType(convWeightKC, workDType), b.convKernelSize, 1, convDim)
+			convOut := Convolve(ConvertDType(padded, workDType), kernel).
+				ChannelsAxis(images.ChannelsLast).
+				ChannelGroupCount(convDim).
+				Done()
+			mixed = ConvertDType(convOut, origDType)
+			if b.act != activation.TypeNone {
+				mixed = activation.Apply(b.act, mixed)
+			}
+		}
+		if validMask != nil {
+			mixed = Where(BroadcastLike(ExpandDims(validMask, -1), mixed), mixed, ZerosLike(mixed))
+		}
+		vConv = Slice(mixed, AxisRange().Spacer(), AxisRange(0, m*valueDim))
+		kConv = Slice(mixed, AxisRange().Spacer(), AxisRange(m*valueDim, m*valueDim+m*keyDim))
+		qReal = Slice(mixed, AxisRange().Spacer(), AxisRange(m*valueDim+m*keyDim, convDim))
+	} else if seqDim != 1 {
 		// Prefill / dynamic-S path: depthwise Conv1d + activation are channel-independent, so apply
 		// them directly to vProj, kProj, qProj without materializing a concatenated [B, S, convDim]
 		// buffer and immediately slicing it back into v, k, q.
@@ -257,10 +357,10 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 			wQ := Slice(convWeightKC, AxisRange(), AxisRange(m*valueDim+m*keyDim, convDim))
 
 			var csV, csK, csQ *Node
-			if b.convState != nil {
-				csV = Slice(b.convState, AxisRange().Spacer(), AxisRange(0, m*valueDim))
-				csK = Slice(b.convState, AxisRange().Spacer(), AxisRange(m*valueDim, m*valueDim+m*keyDim))
-				csQ = Slice(b.convState, AxisRange().Spacer(), AxisRange(m*valueDim+m*keyDim, convDim))
+			if activeConvState != nil {
+				csV = Slice(activeConvState, AxisRange().Spacer(), AxisRange(0, m*valueDim))
+				csK = Slice(activeConvState, AxisRange().Spacer(), AxisRange(m*valueDim, m*valueDim+m*keyDim))
+				csQ = Slice(activeConvState, AxisRange().Spacer(), AxisRange(m*valueDim+m*keyDim, convDim))
 			}
 
 			convSeqLen := b.seqLen
@@ -275,6 +375,10 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 			qReal, nsQ = causalDepthwiseConv1D(qReal, csQ, wQ, convSeqLen, b.convKernelSize, b.returnState, implicitPad)
 			if b.returnState && nsV != nil {
 				newConvState = Concatenate([]*Node{nsV, nsK, nsQ}, -1)
+				if historySlots > 1 {
+					padZeros := DynamicBroadcastInDim(ScalarZero(g, newConvState.DType()), nil, batchSpec, StaticDim(historySlots-1), StaticDim(convDim))
+					newConvState = Concatenate([]*Node{newConvState, padZeros}, 1)
+				}
 			}
 			if b.act != activation.TypeNone {
 				vConv = activation.Apply(b.act, vConv)
@@ -301,7 +405,11 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 			if convSeqLen == nil && validMask != nil {
 				convSeqLen = ReduceSum(ConvertDType(validMask, dtypes.Int32), 1)
 			}
-			mixed, newConvState = causalDepthwiseConv1D(mixed, b.convState, convWeightKC, convSeqLen, b.convKernelSize, b.returnState, false)
+			mixed, newConvState = causalDepthwiseConv1D(mixed, activeConvState, convWeightKC, convSeqLen, b.convKernelSize, b.returnState, false)
+			if historySlots > 1 && newConvState != nil {
+				padZeros := DynamicBroadcastInDim(ScalarZero(g, newConvState.DType()), nil, batchSpec, StaticDim(historySlots-1), StaticDim(convDim))
+				newConvState = Concatenate([]*Node{newConvState, padZeros}, 1)
+			}
 			if b.act != activation.TypeNone {
 				mixed = activation.Apply(b.act, mixed)
 			}
@@ -378,35 +486,86 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 	}
 
 	quantMatmuls := model.GetParamOr(b.scope, layers.ParamQuantizedMatmul, false)
-	coreOut, finalState := Core(qVirtual, kVirtual, vVirtual, CoreOptions{
-		LogDecay:          logDecayVirtual,
-		Beta:              betaVirtual,
-		InitialState:      b.recurrentState,
-		UseQKL2Norm:       true,
-		QueryScale:        0, // default 1 / sqrt(headKDim)
-		ChunkSize:         b.chunkSize,
-		UnrollChunks:      unroll,
-		TiledKVHeads:      b.tiledKVHeads,
-		SkipFinalState:    !b.returnState,
-		SkipDecomposedVJP: !b.scope.IsTraining(g),
-		QuantizedMatmuls:  quantMatmuls,
-	})
-
-	if b.returnState {
-		stateDType := b.stateDType
-		if stateDType == dtypes.InvalidDType {
-			stateDType = dtypes.Float32
-		}
-		if b.recurrentState != nil {
-			stateDType = b.recurrentState.DType()
-		}
-		newRecurrentState = ConvertDType(finalState, stateDType)
+	stateDType := b.stateDType
+	if stateDType == dtypes.InvalidDType {
+		stateDType = dtypes.Float32
+	}
+	if activeRecState != nil {
+		stateDType = activeRecState.DType()
 	}
 
-	// Keep only the output from the last Householder sub-step (step m-1) of each real token.
-	if m > 1 {
-		coreOut = DynamicReshape(coreOut, batchSpec, seqSpec, StaticDim(m), StaticDim(b.numVHeads), StaticDim(b.headVDim))
-		coreOut = Squeeze(Slice(coreOut, AxisRange(), AxisRange(), AxisElem(m-1), AxisRange(), AxisRange()), 2)
+	var coreOut *Node
+	if specVerify {
+		// Step through each of the H real tokens (each m virtual steps) so every token's
+		// post-update recurrent state is captured in newRecurrentState [H, B, HV, Dk, Dv].
+		outs := make([]*Node, historySlots)
+		recStates := make([]*Node, historySlots)
+		curState := activeRecState
+		for tokIdx := range historySlots {
+			vStart := tokIdx * m
+			vEnd := (tokIdx + 1) * m
+			qTok := Slice(qVirtual, AxisRange(), AxisRange(vStart, vEnd), AxisRange(), AxisRange())
+			kTok := Slice(kVirtual, AxisRange(), AxisRange(vStart, vEnd), AxisRange(), AxisRange())
+			vTok := Slice(vVirtual, AxisRange(), AxisRange(vStart, vEnd), AxisRange(), AxisRange())
+			gTok := Slice(logDecayVirtual, AxisRange(), AxisRange(vStart, vEnd), AxisRange())
+			bTok := Slice(betaVirtual, AxisRange(), AxisRange(vStart, vEnd), AxisRange())
+			tokOut, nextState := Core(qTok, kTok, vTok, CoreOptions{
+				LogDecay:          gTok,
+				Beta:              bTok,
+				InitialState:      curState,
+				UseQKL2Norm:       true,
+				QueryScale:        0,
+				ChunkSize:         b.chunkSize,
+				UnrollChunks:      unroll,
+				TiledKVHeads:      b.tiledKVHeads,
+				SkipFinalState:    false,
+				SkipDecomposedVJP: !b.scope.IsTraining(g),
+				QuantizedMatmuls:  quantMatmuls,
+			})
+			nextStateTyped := ConvertDType(nextState, stateDType)
+			curState = nextStateTyped
+			recStates[tokIdx] = nextStateTyped
+			if m > 1 {
+				tokOut = Slice(tokOut, AxisRange(), AxisRange(m-1, m), AxisRange(), AxisRange())
+			}
+			outs[tokIdx] = tokOut // [B, 1, HV, V]
+		}
+		coreOut = Concatenate(outs, 1)          // [B, H, HV, V]
+		newRecurrentState = Stack(recStates, 0) // [H, B, HV, Dk, Dv]
+	} else {
+		var finalState *Node
+		coreOut, finalState = Core(qVirtual, kVirtual, vVirtual, CoreOptions{
+			LogDecay:          logDecayVirtual,
+			Beta:              betaVirtual,
+			InitialState:      activeRecState,
+			UseQKL2Norm:       true,
+			QueryScale:        0, // default 1 / sqrt(headKDim)
+			ChunkSize:         b.chunkSize,
+			UnrollChunks:      unroll,
+			TiledKVHeads:      b.tiledKVHeads,
+			SkipFinalState:    !b.returnState,
+			SkipDecomposedVJP: !b.scope.IsTraining(g),
+			QuantizedMatmuls:  quantMatmuls,
+		})
+
+		if b.returnState {
+			newRecurrentState = ConvertDType(finalState, stateDType)
+			if historySlots > 1 {
+				// Place post-prefill state in slot 0 of [H, B, HV, Dk, Dv].
+				slot0 := ExpandDims(newRecurrentState, 0)
+				padZeros := DynamicBroadcastInDim(
+					ScalarZero(g, stateDType), nil,
+					StaticDim(historySlots-1), batchSpec, StaticDim(b.numVHeads), StaticDim(b.headKDim), StaticDim(b.headVDim),
+				)
+				newRecurrentState = Concatenate([]*Node{slot0, padZeros}, 0)
+			}
+		}
+
+		// Keep only the output from the last Householder sub-step (step m-1) of each real token.
+		if m > 1 {
+			coreOut = DynamicReshape(coreOut, batchSpec, seqSpec, StaticDim(m), StaticDim(b.numVHeads), StaticDim(b.headVDim))
+			coreOut = Squeeze(Slice(coreOut, AxisRange(), AxisRange(), AxisElem(m-1), AxisRange(), AxisRange()), 2)
+		}
 	}
 	coreOutFlat := DynamicReshape(coreOut, batchSpec, seqSpec, StaticDim(valueDim))
 

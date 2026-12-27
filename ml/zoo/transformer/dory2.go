@@ -402,6 +402,9 @@ func (m *Model) forwardGatedDeltaProduct(
 		convState, recurrentState := m.KVCache.GetLinearState(cache, cacheScope.Scope())
 		b.WithState(convState, recurrentState).WithReturnState(true)
 	}
+	if options.LinearStateCommitIdx != nil {
+		b.WithStateCommitIdx(options.LinearStateCommitIdx)
+	}
 
 	out, newConvState, newRecurrentState := b.DoneWithState()
 	if cache != nil {

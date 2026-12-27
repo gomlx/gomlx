@@ -243,3 +243,148 @@ func TestGatedDeltaProductDynamicSeqLen(t *testing.T) {
 		}
 	})
 }
+
+func TestGatedDeltaProductSpeculativeRollback(t *testing.T) {
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		const (
+			batch          = 1
+			promptLen      = 4
+			blockSize      = 4
+			embedDim       = 16
+			numKHeads      = 2
+			numVHeads      = 6
+			headKDim       = 8
+			headVDim       = 4
+			convK          = 4
+			numHouseholder = 3
+		)
+		store := model.NewStore()
+		store.SetRNGStateFromSeed(314)
+
+		// Build a sequence: prompt [0..3], round1 [4..7] with bogus rejected tails, round2 [commit..commit+3].
+		// We test EVERY possible commit length k in {1, 2, 3, 4} after round1!
+		totalLen := promptLen + blockSize + blockSize
+		trueSeq := make([]float32, totalLen*embedDim)
+		for i := range trueSeq {
+			trueSeq[i] = float32(math.Sin(float64(i)*0.31+0.2)) * 0.4
+		}
+
+		// Reference full-sequence executor.
+		fullExec, err := model.NewExec(backend, store, func(scope *model.Scope, x *Node) *Node {
+			return linear.GatedDeltaProduct(scope.In("gdp"), x, numVHeads, headVDim, numHouseholder).
+				WithNumKeyHeads(numKHeads).
+				WithKeyHeadDim(headKDim).
+				WithOutputDim(embedDim).
+				WithShortConv(convK).
+				UseTransposedWeights(true).
+				Done()
+		})
+		require.NoError(t, err)
+
+		// History-buffered prefill executor (commitIdx == nil).
+		prefillExec, err := model.NewExec(backend, store, func(scope *model.Scope, x, cs, rs *Node) (*Node, *Node, *Node) {
+			return linear.GatedDeltaProduct(scope.In("gdp"), x, numVHeads, headVDim, numHouseholder).
+				WithNumKeyHeads(numKHeads).
+				WithKeyHeadDim(headKDim).
+				WithOutputDim(embedDim).
+				WithShortConv(convK).
+				UseTransposedWeights(true).
+				WithState(cs, rs).
+				DoneWithState()
+		})
+		require.NoError(t, err)
+
+		// History-buffered speculative verify executor (commitIdx != nil).
+		verifyExec, err := model.NewExec(backend, store, func(scope *model.Scope, x, commitIdx, cs, rs *Node) (*Node, *Node, *Node) {
+			return linear.GatedDeltaProduct(scope.In("gdp"), x, numVHeads, headVDim, numHouseholder).
+				WithNumKeyHeads(numKHeads).
+				WithKeyHeadDim(headKDim).
+				WithOutputDim(embedDim).
+				WithShortConv(convK).
+				UseTransposedWeights(true).
+				WithState(cs, rs).
+				WithStateCommitIdx(commitIdx).
+				DoneWithState()
+		})
+		require.NoError(t, err)
+
+		convDim := numHouseholder*(numVHeads*headVDim) + (numHouseholder+1)*(numKHeads*headKDim)
+
+		for numCommitted := 1; numCommitted <= blockSize; numCommitted++ {
+			// True sequence up to promptLen + numCommitted + blockSize:
+			// [0..promptLen-1] + [promptLen..promptLen+numCommitted-1] + [nextBlock(4)]
+			// Round 1 feeds true tokens for [0..numCommitted-1] and GARBAGE for [numCommitted..blockSize-1].
+			// Round 2 commits numCommitted (commitIdx = numCommitted-1) and feeds the next block.
+			round1Data := make([]float32, blockSize*embedDim)
+			for s := range blockSize {
+				for d := range embedDim {
+					if s < numCommitted {
+						round1Data[s*embedDim+d] = trueSeq[(promptLen+s)*embedDim+d]
+					} else {
+						// Rejected draft tokens with large distinct values!
+						round1Data[s*embedDim+d] = float32(10.0 + float64(s) + 0.1*float64(d))
+					}
+				}
+			}
+			round2Start := promptLen + numCommitted
+			round2Data := trueSeq[round2Start*embedDim : (round2Start+blockSize)*embedDim]
+
+			// Ground truth: uncached full forward on trueSeq[0 : round2Start+blockSize].
+			gtLen := round2Start + blockSize
+			gtT := tensors.FromFlatDataAndDimensions(trueSeq[:gtLen*embedDim], 1, gtLen, embedDim)
+			gtOutT := fullExec.MustExec(gtT)[0]
+			gtOut := tensors.MustCopyFlatData[float32](gtOutT)
+			gtOutT.FinalizeAll()
+			gtT.FinalizeAll()
+
+			// Run prefill with zero history buffers.
+			cs := tensors.FromShape(shapes.Make(dtypes.Float32, batch, convK-1+blockSize-1, convDim))
+			rs := tensors.FromShape(shapes.Make(dtypes.Float32, blockSize, batch, numVHeads, headKDim, headVDim))
+			pT := tensors.FromFlatDataAndDimensions(trueSeq[:promptLen*embedDim], 1, promptLen, embedDim)
+			pOuts := prefillExec.MustExec(pT, cs, rs)
+			pT.FinalizeAll()
+			cs.FinalizeAll()
+			rs.FinalizeAll()
+			pOuts[0].FinalizeAll()
+			cs, rs = pOuts[1], pOuts[2]
+
+			// Round 1: commitIdx = 0 (post-prefill state at slot 0).
+			r1T := tensors.FromFlatDataAndDimensions(round1Data, 1, blockSize, embedDim)
+			c0 := tensors.FromScalar(int32(0))
+			r1Outs := verifyExec.MustExec(r1T, c0, cs, rs)
+			r1T.FinalizeAll()
+			c0.FinalizeAll()
+			cs.FinalizeAll()
+			rs.FinalizeAll()
+			r1Out := tensors.MustCopyFlatData[float32](r1Outs[0])
+			r1Outs[0].FinalizeAll()
+			cs, rs = r1Outs[1], r1Outs[2]
+
+			// Round 1's accepted prefix [0..numCommitted-1] must match ground truth!
+			assert.InDeltaSlice(t,
+				gtOut[promptLen*embedDim:(promptLen+numCommitted)*embedDim],
+				r1Out[:numCommitted*embedDim],
+				5e-4, "round1 mismatch for numCommitted=%d", numCommitted)
+
+			// Round 2: commitIdx = numCommitted - 1 (rolls back rejected draft tokens!).
+			r2T := tensors.FromFlatDataAndDimensions(round2Data, 1, blockSize, embedDim)
+			c1 := tensors.FromScalar(int32(numCommitted - 1))
+			r2Outs := verifyExec.MustExec(r2T, c1, cs, rs)
+			r2T.FinalizeAll()
+			c1.FinalizeAll()
+			cs.FinalizeAll()
+			rs.FinalizeAll()
+			r2Out := tensors.MustCopyFlatData[float32](r2Outs[0])
+			r2Outs[0].FinalizeAll()
+			r2Outs[1].FinalizeAll()
+			r2Outs[2].FinalizeAll()
+
+			// Round 2 outputs must match ground truth bit-for-bit (up to FP rounding),
+			// proving rejected garbage tokens had ZERO effect after rollback!
+			assert.InDeltaSlice(t,
+				gtOut[round2Start*embedDim:(round2Start+blockSize)*embedDim],
+				r2Out,
+				5e-4, "round2 post-rollback mismatch for numCommitted=%d", numCommitted)
+		}
+	})
+}
