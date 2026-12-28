@@ -150,6 +150,7 @@ func (gen *Generator) Finalize() {
 	finalizeExec(&gen.draftPromptAtPosDynamic)
 	finalizeExec(&gen.draftPromptAtPosStatic)
 	finalizeExec(&gen.draftVerifyExec)
+	finalizeExec(&gen.draftVerifyGreedyExec)
 	finalizeExec(&gen.naiveExec)
 	finalizeExec(&gen.beamExec)
 	finalizeExec(&gen.beamKVCacheExec)
@@ -1171,7 +1172,14 @@ func (gen *Generator) generateOptionsWithDraft(
 			}
 		}
 
-		verifyExec, vErr := gen.getDraftVerifyExec(backend, scope)
+		useGreedyVerify := hostOpts.Strategy == sample.StrategyGreedy
+		var verifyExec *model.Exec
+		var vErr error
+		if useGreedyVerify {
+			verifyExec, vErr = gen.getDraftVerifyGreedyExec(backend, scope)
+		} else {
+			verifyExec, vErr = gen.getDraftVerifyExec(backend, scope)
+		}
 		if vErr != nil {
 			return nil, vErr
 		}
@@ -1216,9 +1224,13 @@ func (gen *Generator) generateOptionsWithDraft(
 			if actualBlock < 2 || actualBlock > blockSize {
 				return nil, errors.Errorf("drafter returned block length %d, expected [2, %d]", actualBlock, blockSize)
 			}
-			verifyTokens := make([]int32, blockSize)
+			verifyLen := blockSize
+			if gen.cacheHiddenModelFn == nil && !acceptsUnslicedHidden {
+				verifyLen = verifyBlockBucket(actualBlock, blockSize)
+			}
+			verifyTokens := make([]int32, verifyLen)
 			copy(verifyTokens, candidateBlock)
-			blockTensor := tensors.FromFlatDataAndDimensions(verifyTokens, 1, blockSize)
+			blockTensor := tensors.FromFlatDataAndDimensions(verifyTokens, 1, verifyLen)
 			posTensor := tensors.FromValue(int32(anchorPos))
 			var commitTensor *tensors.Tensor
 			cacheInputOffset := 2
@@ -1241,7 +1253,7 @@ func (gen *Generator) generateOptionsWithDraft(
 				willWrap := false
 				if lt != attention.LinearLayer {
 					cacheSeqLen := kT.Shape().Dimensions[seqAxis]
-					willWrap = anchorPos+blockSize > cacheSeqLen
+					willWrap = anchorPos+verifyLen > cacheSeqLen
 				}
 				if willWrap {
 					if wrappedBackups == nil {
@@ -1287,32 +1299,43 @@ func (gen *Generator) generateOptionsWithDraft(
 				return nil, errors.WithMessagef(callErr, "target verification pass failed at position %d", anchorPos)
 			}
 
-			logitsTensor := verifyOutputs[0]
+			out0Tensor := verifyOutputs[0]
 			var verifyHidden *tensors.Tensor
 			verifyCacheOffset := 1
-			if gen.draftVerifyHasHidden {
+			verifyHasHidden := gen.draftVerifyHasHidden
+			if useGreedyVerify {
+				verifyHasHidden = gen.draftVerifyGreedyHasHidden
+			}
+			if verifyHasHidden {
 				verifyHidden = verifyOutputs[1]
 				verifyCacheOffset = 2
 			}
 			kvCacheTensors = gen.KVCache.DeserializeTensors(verifyOutputs[verifyCacheOffset:])
 
-			logits2D, lErr := extractBlockLogitsFloat32(logitsTensor, blockSize)
-			logitsTensor.FinalizeAll()
-			if lErr != nil {
-				if verifyHidden != nil {
-					verifyHidden.FinalizeAll()
-				}
-				finalizeKVCache(wrappedBackups)
-				return nil, lErr
-			}
-
-			activeLogits := logits2D[:actualBlock]
 			var verifyRes draft.VerifyResult
-			if hostOpts.Strategy == sample.StrategyGreedy {
-				verifyRes = draft.VerifyGreedy(candidateBlock, activeLogits)
+			if useGreedyVerify {
+				predIDs, pErr := tensors.CopyFlatData[int32](out0Tensor)
+				out0Tensor.FinalizeAll()
+				if pErr != nil {
+					if verifyHidden != nil {
+						verifyHidden.FinalizeAll()
+					}
+					finalizeKVCache(wrappedBackups)
+					return nil, pErr
+				}
+				verifyRes = draft.VerifyGreedyPreds(candidateBlock, predIDs[:actualBlock])
 			} else {
+				logits2D, lErr := extractBlockLogitsFloat32(out0Tensor, verifyLen)
+				out0Tensor.FinalizeAll()
+				if lErr != nil {
+					if verifyHidden != nil {
+						verifyHidden.FinalizeAll()
+					}
+					finalizeKVCache(wrappedBackups)
+					return nil, lErr
+				}
 				verifyRes = draft.VerifyStochastic(
-					candidateBlock, activeLogits, draftProbs,
+					candidateBlock, logits2D[:actualBlock], draftProbs,
 					hostOpts.Strategy, hostOpts.Temperature, hostOpts.TopK, hostOpts.TopP, hostOpts.RNG,
 				)
 			}
@@ -1330,8 +1353,8 @@ func (gen *Generator) generateOptionsWithDraft(
 				tokenDrafter.Commit(numCommitted)
 			}
 			if len(wrappedBackups) > 0 {
-				if numCommitted < blockSize {
-					if rErr := restoreWrappedKVSlots(kvCacheTensors, wrappedBackups, gen.KVCache.Layout, gen.KVCache.SinkPositions, anchorPos+numCommitted, anchorPos+blockSize); rErr != nil {
+				if numCommitted < verifyLen {
+					if rErr := restoreWrappedKVSlots(kvCacheTensors, wrappedBackups, gen.KVCache.Layout, gen.KVCache.SinkPositions, anchorPos+numCommitted, anchorPos+verifyLen); rErr != nil {
 						if verifyHidden != nil {
 							verifyHidden.FinalizeAll()
 						}

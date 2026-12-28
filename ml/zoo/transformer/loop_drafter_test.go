@@ -135,7 +135,15 @@ func TestDory2LoopDrafterGreedyParity(t *testing.T) {
 				Strategy:  &greedy,
 			})
 			require.NoError(t, err)
-			assert.Equal(t, wantTokens, dynRes.Tokens, "LoopDrafter dynamic confidence (thresh=%.2f) must match standard greedy K=4 decoding", thresh)
+			assert.Equal(t, wantTokens, dynRes.Tokens, "LoopDrafter dynamic confidence Generate() (thresh=%.2f) must match standard greedy K=4 decoding", thresh)
+
+			promptDynT := tensors.FromFlatDataAndDimensions(promptIDs, 1, len(promptIDs))
+			dynDecodeOut, err := genDyn.Decode(backend, store.RootScope(), promptDynT)
+			promptDynT.FinalizeAll()
+			require.NoError(t, err)
+			gotDynDecode := tensors.MustCopyFlatData[int32](dynDecodeOut)
+			dynDecodeOut.FinalizeAll()
+			assert.Equal(t, wantTokens, gotDynDecode, "LoopDrafter dynamic confidence Decode() (thresh=%.2f) must match standard greedy K=4 decoding", thresh)
 		}
 	})
 }

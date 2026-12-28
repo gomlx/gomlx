@@ -166,8 +166,10 @@ type Generator struct {
 	draftPromptAtPosStatic    *model.Exec // Cached static-shape prefill executor at runtime position >= 0 for speculative decoding
 	draftPromptHasHidden      bool        // Whether draftPromptExec outputs captured hidden states at index 1
 	draftPromptAtPosHasHidden bool        // Whether draftPromptAtPosExec outputs captured hidden states at index 1
-	draftVerifyExec           *model.Exec // Cached block verification executor for speculative decoding
+	draftVerifyExec           *model.Exec // Cached block verification executor (returns float32 logits)
 	draftVerifyHasHidden      bool        // Whether draftVerifyExec outputs captured hidden states at index 1
+	draftVerifyGreedyExec     *model.Exec // Cached greedy block verification executor (returns on-device ArgMax int32 preds)
+	draftVerifyGreedyHasHidden bool       // Whether draftVerifyGreedyExec outputs captured hidden states at index 1
 	naiveExec                 *model.Exec // Cached executor for non-cached full sequence generation
 	beamExec                  *model.Exec // Cached executor for non-cached beam search
 	beamKVCacheExec           *model.Exec // Cached executor for beam search with KV cache
@@ -256,6 +258,7 @@ func (gen *Generator) wasUsed() bool {
 		gen.draftPromptExec != nil || gen.draftPromptExecDynamic != nil ||
 		gen.draftPromptAtPosDynamic != nil || gen.draftPromptAtPosStatic != nil ||
 		gen.draftVerifyExec != nil ||
+		gen.draftVerifyGreedyExec != nil ||
 		gen.naiveExec != nil || gen.beamExec != nil || gen.beamKVCacheExec != nil ||
 		gen.updateCurrentSeqExec != nil || gen.growCurrentSeqExec != nil || gen.growCurrentSeqDynamicExec != nil
 }
