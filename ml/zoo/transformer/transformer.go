@@ -217,6 +217,11 @@ type Model struct {
 	LoopConditioningMaxLoops   int    // Normalization denominator for the loop budget embedding (e.g., 4).
 	LoopAdapterRank            int    // Low-rank adapter dimension inside loop-conditioned sublayers (0 disables adapter).
 	LoopInputMixing            bool   // Whether re-entry seam adds a conditioned mix of the input block output h_in.
+
+	// PrefillPrune configures automatic last-token pruning of trailing stateless layers
+	// (KV-shared layers, trailing MLPLayers, FinalNormalization) during prefill when
+	// CallOptions.OnlyLastTokenLogits is true. Zero value enables automatic detection.
+	PrefillPrune PrefillPruneConfig
 }
 
 // New creates a default transformer configuration.
@@ -991,43 +996,7 @@ func (m *Model) ForwardWithHiddenStates(
 	}
 
 	if options.OnlyLastTokenLogits && !prunedShared {
-		if options.SeqLen != nil {
-			// Extract the last valid token per sequence: index seqLen - 1.
-			seqLenI32 := ConvertDType(options.SeqLen, dtypes.Int32)
-			lastIdx := SubScalar(seqLenI32, 1)
-			if lastIdx.Rank() == 0 || embeddings.Shape().Dimensions[0] == 1 {
-				lastIdxScalar := lastIdx
-				if lastIdxScalar.Rank() == 1 {
-					lastIdxScalar = Squeeze(lastIdxScalar, 0)
-				}
-				if embeddings.Shape().Dimensions[0] == 1 {
-					flat := DynamicReshape(embeddings, DimensionSpecFor(embeddings, 1), StaticDim(embeddings.Shape().Dimensions[2]))
-					embeddings = ExpandAxes(Gather(flat, lastIdxScalar), 0, 1)
-				} else {
-					transposed := Transpose(embeddings, 0, 1)
-					embeddings = ExpandDims(Gather(transposed, lastIdxScalar), 1)
-				}
-			} else {
-				batchSpec := DimensionSpecFor(embeddings, 0)
-				batchIdx := DynamicIota(embeddings.Graph(), dtypes.Int32, 0, batchSpec)
-				indices := Concatenate([]*Node{ExpandDims(batchIdx, -1), ExpandDims(lastIdx, -1)}, -1)
-				embeddings = ExpandDims(Gather(embeddings, indices), 1)
-			}
-		} else if embeddings.Shape().Dimensions[1] == shapes.DynamicDim {
-			seqLen := DimensionSize(embeddings, 1)
-			lastIdx := SubScalar(seqLen, 1)
-			if embeddings.Shape().Dimensions[0] == 1 {
-				// Fast zero-transpose path for batch=1: [1, seqLen, D] -> [seqLen, D] -> Gather -> [1, 1, D].
-				flat := DynamicReshape(embeddings, DimensionSpecFor(embeddings, 1), StaticDim(embeddings.Shape().Dimensions[2]))
-				embeddings = ExpandAxes(Gather(flat, lastIdx), 0, 1)
-			} else {
-				// General batch path: [B, seqLen, D] -> [seqLen, B, D] -> Gather -> [B, 1, D].
-				transposed := Transpose(embeddings, 0, 1)
-				embeddings = ExpandDims(Gather(transposed, lastIdx), 1)
-			}
-		} else {
-			embeddings = Slice(embeddings, AxisRange(), AxisRange(-1), AxisRange())
-		}
+		embeddings, _ = extractLastToken(embeddings, options.SeqLen)
 	}
 	return m.LogitsFromEmbeddings(embeddings), capturedHidden, updatedCache
 }
@@ -1117,72 +1086,12 @@ func (m *Model) AllLayers(tokens *Node, options CallOptions) (lastLayer *Node, a
 	return lastLayer, allLayers, updatedCache
 }
 
-// canPruneSharedLayers reports whether non-output prompt tokens can be pruned right before the
-// first KV-shared layer (m.NumLayers - m.NumKVSharedLayers).
-//
-// KV-shared layers read K/V exclusively from earlier non-shared layers and never write to the KV
-// cache, so when only the final token's logits are requested (and no hidden states from the
-// shared layers are captured), all preceding tokens in the shared layers are dead computation.
-func (m *Model) canPruneSharedLayers(x *Node, options CallOptions, allowPruneShared bool) bool {
-	if !allowPruneShared || !options.OnlyLastTokenLogits {
-		return false
-	}
-	if m.NumKVSharedLayers <= 0 || m.NumKVSharedLayers >= m.NumLayers {
-		return false
-	}
-	// Single-token decode already has seqLen == 1; nothing to prune.
-	if x.Shape().Dimensions[1] == 1 {
-		return false
-	}
-	// External masks or padded SeqLen with a KV cache (where KVCache.Update writes all tokens.Dim(1)
-	// entries into the cache) fall back to post-loop slicing.
-	if options.AttentionMask != nil {
-		return false
-	}
-	if options.Cache != nil && options.SeqLen != nil {
-		return false
-	}
-	// Per-batch heterogeneous SeqLen requires distinct per-batch RoPE positions, which cannot be
-	// represented by a single scalar positionNode.
-	if options.SeqLen != nil && options.SeqLen.Rank() > 0 && x.Shape().Dimensions[0] != 1 {
-		return false
-	}
-	// Dynamic Gather requires static non-gathered axes (batch axis).
-	if x.Shape().Dimensions[0] == shapes.DynamicDim && (x.Shape().Dimensions[1] == shapes.DynamicDim || options.SeqLen != nil) {
-		return false
-	}
-	firstSharedLayer := m.NumLayers - m.NumKVSharedLayers
-	for _, layerIdx := range options.CaptureHiddenLayers {
-		if layerIdx >= firstSharedLayer {
-			return false
-		}
-	}
-	for i := firstSharedLayer; i < m.NumLayers; i++ {
-		if m.getLayerType(i) == LinearLayer {
-			return false
-		}
-	}
-	return true
-}
-
-// extractLastToken3D extracts the single sequence element at scalar int32 index lastIdx
-// from a 3D tensor x of shape [B, S, D], returning shape [B, 1, D].
-func extractLastToken3D(x, lastIdx *Node) *Node {
-	if x.Shape().Dimensions[0] == 1 {
-		// Fast zero-transpose path for batch=1: [1, S, D] -> [S, D] -> Gather -> [1, 1, D].
-		flat := DynamicReshape(x, DimensionSpecFor(x, 1), StaticDim(x.Shape().Dimensions[2]))
-		return ExpandAxes(Gather(flat, lastIdx), 0, 1)
-	}
-	// General batch path: [B, S, D] -> [S, B, D] -> Gather -> [B, 1, D].
-	transposed := Transpose(x, 0, 1)
-	return ExpandDims(Gather(transposed, lastIdx), 1)
-}
-
 // allLayersWithRawOutputs runs all transformer layers and FinalNormalization, returning
 // the final normalized hidden state alongside rawLayers where rawLayers[0] is the post-embed
 // input and rawLayers[i+1] is the pre-FinalNormalization output of layer i, plus whether
-// tokens were pruned to the last token before the KV-shared layers.
-func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions, allowPruneShared bool) (lastLayer *Node, rawLayers []*Node, updatedCache KVCacheNodes, prunedShared bool) {
+// tokens were pruned to the last token during prefill (before trailing stateless layers or
+// FinalNormalization).
+func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions, allowPrune bool) (lastLayer *Node, rawLayers []*Node, updatedCache KVCacheNodes, pruned bool) {
 	m.validate(options)
 
 	if tokens == nil {
@@ -1279,61 +1188,22 @@ func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions, allow
 		ropeTables: make(map[ropeCacheKey]*pos.RoPEWithCosSin),
 	}
 
-	pruneShared := m.canPruneSharedLayers(x, options, allowPruneShared)
-	firstSharedLayer := m.NumLayers - m.NumKVSharedLayers
+	pruneLayer, pruneOK := m.resolvePrefillPruneLayer(x, options, allowPrune)
 
 	if m.Architecture == ArchitectureDory2 {
-		x, allLayers = m.forwardDory2Layers(x, positionNode, updatedCache, passCache, options, allLayers)
+		doryPruneAt := -1
+		if pruneOK && pruneLayer < m.NumLayers {
+			doryPruneAt = pruneLayer
+		}
+		x, allLayers, pruned = m.forwardDory2Layers(x, positionNode, updatedCache, passCache, options, allLayers, doryPruneAt)
 	} else {
 		// Apply all layers.
 		for layerNum := range m.NumLayers {
-			if pruneShared && layerNum == firstSharedLayer {
-				var lastIdx *Node
-				if options.SeqLen != nil {
-					lastIdx = SubScalar(ConvertDType(options.SeqLen, dtypes.Int32), 1)
-					if lastIdx.Rank() == 1 {
-						lastIdx = Squeeze(lastIdx, 0)
-					}
-				} else if x.Shape().Dimensions[1] != shapes.DynamicDim {
-					lastIdx = Const(g, int32(x.Shape().Dimensions[1]-1))
-				} else {
-					lastIdx = SubScalar(ConvertDType(DimensionSize(x, 1), dtypes.Int32), 1)
-				}
-
-				if options.SeqLen == nil && x.Shape().Dimensions[1] != shapes.DynamicDim {
-					x = Slice(x, AxisRange(), AxisRange(-1), AxisRange())
-				} else {
-					x = extractLastToken3D(x, lastIdx)
-				}
-
-				if perLayerInputs != nil {
-					if perLayerInputsTransposed {
-						if options.SeqLen == nil && perLayerInputs.Shape().Dimensions[2] != shapes.DynamicDim {
-							perLayerInputs = Slice(perLayerInputs, AxisRange(), AxisRange(), AxisRange(-1), AxisRange())
-						} else {
-							perLayerInputs = GatherAxis(perLayerInputs, ExpandAxes(lastIdx, 0), 2)
-						}
-					} else {
-						if options.SeqLen == nil && perLayerInputs.Shape().Dimensions[1] != shapes.DynamicDim {
-							perLayerInputs = Slice(perLayerInputs, AxisRange(), AxisRange(-1), AxisRange(), AxisRange())
-						} else {
-							perLayerInputs = GatherAxis(perLayerInputs, ExpandAxes(lastIdx, 0), 1)
-						}
-					}
-				}
-
-				if kvcache.IsConstZeroInt(positionNode) {
-					positionNode = lastIdx
-				} else {
-					positionNode = Add(ConvertDType(positionNode, dtypes.Int32), lastIdx)
-				}
-
-				// Reset cached RoPE tables/masks since sequence length changed from S to 1.
-				passCache = &forwardPassCache{
-					ropeTables:    make(map[ropeCacheKey]*pos.RoPEWithCosSin),
-					prunedLastIdx: lastIdx,
-				}
-				prunedShared = true
+			if pruneOK && !pruned && layerNum == pruneLayer {
+				x, positionNode, perLayerInputs, passCache = prunePrefillState(
+					x, positionNode, perLayerInputs, perLayerInputsTransposed, options,
+				)
+				pruned = true
 			}
 
 			layerScope := m.Scope.In("layer_%d", layerNum)
@@ -1349,6 +1219,10 @@ func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions, allow
 			allLayers = append(allLayers, x)
 		}
 	}
+	if pruneOK && !pruned && pruneLayer == m.NumLayers {
+		x, _ = extractLastToken(x, options.SeqLen)
+		pruned = true
+	}
 	if m.FinalNormalization != layers.NormalizationNone {
 		finalOffset := m.RMSNormOffset
 		if m.FinalNormOffset != nil {
@@ -1356,7 +1230,7 @@ func (m *Model) allLayersWithRawOutputs(tokens *Node, options CallOptions, allow
 		}
 		x = m.normalizeWithParams(m.Scope.In("final_norm"), x, m.FinalNormalization, m.NormEpsilon, finalOffset)
 	}
-	return x, allLayers, updatedCache, prunedShared
+	return x, allLayers, updatedCache, pruned
 }
 
 // EmbedTokens returns the token embeddings for the given tokens using a lookup table.

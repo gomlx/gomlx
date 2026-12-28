@@ -188,7 +188,8 @@ func (m *Model) forwardDory2Layers(
 	passCache *forwardPassCache,
 	options CallOptions,
 	allLayers []*Node,
-) (*Node, []*Node) {
+	pruneAt int,
+) (*Node, []*Node, bool) {
 	nIn := m.NumInputLayers
 	nRec := m.NumRecurrentLayers
 	nOut := m.NumOutputLayers
@@ -200,33 +201,19 @@ func (m *Model) forwardDory2Layers(
 		exceptions.Panicf("ArchitectureDory2 requires positive even LoopConditioningHiddenSize, got %d", m.LoopConditioningHiddenSize)
 	}
 
-	g := x.Graph()
-	numLoops := m.dory2NumLoops()
-	maxLoops := m.LoopConditioningMaxLoops
-	if maxLoops <= 0 {
-		maxLoops = numLoops
-	}
-	budget := float64(min(numLoops, maxLoops)) / float64(maxLoops)
-
-	// Precompute conditioning vectors c[loop] of shape [1, condDim] for each loop 0..numLoops-1.
-	// Note: for the output block, progress = 1.0 == float64(numLoops)/float64(numLoops), matching conds[numLoops-1].
-	conds := make([]*Node, numLoops)
-	for loop := range numLoops {
-		progress := float64(loop+1) / float64(numLoops)
-		conds[loop] = m.computeDory2Condition(g, progress, budget)
-	}
-
 	// 1. Input block (unconditioned).
 	for i := range nIn {
 		x = m.forwardLayerDory2(i, -1, x, position, nil, cache, passCache, options)
 		allLayers = append(allLayers, x)
 	}
 
-	return m.forwardDory2FromInputH(x, position, cache, passCache, options, allLayers)
+	return m.forwardDory2FromInputH(x, position, cache, passCache, options, allLayers, pruneAt, m.NumLayers)
 }
 
 // forwardDory2FromInputH executes Dory2.0's recurrent block (numLoops iterations) and output
-// block starting from precomputed input-block hidden states inputH ([B, S, EmbedDim]).
+// block layers [nIn+nRec .. stopAtLayer-1] starting from precomputed input-block hidden states
+// inputH ([B, S, EmbedDim]). When pruneAt >= nIn+nRec, x is pruned to its final valid token
+// right before layer pruneAt (skipping non-final tokens in trailing stateless MLPLayers).
 // Used both by forwardDory2Layers and by LoopDrafter.PrefillFromInputH to skip recomputing
 // the unconditioned input layers (0..nIn-1) during draft prefill.
 func (m *Model) forwardDory2FromInputH(
@@ -236,7 +223,9 @@ func (m *Model) forwardDory2FromInputH(
 	passCache *forwardPassCache,
 	options CallOptions,
 	allLayers []*Node,
-) (*Node, []*Node) {
+	pruneAt int,
+	stopAtLayer int,
+) (*Node, []*Node, bool) {
 	nIn := m.NumInputLayers
 	nRec := m.NumRecurrentLayers
 	nOut := m.NumOutputLayers
@@ -311,19 +300,26 @@ func (m *Model) forwardDory2FromInputH(
 	// 3. Output block (conditioned on progress=1.0, budget).
 	x := state
 	cOut := conds[numLoops-1]
-	for i := nIn + nRec; i < m.NumLayers; i++ {
+	pruned := false
+	endLayer := min(stopAtLayer, m.NumLayers)
+	for i := nIn + nRec; i < endLayer; i++ {
+		if !pruned && pruneAt >= 0 && i == pruneAt {
+			x, position, _, passCache = prunePrefillState(x, position, nil, false, options)
+			pruned = true
+		}
 		x = m.forwardLayerDory2(i, -1, x, position, cOut, cache, passCache, options)
 		if allLayers != nil {
 			allLayers = append(allLayers, x)
 		}
 	}
 
-	return x, allLayers
+	return x, allLayers, pruned
 }
 
 // forwardDory2FromInputHWithCache runs Dory2.0's recurrent and output blocks from precomputed
 // input-block hidden states inputH, updating options.Cache for layers [nIn..NumLayers-1] while
-// leaving input-block cache entries (layers [0..nIn-1]) untouched.
+// leaving input-block cache entries (layers [0..nIn-1]) untouched. Trailing stateless layers
+// (e.g. final MLPLayer) are skipped completely since final hidden states are discarded.
 func (m *Model) forwardDory2FromInputHWithCache(inputH *Node, options CallOptions) KVCacheNodes {
 	var updatedCache KVCacheNodes
 	if options.Cache != nil {
@@ -336,7 +332,11 @@ func (m *Model) forwardDory2FromInputHWithCache(inputH *Node, options CallOption
 	if posNode == nil {
 		posNode = Const(inputH.Graph(), int32(0))
 	}
-	m.forwardDory2FromInputH(inputH, posNode, updatedCache, &forwardPassCache{}, options, nil)
+	stopAt := m.NumLayers
+	if pruneLayer := m.PrefillPruneLayer(); pruneLayer >= m.NumInputLayers+m.NumRecurrentLayers {
+		stopAt = pruneLayer
+	}
+	m.forwardDory2FromInputH(inputH, posNode, updatedCache, &forwardPassCache{}, options, nil, -1, stopAt)
 	return updatedCache
 }
 
