@@ -352,12 +352,14 @@ func (d *LoopDrafter) buildProposeGraph(scope *model.Scope, inputs []*Node, with
 // via DynamicUpdateSlice (enabling zero-copy in-place buffer reuse on donated caches).
 // When writeFullConv is true (step 0, writeSlot == 0), the full [B, padLen, convDim] state is
 // written at axis-1 offset 0; otherwise only the newest frame [B, 1, convDim] is written at
-// offset (padLen - 1 + writeSlot).
+// offset convWriteIdx (precomputed as writeSlot + padLen - 1 before Forward so backends can fuse
+// the write directly into each layer's Conv1D step).
 func (d *LoopDrafter) updateHistoryCacheSlot(
 	g *Graph,
 	historyCache kvcache.KVCacheNodes,
 	stepCache kvcache.KVCacheNodes,
 	writeSlot *Node,
+	convWriteIdx *Node,
 	writeFullConv bool,
 ) kvcache.KVCacheNodes {
 	histSlots := 1
@@ -369,8 +371,7 @@ func (d *LoopDrafter) updateHistoryCacheSlot(
 	}
 	zero := Const(g, int32(0))
 	padLen := d.kvCache.LinearState.ConvKernelSize - 1
-	var convWriteIdx *Node
-	if padLen > 0 && !writeFullConv {
+	if padLen > 0 && !writeFullConv && convWriteIdx == nil {
 		convWriteIdx = AddScalar(ConvertDType(writeSlot, dtypes.Int32), int32(padLen-1))
 	}
 	out := make(kvcache.KVCacheNodes, len(stepCache))
@@ -421,6 +422,7 @@ func (d *LoopDrafter) buildDynamicStepGraph(scope *model.Scope, inputs []*Node, 
 	posNode := inputs[1]  // scalar Int32
 	readSlot := inputs[2] // scalar Int32
 	var writeSlot *Node
+	var convWriteIdx *Node
 	var cacheInputs []*Node
 	g := tokens.Graph()
 	if isStep0 {
@@ -429,6 +431,9 @@ func (d *LoopDrafter) buildDynamicStepGraph(scope *model.Scope, inputs []*Node, 
 	} else {
 		writeSlot = inputs[3]
 		cacheInputs = inputs[4:]
+		if d.kvCache.LinearState != nil && d.kvCache.LinearState.HistorySlots > 1 && d.kvCache.LinearState.ConvKernelSize > 1 {
+			convWriteIdx = AddScalar(ConvertDType(writeSlot, dtypes.Int32), int32(d.kvCache.LinearState.ConvKernelSize-2))
+		}
 	}
 	historyCache := d.kvCache.DeserializeNodes(cacheInputs)
 	curCache := d.extractStepCache(g, historyCache, readSlot)
@@ -443,7 +448,7 @@ func (d *LoopDrafter) buildDynamicStepGraph(scope *model.Scope, inputs []*Node, 
 	// Pack (pred, float32bits(conf)) into a single [2]Int32 output so host-side dynamic
 	// drafting needs only one 8-byte D2H sync per step instead of two.
 	predConf := Stack([]*Node{pred, Bitcast(conf, dtypes.Int32)}, 0)
-	packedCache := d.updateHistoryCacheSlot(g, historyCache, updatedCache, writeSlot, isStep0)
+	packedCache := d.updateHistoryCacheSlot(g, historyCache, updatedCache, writeSlot, convWriteIdx, isStep0)
 	ser, err := d.kvCache.SerializeNodes(packedCache)
 	if err != nil {
 		panic(err)
