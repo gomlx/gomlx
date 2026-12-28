@@ -55,6 +55,17 @@ func (m *Model) dory2CacheScope(layerNum, loop int) *model.Scope {
 	return m.Scope.At("layer_%d", layerNum).At("%s", sub)
 }
 
+func (m *Model) dory2InputCacheScopes() []string {
+	nIn := m.NumInputLayers
+	scopes := make([]string, 0, nIn)
+	for i := range nIn {
+		if sc := m.dory2CacheScope(i, -1); sc != nil {
+			scopes = append(scopes, sc.Scope())
+		}
+	}
+	return scopes
+}
+
 func (m *Model) populateDory2OrderedScopes() {
 	nIn := m.NumInputLayers
 	nRec := m.NumRecurrentLayers
@@ -211,9 +222,50 @@ func (m *Model) forwardDory2Layers(
 		allLayers = append(allLayers, x)
 	}
 
+	return m.forwardDory2FromInputH(x, position, cache, passCache, options, allLayers)
+}
+
+// forwardDory2FromInputH executes Dory2.0's recurrent block (numLoops iterations) and output
+// block starting from precomputed input-block hidden states inputH ([B, S, EmbedDim]).
+// Used both by forwardDory2Layers and by LoopDrafter.PrefillFromInputH to skip recomputing
+// the unconditioned input layers (0..nIn-1) during draft prefill.
+func (m *Model) forwardDory2FromInputH(
+	inputH *Node,
+	position *Node,
+	cache KVCacheNodes,
+	passCache *forwardPassCache,
+	options CallOptions,
+	allLayers []*Node,
+) (*Node, []*Node) {
+	nIn := m.NumInputLayers
+	nRec := m.NumRecurrentLayers
+	nOut := m.NumOutputLayers
+	if nIn < 0 || nRec <= 0 || nOut < 0 || nIn+nRec+nOut != m.NumLayers {
+		exceptions.Panicf("ArchitectureDory2 requires n_input_layers (%d) + n_recurrent_layers (%d) + n_output_layers (%d) == NumLayers (%d) with n_recurrent_layers > 0",
+			nIn, nRec, nOut, m.NumLayers)
+	}
+	if m.LoopConditioningHiddenSize <= 0 || m.LoopConditioningHiddenSize%2 != 0 {
+		exceptions.Panicf("ArchitectureDory2 requires positive even LoopConditioningHiddenSize, got %d", m.LoopConditioningHiddenSize)
+	}
+
+	g := inputH.Graph()
+	numLoops := m.dory2NumLoops()
+	maxLoops := m.LoopConditioningMaxLoops
+	if maxLoops <= 0 {
+		maxLoops = numLoops
+	}
+	budget := float64(min(numLoops, maxLoops)) / float64(maxLoops)
+
+	// Precompute conditioning vectors c[loop] of shape [1, condDim] for each loop 0..numLoops-1.
+	// Note: for the output block, progress = 1.0 == float64(numLoops)/float64(numLoops), matching conds[numLoops-1].
+	conds := make([]*Node, numLoops)
+	for loop := range numLoops {
+		progress := float64(loop+1) / float64(numLoops)
+		conds[loop] = m.computeDory2Condition(g, progress, budget)
+	}
+
 	// 2. Recurrent block (looped numLoops times).
-	inputH := x
-	state := x
+	state := inputH
 	seamScope := m.Scope.At("loop_seam")
 	suScope := m.Scope.At("state_update")
 	alphaVar := reuseOrCreateDory2FloatVar(suScope, "base_alpha_raw", m.DType, initializer.Zero, m.EmbedDim)
@@ -237,7 +289,9 @@ func (m *Model) forwardDory2Layers(
 
 		for i := nIn; i < nIn+nRec; i++ {
 			cur = m.forwardLayerDory2(i, loop, cur, position, c, cache, passCache, options)
-			allLayers = append(allLayers, cur)
+			if allLayers != nil {
+				allLayers = append(allLayers, cur)
+			}
 		}
 
 		// State update: state + sigmoid(proj(loopInput)) * softplus(base_alpha_raw) * (cur - state)
@@ -255,14 +309,35 @@ func (m *Model) forwardDory2Layers(
 	}
 
 	// 3. Output block (conditioned on progress=1.0, budget).
-	x = state
+	x := state
 	cOut := conds[numLoops-1]
 	for i := nIn + nRec; i < m.NumLayers; i++ {
 		x = m.forwardLayerDory2(i, -1, x, position, cOut, cache, passCache, options)
-		allLayers = append(allLayers, x)
+		if allLayers != nil {
+			allLayers = append(allLayers, x)
+		}
 	}
 
 	return x, allLayers
+}
+
+// forwardDory2FromInputHWithCache runs Dory2.0's recurrent and output blocks from precomputed
+// input-block hidden states inputH, updating options.Cache for layers [nIn..NumLayers-1] while
+// leaving input-block cache entries (layers [0..nIn-1]) untouched.
+func (m *Model) forwardDory2FromInputHWithCache(inputH *Node, options CallOptions) KVCacheNodes {
+	var updatedCache KVCacheNodes
+	if options.Cache != nil {
+		updatedCache = make(KVCacheNodes, len(options.Cache))
+		for k, v := range options.Cache {
+			updatedCache[k] = v
+		}
+	}
+	posNode := options.PositionIds
+	if posNode == nil {
+		posNode = Const(inputH.Graph(), int32(0))
+	}
+	m.forwardDory2FromInputH(inputH, posNode, updatedCache, &forwardPassCache{}, options, nil)
+	return updatedCache
 }
 
 // forwardLayerDory2 executes a single Dory2.0 residual sublayer (linear_attention GDP,

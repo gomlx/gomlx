@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gomlx/compute"
+	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/core/tensors"
 	"github.com/gomlx/gomlx/ml/model"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/generate"
@@ -145,5 +146,73 @@ func TestDory2LoopDrafterGreedyParity(t *testing.T) {
 			dynDecodeOut.FinalizeAll()
 			assert.Equal(t, wantTokens, gotDynDecode, "LoopDrafter dynamic confidence Decode() (thresh=%.2f) must match standard greedy K=4 decoding", thresh)
 		}
+
+		// 6. Verify PrefillFromInputH (sharing the unconditioned input block 0..nIn-1 from Target Prefill)
+		// produces identical Propose() candidate blocks to full Prefill().
+		targetShared := buildTestDory2Model(store.RootScope(), 4, RecurrentKVCachePerLoop)
+		targetShared.KVCache.WithSinkPositions(0)
+		targetShared.PopulateKVCacheConfigs()
+		targetShared.KVCache.LinearState.HistorySlots = 4
+
+		drafterFull := NewLoopDrafter(targetShared, 1, 4)
+		defer drafterFull.Finalize()
+		drafterShared := NewLoopDrafter(targetShared, 1, 4)
+		defer drafterShared.Finalize()
+		captureLayer := drafterShared.InputCaptureLayer()
+		require.GreaterOrEqual(t, captureLayer, 0)
+
+		// Run target prefill capturing inputH at captureLayer.
+		initKV := targetShared.KVCache.InitializeTensors(1, targetShared.NumKVHeads, targetShared.HeadDim, targetShared.DType, 64)
+		initKVSer, err := targetShared.KVCache.SerializeTensors(initKV)
+		require.NoError(t, err)
+		prefillTargetExec, err := model.NewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+			tokens := inputs[0]
+			cache := targetShared.KVCache.DeserializeNodes(inputs[1:])
+			targetShared.Scope = scope.ResetVisited()
+			_, inputH, updCache := targetShared.ForwardWithHiddenStates(tokens, CallOptions{
+				PositionIds:         Const(tokens.Graph(), int32(0)),
+				Cache:               cache,
+				OnlyLastTokenLogits: true,
+				CaptureHiddenLayers: []int{captureLayer},
+			})
+			ser, sErr := targetShared.KVCache.SerializeNodes(updCache)
+			require.NoError(t, sErr)
+			return append([]*Node{inputH}, ser...)
+		})
+		require.NoError(t, err)
+		defer func() {
+			prefillTargetExec.SetStore(nil)
+			prefillTargetExec.Finalize()
+		}()
+		pT := tensors.FromFlatDataAndDimensions(promptIDs, 1, len(promptIDs))
+		pIn := make([]any, 1+len(initKVSer))
+		pIn[0] = pT
+		for i, ct := range initKVSer {
+			pIn[1+i] = ct
+		}
+		pOuts, err := prefillTargetExec.Call(pIn...)
+		pT.FinalizeAll()
+		for _, ct := range initKVSer {
+			ct.FinalizeAll()
+		}
+		require.NoError(t, err)
+		inputH := pOuts[0]
+		targetPostKV := targetShared.KVCache.DeserializeTensors(pOuts[1:])
+		defer func() {
+			inputH.FinalizeAll()
+			for _, ct := range targetPostKV {
+				ct.FinalizeAll()
+			}
+		}()
+
+		require.NoError(t, drafterFull.Prefill(backend, promptIDs))
+		require.NoError(t, drafterShared.CompilePrefillFromInputH(backend, len(promptIDs), targetPostKV, 64))
+		require.NoError(t, drafterShared.PrefillFromInputH(backend, inputH, targetPostKV))
+
+		candFull, _, err := drafterFull.Propose(backend, wantTokens[len(promptIDs)], len(promptIDs), nil)
+		require.NoError(t, err)
+		candShared, _, err := drafterShared.Propose(backend, wantTokens[len(promptIDs)], len(promptIDs), nil)
+		require.NoError(t, err)
+		assert.Equal(t, candFull, candShared, "PrefillFromInputH must produce identical candidate block to full Prefill")
 	})
 }

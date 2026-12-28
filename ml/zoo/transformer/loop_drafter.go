@@ -41,10 +41,11 @@ type LoopDrafter struct {
 	initSeqLen          int
 
 	// Compiled executors (created lazily on first use for a backend).
-	backend            compute.Backend
-	prefillExec        *model.Exec
-	prefillDynamic     bool
-	proposeExec        *model.Exec
+	backend               compute.Backend
+	prefillExec           *model.Exec
+	prefillDynamic        bool
+	prefillFromInputHExec *model.Exec
+	proposeExec           *model.Exec
 	proposeCatchupExec *model.Exec
 	step0Exec          *model.Exec
 	step0CatchupExec   *model.Exec
@@ -168,6 +169,17 @@ func (d *LoopDrafter) DraftLoops() int {
 	return d.draftLoops
 }
 
+// InputCaptureLayer returns the 0-based layer index of the last unconditioned input layer
+// (NumInputLayers - 1) whose output hidden states can be captured during target prefill and
+// passed to [LoopDrafter.PrefillFromInputH] to skip recomputing the input block (returns -1
+// if NumInputLayers <= 0).
+func (d *LoopDrafter) InputCaptureLayer() int {
+	if d.draftModel == nil || d.draftModel.NumInputLayers <= 0 {
+		return -1
+	}
+	return d.draftModel.NumInputLayers - 1
+}
+
 // Reset clears sequence-specific KV and linear state caches while keeping compiled executors.
 func (d *LoopDrafter) Reset() {
 	d.finalizeCaches()
@@ -189,6 +201,7 @@ func (d *LoopDrafter) Finalize() {
 		}
 	}
 	finalizeExec(&d.prefillExec)
+	finalizeExec(&d.prefillFromInputHExec)
 	finalizeExec(&d.proposeExec)
 	finalizeExec(&d.proposeCatchupExec)
 	finalizeExec(&d.step0Exec)
@@ -617,6 +630,245 @@ func (d *LoopDrafter) Prefill(backend compute.Backend, promptTokens []int32) err
 	d.cache = d.kvCache.DeserializeTensors(outputs)
 	d.prevCommitIdx = 0
 	return nil
+}
+
+func (d *LoopDrafter) ensurePrefillFromInputHExec(backend compute.Backend) error {
+	if err := d.ensureExecs(backend); err != nil {
+		return err
+	}
+	if d.prefillFromInputHExec != nil {
+		return nil
+	}
+	store := d.draftModel.Scope.Store()
+	inputScopes := d.draftModel.dory2InputCacheScopes()
+	nInputPairs := 2 * len(inputScopes)
+	useDynamic := backend.Capabilities().HasDynamicShapes()
+
+	exec, err := model.NewExec(backend, store, func(scope *model.Scope, inputs []*Node) []*Node {
+		inputH := inputs[0] // [1, seqLen, embedDim]
+		targetInputNodes := inputs[1 : 1+nInputPairs]
+		draftCacheNodes := inputs[1+nInputPairs:]
+		draftCache := d.kvCache.DeserializeNodes(draftCacheNodes)
+		g := inputH.Graph()
+		zero := Const(g, int32(0))
+		pos0 := zero
+
+		seqAxis := 2
+		if d.kvCache.Layout == attention.LayoutBSHD {
+			seqAxis = 1
+		}
+		padLen := 0
+		if d.kvCache.LinearState != nil && d.kvCache.LinearState.ConvKernelSize > 1 {
+			padLen = d.kvCache.LinearState.ConvKernelSize - 1
+		}
+
+		// Seed input-block caches (layers 0..nIn-1) on-device from target's post-prefill caches
+		// into donated draftCache buffers (zero host copies, no aliasing with target caches).
+		for i, scopePath := range inputScopes {
+			tA := targetInputNodes[2*i]
+			tB := targetInputNodes[2*i+1]
+			if d.kvCache.GetLayerType(scopePath) == attention.LinearLayer {
+				convKey := scopePath + kvcache.ConvStateSuffix
+				recKey := scopePath + kvcache.RecurrentStateSuffix
+				dConv := draftCache[convKey]
+				dRec := draftCache[recKey]
+				if padLen > 0 {
+					srcConv := tA
+					if srcConv.Shape().Dimensions[1] > padLen {
+						srcConv = Slice(srcConv, AxisRange(), AxisRange(0, padLen), AxisRange())
+					}
+					draftCache[convKey] = DynamicUpdateSlice(dConv, srcConv, []*Node{zero, zero, zero})
+				} else {
+					draftCache[convKey] = DynamicUpdateSlice(dConv, tA, []*Node{zero, zero, zero})
+				}
+				if tB.Rank() == 5 && dRec.Rank() == 5 {
+					slot0 := Slice(tB, AxisRange(0, 1), AxisRange(), AxisRange(), AxisRange(), AxisRange())
+					draftCache[recKey] = DynamicUpdateSlice(dRec, slot0, []*Node{zero, zero, zero, zero, zero})
+				} else if tB.Rank() == 5 && dRec.Rank() == 4 {
+					slot0 := Squeeze(Slice(tB, AxisRange(0, 1), AxisRange(), AxisRange(), AxisRange(), AxisRange()), 0)
+					draftCache[recKey] = DynamicUpdateSlice(dRec, slot0, []*Node{zero, zero, zero, zero})
+				} else {
+					draftCache[recKey] = DynamicUpdateSlice(dRec, tB, []*Node{zero, zero, zero, zero})
+				}
+				continue
+			}
+			kKey := scopePath + kvcache.KeySuffix
+			vKey := scopePath + kvcache.ValueSuffix
+			dK := draftCache[kKey]
+			dV := draftCache[vKey]
+			tSeq := tA.Shape().Dimensions[seqAxis]
+			dSeq := dK.Shape().Dimensions[seqAxis]
+			copyLen := min(tSeq, dSeq)
+			srcK, srcV := tA, tB
+			if copyLen < tSeq {
+				if seqAxis == 1 {
+					srcK = Slice(tA, AxisRange(), AxisRange(0, copyLen), AxisRange(), AxisRange())
+					srcV = Slice(tB, AxisRange(), AxisRange(0, copyLen), AxisRange(), AxisRange())
+				} else {
+					srcK = Slice(tA, AxisRange(), AxisRange(), AxisRange(0, copyLen), AxisRange())
+					srcV = Slice(tB, AxisRange(), AxisRange(), AxisRange(0, copyLen), AxisRange())
+				}
+			}
+			draftCache[kKey] = DynamicUpdateSlice(dK, srcK, []*Node{zero, zero, zero, zero})
+			draftCache[vKey] = DynamicUpdateSlice(dV, srcV, []*Node{zero, zero, zero, zero})
+		}
+
+		// Execute ONLY the recurrent block (draftLoops) + output block from inputH!
+		d.draftModel.Scope = scope.ResetVisited()
+		updatedCache := d.draftModel.forwardDory2FromInputHWithCache(inputH, CallOptions{
+			PositionIds: pos0,
+			Cache:       draftCache,
+		})
+		ser, sErr := d.kvCache.SerializeNodes(updatedCache)
+		if sErr != nil {
+			panic(sErr)
+		}
+		return ser
+	})
+	if err != nil {
+		return errors.WithMessagef(err, "LoopDrafter: failed to create prefill-from-inputH exec")
+	}
+	if d.donateStore {
+		exec.DonateStore()
+	}
+	if useDynamic {
+		exec.WithDynamicAxes([]string{"", "seq_len", ""})
+	}
+	d.prefillFromInputHExec = exec
+	return nil
+}
+
+func (d *LoopDrafter) serializeTargetInputCaches(targetCache kvcache.KVCacheTensors) ([]*tensors.Tensor, error) {
+	inputScopes := d.draftModel.dory2InputCacheScopes()
+	res := make([]*tensors.Tensor, 0, 2*len(inputScopes))
+	for _, scopePath := range inputScopes {
+		if d.kvCache.GetLayerType(scopePath) == attention.LinearLayer {
+			cT := targetCache[scopePath+kvcache.ConvStateSuffix]
+			rT := targetCache[scopePath+kvcache.RecurrentStateSuffix]
+			if cT == nil || rT == nil {
+				return nil, errors.Errorf("LoopDrafter.PrefillFromInputH: missing target linear cache for %q", scopePath)
+			}
+			res = append(res, cT, rT)
+		} else {
+			kT := targetCache[scopePath+kvcache.KeySuffix]
+			vT := targetCache[scopePath+kvcache.ValueSuffix]
+			if kT == nil || vT == nil {
+				return nil, errors.Errorf("LoopDrafter.PrefillFromInputH: missing target KV cache for %q", scopePath)
+			}
+			res = append(res, kT, vT)
+		}
+	}
+	return res, nil
+}
+
+// PrefillFromInputH initializes the drafter's caches by reusing the unconditioned input block
+// (layers 0..NumInputLayers-1) already computed during target prefill: inputH holds the captured
+// output of layer InputCaptureLayer() ([1, promptLen, EmbedDim]) and targetCache holds target's
+// post-prefill caches (read-only, never mutated or donated). Only the recurrent and output blocks
+// are executed, cutting draft prefill work by NumInputLayers / NumLayers (~27% on Dory2.0-4B).
+func (d *LoopDrafter) PrefillFromInputH(
+	backend compute.Backend,
+	inputH *tensors.Tensor,
+	targetCache kvcache.KVCacheTensors,
+) error {
+	if inputH == nil || inputH.Shape().Rank() != 3 || inputH.Shape().Dimensions[0] != 1 || inputH.Shape().Dimensions[1] <= 0 {
+		return errors.Errorf("LoopDrafter.PrefillFromInputH: expected inputH [1, promptLen, embedDim], got %v", inputH)
+	}
+	promptLen := inputH.Shape().Dimensions[1]
+	d.Reset()
+	if err := d.ensurePrefillFromInputHExec(backend); err != nil {
+		return err
+	}
+	targetInputSer, err := d.serializeTargetInputCaches(targetCache)
+	if err != nil {
+		return err
+	}
+
+	initSeqLen := max(promptLen+d.blockSize, 256)
+	if d.initSeqLen >= initSeqLen {
+		initSeqLen = d.initSeqLen
+	} else {
+		initSeqLen = support.TwoBitBucketLen(initSeqLen)
+	}
+	kvHeads := d.draftModel.NumKVHeads
+	if kvHeads == 0 {
+		kvHeads = d.draftModel.NumHeads
+	}
+	d.cache = d.kvCache.InitializeTensors(1, kvHeads, d.draftModel.HeadDim, d.draftModel.DType, initSeqLen)
+	kvSer, err := d.kvCache.SerializeTensors(d.cache)
+	if err != nil {
+		d.Reset()
+		return err
+	}
+
+	inputs := make([]any, 1+len(targetInputSer)+len(kvSer))
+	inputs[0] = inputH
+	for i, tt := range targetInputSer {
+		inputs[1+i] = tt // non-donated: owned by targetCache
+	}
+	offset := 1 + len(targetInputSer)
+	for i, ct := range kvSer {
+		donated, dErr := DonateTensorBuffer(ct, backend, 0)
+		if dErr != nil {
+			d.Reset()
+			return dErr
+		}
+		inputs[offset+i] = donated
+	}
+	d.cache = nil
+
+	outputs, err := d.prefillFromInputHExec.Call(inputs...)
+	if err != nil {
+		return errors.WithMessagef(err, "LoopDrafter.PrefillFromInputH failed")
+	}
+	d.cache = d.kvCache.DeserializeTensors(outputs)
+	d.prevCommitIdx = 0
+	return nil
+}
+
+// CompilePrefillFromInputH pre-compiles the shared-input-block prefill executor using the exact
+// targetCache tensor shapes so callers can separate JIT compile time from TTFT.
+func (d *LoopDrafter) CompilePrefillFromInputH(
+	backend compute.Backend,
+	promptLen int,
+	targetCache kvcache.KVCacheTensors,
+	draftKVSeqLen int,
+) error {
+	if err := d.ensurePrefillFromInputHExec(backend); err != nil {
+		return err
+	}
+	if promptLen < 1 {
+		promptLen = 1
+	}
+	targetInputSer, err := d.serializeTargetInputCaches(targetCache)
+	if err != nil {
+		return err
+	}
+	kvHeads := d.draftModel.NumKVHeads
+	if kvHeads == 0 {
+		kvHeads = d.draftModel.NumHeads
+	}
+	dummy := d.kvCache.InitializeTensors(1, kvHeads, d.draftModel.HeadDim, d.draftModel.DType, draftKVSeqLen)
+	defer func() {
+		for _, ct := range dummy {
+			ct.FinalizeAll()
+		}
+	}()
+	ser, err := d.kvCache.SerializeTensors(dummy)
+	if err != nil {
+		return err
+	}
+	inShapes := make([]shapes.Shape, 1+len(targetInputSer)+len(ser))
+	inShapes[0] = shapes.Make(d.draftModel.DType, 1, promptLen, d.draftModel.EmbedDim)
+	for i, tt := range targetInputSer {
+		inShapes[1+i] = tt.Shape()
+	}
+	offset := 1 + len(targetInputSer)
+	for i, ct := range ser {
+		inShapes[offset+i] = ct.Shape()
+	}
+	_, err = d.prefillFromInputHExec.Compile(inShapes...)
+	return err
 }
 
 // Propose autoregressively drafts BlockSize()-1 continuation tokens from anchorToken at position
