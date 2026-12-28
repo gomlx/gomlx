@@ -12,6 +12,8 @@ const (
 	GlobalLayer LayerType = iota
 	// LocalLayer uses sliding window attention.
 	LocalLayer
-	// LinearLayer uses recurrent linear attention (e.g., Gated DeltaNet in Qwen3.5).
+	// LinearLayer uses recurrent linear attention (e.g., Gated DeltaNet in Qwen3.5, Gated Delta Product in Dory2.0).
 	LinearLayer
+	// MLPLayer is a pure feed-forward sublayer without attention or recurrent state (e.g., Dory2.0).
+	MLPLayer
 )

@@ -234,6 +234,21 @@ func TestActivationGradients(t *testing.T) {
 				[]float32{0.5},
 			}, xslices.Epsilon)
 
+		// Test Relu2 (squared ReLU) forward and gradient
+		assert.Equal(t, activation.TypeRelu2, activation.FromName("relu2"))
+		assert.Equal(t, activation.TypeRelu2, activation.FromName("squared_relu"))
+		graphtest.RunTestGraphFnWithBackend(t, "Relu2Gradient", backend,
+			func(g *Graph) (inputs, outputs []*Node) {
+				x := Const(g, []float32{-2.0, 0.0, 3.0})
+				y := activation.Apply(activation.TypeRelu2, x)
+				loss := ReduceAllSum(y)
+				grad := autodiff.Gradient(loss, x)[0]
+				return []*Node{x}, []*Node{y, grad}
+			}, []any{
+				[]float32{0.0, 0.0, 9.0},
+				[]float32{0.0, 0.0, 6.0},
+			}, xslices.Epsilon)
+
 		// Test Softplus gradient (default beta=1.0 and custom beta=2.5)
 		sigmoidF32 := func(z float64) float32 { return float32(1.0 / (1.0 + math.Exp(-z))) }
 		graphtest.RunTestGraphFnWithBackend(t, "SoftplusGradient", backend,

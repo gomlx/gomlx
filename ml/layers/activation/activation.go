@@ -55,6 +55,9 @@ const (
 	TypeSwiGLU
 
 	TypeSoftplus
+
+	// TypeRelu2 is squared ReLU: max(0, x)^2.
+	TypeRelu2
 )
 
 // ToBackend converts an activations.Type to the corresponding compute.ActivationConfig.
@@ -87,6 +90,8 @@ func (t Type) ToBackend() compute.ActivationConfig {
 		return compute.ActivationConfig{Type: compute.ActivationSwiGLU}
 	case TypeSoftplus:
 		return compute.ActivationConfig{Type: compute.ActivationSoftplus}
+	case TypeRelu2:
+		return compute.ActivationConfig{Type: compute.ActivationRelu2}
 	default:
 		return compute.ActivationConfig{Type: compute.ActivationNone}
 	}
@@ -174,6 +179,8 @@ func Apply(activation Type, x *graph.Node) *graph.Node {
 		return SwiGLU(x)
 	case TypeSoftplus:
 		return Softplus(x)
+	case TypeRelu2:
+		return Relu2(x)
 	default:
 		Panicf("Apply got invalid activation value %q: options are %v", activation, TypeValues())
 	}
@@ -195,6 +202,7 @@ var (
 	// Aliases are alternative names to activations.
 	Aliases = map[string]Type{
 		"gelu_pytorch_tanh": TypeGeluApprox,
+		"squared_relu":      TypeRelu2,
 	}
 )
 
@@ -220,6 +228,13 @@ func FromName(activationName string) Type {
 func Relu(x *graph.Node) *graph.Node {
 	return applyActivation(x, TypeRelu, func() *graph.Node {
 		return graph.Max(x, graph.ZerosLike(x))
+	})
+}
+
+// Relu2 (squared ReLU) activation function. It returns Max(x, 0)^2.
+func Relu2(x *graph.Node) *graph.Node {
+	return applyActivation(x, TypeRelu2, func() *graph.Node {
+		return graph.Square(Relu(x))
 	})
 }
 

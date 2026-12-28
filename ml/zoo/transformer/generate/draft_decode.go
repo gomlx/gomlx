@@ -89,6 +89,8 @@ func (gen *Generator) getDraftPromptExec(backend compute.Backend, scope *model.S
 		var updatedCache kvcache.KVCacheNodes
 		if gen.cacheHiddenModelFn != nil {
 			logits, hiddenStates, updatedCache = gen.cacheHiddenModelFn(scope, tokens, positionNode, cache, true)
+		} else if gen.cacheLinearVerifyModelFn != nil {
+			logits, updatedCache = gen.cacheLinearVerifyModelFn(scope, tokens, positionNode, cache, nil, true)
 		} else {
 			logits, updatedCache = gen.cacheModelFn(scope, tokens, positionNode, cache)
 		}
@@ -139,21 +141,48 @@ func (gen *Generator) getDraftPromptExec(backend compute.Backend, scope *model.S
 	return gen.draftPromptExec, nil
 }
 
+// verifyBlockBucket rounds a variable-length speculative candidate block up to an even
+// bucket size (2, 4, 6, ..., maxBlock) so dynamic-confidence rounds avoid padding short
+// blocks to maxBlock while keeping the compiled Verify executable cache small.
+func verifyBlockBucket(actualBlock, maxBlock int) int {
+	if actualBlock >= maxBlock || maxBlock <= 2 {
+		return maxBlock
+	}
+	bucket := (actualBlock + 1) &^ 1
+	if bucket < 2 {
+		bucket = 2
+	}
+	if bucket > maxBlock {
+		bucket = maxBlock
+	}
+	return bucket
+}
+
 func (gen *Generator) getDraftVerifyExec(backend compute.Backend, scope *model.Scope) (*model.Exec, error) {
 	if gen.draftVerifyExec != nil {
 		return gen.draftVerifyExec, nil
 	}
 
+	hasLinear := gen.KVCache.HasLinearLayers()
 	exec, err := model.NewExec(backend, scope.Store(), func(scope *model.Scope, inputs []*Node) []*Node {
 		blockTokens := inputs[0] // [1, blockSize]
 		positionNode := inputs[1]
-		cacheNodes := inputs[2:]
+		var commitIdx *Node
+		var cacheNodes []*Node
+		if hasLinear {
+			commitIdx = inputs[2]
+			cacheNodes = inputs[3:]
+		} else {
+			cacheNodes = inputs[2:]
+		}
 		cache := gen.KVCache.DeserializeNodes(cacheNodes)
 
 		var logits, hiddenStates *Node
 		var updatedCache kvcache.KVCacheNodes
 		if gen.cacheHiddenModelFn != nil {
 			logits, hiddenStates, updatedCache = gen.cacheHiddenModelFn(scope, blockTokens, positionNode, cache, false)
+		} else if gen.cacheLinearVerifyModelFn != nil {
+			logits, updatedCache = gen.cacheLinearVerifyModelFn(scope, blockTokens, positionNode, cache, commitIdx, false)
 		} else {
 			logits, updatedCache = gen.cacheModelFn(scope, blockTokens, positionNode, cache)
 		}
@@ -196,6 +225,74 @@ func (gen *Generator) getDraftVerifyExec(backend compute.Backend, scope *model.S
 	return gen.draftVerifyExec, nil
 }
 
+// getDraftVerifyGreedyExec returns a cached block verification executor that computes greedy
+// ArgMax(logits, -1, Int32) on-device, transferring only [1, verifyLen] Int32 (8-32 bytes)
+// instead of [1, verifyLen, vocabSize] Float32 (2-4 MB per round).
+func (gen *Generator) getDraftVerifyGreedyExec(backend compute.Backend, scope *model.Scope) (*model.Exec, error) {
+	if gen.draftVerifyGreedyExec != nil {
+		return gen.draftVerifyGreedyExec, nil
+	}
+
+	hasLinear := gen.KVCache.HasLinearLayers()
+	exec, err := model.NewExec(backend, scope.Store(), func(scope *model.Scope, inputs []*Node) []*Node {
+		blockTokens := inputs[0] // [1, verifyLen]
+		positionNode := inputs[1]
+		var commitIdx *Node
+		var cacheNodes []*Node
+		if hasLinear {
+			commitIdx = inputs[2]
+			cacheNodes = inputs[3:]
+		} else {
+			cacheNodes = inputs[2:]
+		}
+		cache := gen.KVCache.DeserializeNodes(cacheNodes)
+
+		var logits, hiddenStates *Node
+		var updatedCache kvcache.KVCacheNodes
+		if gen.cacheHiddenModelFn != nil {
+			logits, hiddenStates, updatedCache = gen.cacheHiddenModelFn(scope, blockTokens, positionNode, cache, false)
+		} else if gen.cacheLinearVerifyModelFn != nil {
+			logits, updatedCache = gen.cacheLinearVerifyModelFn(scope, blockTokens, positionNode, cache, commitIdx, false)
+		} else {
+			logits, updatedCache = gen.cacheModelFn(scope, blockTokens, positionNode, cache)
+		}
+
+		expectedBlock := blockTokens.Shape().Dimensions[1]
+		if logits.Shape().Rank() != 3 || logits.Shape().Dimensions[1] != expectedBlock {
+			exceptions.Panicf("draft verification requires full-block logits [1, %d, vocabSize], got %s (ensure OnlyLastTokenLogits is false during verification)",
+				expectedBlock, logits.Shape())
+		}
+		predTokens := ArgMax(logits, -1, dtypes.Int32) // [1, verifyLen]
+
+		serializedUpdatedCache, err := gen.KVCache.SerializeNodes(updatedCache)
+		if err != nil {
+			panic(err)
+		}
+
+		if hiddenStates != nil {
+			gen.draftVerifyGreedyHasHidden = true
+			res := make([]*Node, 2+len(serializedUpdatedCache))
+			res[0] = predTokens
+			res[1] = hiddenStates
+			copy(res[2:], serializedUpdatedCache)
+			return res
+		}
+		gen.draftVerifyGreedyHasHidden = false
+		res := make([]*Node, 1+len(serializedUpdatedCache))
+		res[0] = predTokens
+		copy(res[1:], serializedUpdatedCache)
+		return res
+	})
+	if err != nil {
+		return nil, errors.WithMessagef(err, "failed to create greedy draft verify exec")
+	}
+	if gen.DonateStore {
+		exec.DonateStore()
+	}
+	gen.draftVerifyGreedyExec = exec
+	return gen.draftVerifyGreedyExec, nil
+}
+
 func (gen *Generator) generateSamplingWithDraft(
 	backend compute.Backend,
 	scope *model.Scope,
@@ -206,13 +303,19 @@ func (gen *Generator) generateSamplingWithDraft(
 	if batchSize != 1 {
 		return nil, errors.Errorf("speculative draft decoding currently supports batchSize=1, got %d", batchSize)
 	}
-	for _, scopePath := range gen.KVCache.OrderedScopes {
-		if gen.KVCache.GetLayerType(scopePath) == attention.LinearLayer {
-			return nil, errors.Errorf("speculative draft decoding does not yet support hybrid linear-attention cache scope %q", scopePath)
-		}
+	hasLinear := gen.KVCache.HasLinearLayers()
+	if hasLinear && gen.cacheLinearVerifyModelFn == nil {
+		return nil, errors.Errorf("speculative draft decoding on hybrid linear-attention models requires KVCacheLinearVerifyModelFn (e.g. transformer.MakeKVCacheLinearVerifyModelFn)")
 	}
 
 	blockSize := gen.Drafter.BlockSize()
+	if hasLinear && gen.KVCache.LinearState != nil {
+		prevHistorySlots := gen.KVCache.LinearState.HistorySlots
+		gen.KVCache.LinearState.HistorySlots = blockSize
+		defer func() {
+			gen.KVCache.LinearState.HistorySlots = prevHistorySlots
+		}()
+	}
 	gen.lastDraftStats = draft.Stats{
 		AcceptedPerPos: make([]int, max(0, blockSize-1)),
 	}
@@ -238,6 +341,9 @@ func (gen *Generator) generateSamplingWithDraft(
 	minCacheCap := initSeqLen
 	for _, scopePath := range gen.KVCache.OrderedScopes {
 		lt := gen.KVCache.GetLayerType(scopePath)
+		if lt == attention.LinearLayer {
+			continue
+		}
 		if capLen := gen.KVCache.CacheSeqLen(lt, initSeqLen); capLen < minCacheCap {
 			minCacheCap = capLen
 		}
@@ -321,7 +427,20 @@ func (gen *Generator) generateSamplingWithDraft(
 		return tensors.FromValue(outputTokens), nil
 	}
 
-	verifyExec, err := gen.getDraftVerifyExec(backend, scope)
+	tokenDrafter, isTokenDrafter := gen.Drafter.(draft.TokenDrafter)
+	if isTokenDrafter {
+		if err := tokenDrafter.Prefill(backend, promptValues[0]); err != nil {
+			return nil, errors.WithMessagef(err, "drafter Prefill failed")
+		}
+	}
+
+	useGreedyVerify := gen.Strategy == sample.StrategyGreedy
+	var verifyExec *model.Exec
+	if useGreedyVerify {
+		verifyExec, err = gen.getDraftVerifyGreedyExec(backend, scope)
+	} else {
+		verifyExec, err = gen.getDraftVerifyExec(backend, scope)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +454,7 @@ func (gen *Generator) generateSamplingWithDraft(
 
 	anchorToken := firstEmit
 	anchorPos := promptLen
+	prevCommitIdx := int32(0)
 	seqAxis := 2
 	if gen.KVCache.Layout == attention.LayoutBSHD {
 		seqAxis = 1
@@ -354,8 +474,9 @@ func (gen *Generator) generateSamplingWithDraft(
 		if err != nil {
 			return nil, errors.WithMessagef(err, "drafter Propose failed at position %d", anchorPos)
 		}
-		if len(candidateBlock) != blockSize {
-			return nil, errors.Errorf("drafter returned block length %d, expected BlockSize()=%d", len(candidateBlock), blockSize)
+		actualBlock := len(candidateBlock)
+		if actualBlock < 2 || actualBlock > blockSize {
+			return nil, errors.Errorf("drafter returned block length %d, expected [2, %d]", actualBlock, blockSize)
 		}
 		if candidateBlock[0] != anchorToken {
 			return nil, errors.Errorf("drafter candidateBlock[0]=%d does not match anchorToken=%d", candidateBlock[0], anchorToken)
@@ -378,45 +499,69 @@ func (gen *Generator) generateSamplingWithDraft(
 			return nil, err
 		}
 
-		// 3. Prepare verify inputs. Skip donation for layers whose sliding-window ring buffer
-		// will wrap during this verify block so rejected wrapped slots can be restored losslessly.
-		blockTensor := tensors.FromFlatDataAndDimensions(slices.Clone(candidateBlock), 1, blockSize)
+		// 3. Prepare verify inputs (pad variable-length dynamic candidateBlock to even bucket
+		// verifyLen when no fixed-shape hidden states are captured; skip donation for layers whose
+		// sliding-window ring buffer will wrap so rejected wrapped slots can be restored losslessly).
+		verifyLen := blockSize
+		if gen.cacheHiddenModelFn == nil && !acceptsUnslicedHidden {
+			verifyLen = verifyBlockBucket(actualBlock, blockSize)
+		}
+		verifyTokens := make([]int32, verifyLen)
+		copy(verifyTokens, candidateBlock)
+		blockTensor := tensors.FromFlatDataAndDimensions(verifyTokens, 1, verifyLen)
 		posTensor := tensors.FromValue(int32(anchorPos))
-		verifyInputs := make([]any, 2+len(kvSerialized))
+		var commitTensor *tensors.Tensor
+		cacheInputOffset := 2
+		if hasLinear {
+			commitTensor = tensors.FromValue(prevCommitIdx)
+			cacheInputOffset = 3
+		}
+		verifyInputs := make([]any, cacheInputOffset+len(kvSerialized))
 		verifyInputs[0] = blockTensor
 		verifyInputs[1] = posTensor
+		if hasLinear {
+			verifyInputs[2] = commitTensor
+		}
 
 		var wrappedBackups map[string]*tensors.Tensor
 		for i, scopePath := range gen.KVCache.OrderedScopes {
-			kKey := scopePath + kvcache.KeySuffix
-			vKey := scopePath + kvcache.ValueSuffix
+			lt := gen.KVCache.GetLayerType(scopePath)
 			kT := kvSerialized[2*i]
 			vT := kvSerialized[2*i+1]
-			cacheSeqLen := kT.Shape().Dimensions[seqAxis]
-			willWrap := anchorPos+blockSize > cacheSeqLen
+			willWrap := false
+			if lt != attention.LinearLayer {
+				cacheSeqLen := kT.Shape().Dimensions[seqAxis]
+				willWrap = anchorPos+verifyLen > cacheSeqLen
+			}
 			if willWrap {
 				if wrappedBackups == nil {
 					wrappedBackups = make(map[string]*tensors.Tensor)
 				}
-				wrappedBackups[kKey] = kT
-				wrappedBackups[vKey] = vT
-				verifyInputs[2+2*i] = kT
-				verifyInputs[2+2*i+1] = vT
+				wrappedBackups[scopePath+kvcache.KeySuffix] = kT
+				wrappedBackups[scopePath+kvcache.ValueSuffix] = vT
+				verifyInputs[cacheInputOffset+2*i] = kT
+				verifyInputs[cacheInputOffset+2*i+1] = vT
 			} else {
 				donatedK, err := DonateTensorBuffer(kT, backend, 0)
 				if err != nil {
 					blockTensor.FinalizeAll()
 					posTensor.FinalizeAll()
+					if commitTensor != nil {
+						commitTensor.FinalizeAll()
+					}
 					return nil, err
 				}
 				donatedV, err := DonateTensorBuffer(vT, backend, 0)
 				if err != nil {
 					blockTensor.FinalizeAll()
 					posTensor.FinalizeAll()
+					if commitTensor != nil {
+						commitTensor.FinalizeAll()
+					}
 					return nil, err
 				}
-				verifyInputs[2+2*i] = donatedK
-				verifyInputs[2+2*i+1] = donatedV
+				verifyInputs[cacheInputOffset+2*i] = donatedK
+				verifyInputs[cacheInputOffset+2*i+1] = donatedV
 			}
 		}
 
@@ -424,47 +569,69 @@ func (gen *Generator) generateSamplingWithDraft(
 		verifyOutputs, err := verifyExec.Call(verifyInputs...)
 		blockTensor.FinalizeAll()
 		posTensor.FinalizeAll()
+		if commitTensor != nil {
+			commitTensor.FinalizeAll()
+		}
 		if err != nil {
 			return nil, errors.WithMessagef(err, "target verification pass failed at position %d", anchorPos)
 		}
 
-		logitsTensor := verifyOutputs[0]
+		out0Tensor := verifyOutputs[0]
 		var verifyHidden *tensors.Tensor
 		verifyCacheOffset := 1
-		if gen.draftVerifyHasHidden {
+		verifyHasHidden := gen.draftVerifyHasHidden
+		if useGreedyVerify {
+			verifyHasHidden = gen.draftVerifyGreedyHasHidden
+		}
+		if verifyHasHidden {
 			verifyHidden = verifyOutputs[1]
 			verifyCacheOffset = 2
 		}
 		kvCacheTensors = gen.KVCache.DeserializeTensors(verifyOutputs[verifyCacheOffset:])
 
-		// Extract [blockSize][vocabSize] float32 logits for verification.
-		logits2D, err := extractBlockLogitsFloat32(logitsTensor, blockSize)
-		logitsTensor.FinalizeAll()
-		if err != nil {
-			if verifyHidden != nil {
-				verifyHidden.FinalizeAll()
-			}
-			finalizeKVCache(wrappedBackups)
-			return nil, err
-		}
-
-		// 5. Verify proposed tokens against teacher sequence (if configured) or target logits.
+		// 5. Verify proposed tokens against teacher sequence (if configured) or target predictions/logits.
 		genIdx := len(outputTokens[0]) - promptLen
 		inTeacher := useTeacher && genIdx < len(gen.teacherTokens)
 		var verifyRes draft.VerifyResult
-		if inTeacher {
-			verifyRes = draft.VerifyTeacherForced(candidateBlock, logits2D, gen.teacherTokens[genIdx:])
-		} else if gen.Strategy == sample.StrategyGreedy {
-			verifyRes = draft.VerifyGreedy(candidateBlock, logits2D)
+		if useGreedyVerify {
+			predIDs, pErr := tensors.CopyFlatData[int32](out0Tensor)
+			out0Tensor.FinalizeAll()
+			if pErr != nil {
+				if verifyHidden != nil {
+					verifyHidden.FinalizeAll()
+				}
+				finalizeKVCache(wrappedBackups)
+				return nil, pErr
+			}
+			activePreds := predIDs[:actualBlock]
+			if inTeacher {
+				verifyRes = draft.VerifyTeacherForcedPreds(candidateBlock, activePreds, gen.teacherTokens[genIdx:])
+			} else {
+				verifyRes = draft.VerifyGreedyPreds(candidateBlock, activePreds)
+			}
 		} else {
-			verifyRes = draft.VerifyStochastic(
-				candidateBlock, logits2D, draftProbs,
-				gen.Strategy, float64(gen.Temperature), gen.TopK, float64(gen.TopP), rng,
-			)
+			logits2D, lErr := extractBlockLogitsFloat32(out0Tensor, verifyLen)
+			out0Tensor.FinalizeAll()
+			if lErr != nil {
+				if verifyHidden != nil {
+					verifyHidden.FinalizeAll()
+				}
+				finalizeKVCache(wrappedBackups)
+				return nil, lErr
+			}
+			activeLogits := logits2D[:actualBlock]
+			if inTeacher {
+				verifyRes = draft.VerifyTeacherForced(candidateBlock, activeLogits, gen.teacherTokens[genIdx:])
+			} else {
+				verifyRes = draft.VerifyStochastic(
+					candidateBlock, activeLogits, draftProbs,
+					gen.Strategy, float64(gen.Temperature), gen.TopK, float64(gen.TopP), rng,
+				)
+			}
 		}
 
 		gen.lastDraftStats.DraftSteps++
-		gen.lastDraftStats.TokensProposed += blockSize - 1
+		gen.lastDraftStats.TokensProposed += actualBlock - 1
 		gen.lastDraftStats.TokensAccepted += verifyRes.NumDraftAccepted
 		for i := 0; i < verifyRes.NumDraftAccepted && i < len(gen.lastDraftStats.AcceptedPerPos); i++ {
 			gen.lastDraftStats.AcceptedPerPos[i]++
@@ -473,11 +640,15 @@ func (gen *Generator) generateSamplingWithDraft(
 		// Number of tokens from candidateBlock now committed in target KV cache:
 		// candidateBlock[0] (anchor) + candidateBlock[1..NumDraftAccepted].
 		numCommitted := 1 + verifyRes.NumDraftAccepted
+		prevCommitIdx = int32(numCommitted - 1)
+		if isTokenDrafter {
+			tokenDrafter.Commit(numCommitted)
+		}
 
 		// Restore any ring-buffer slots overwritten by rejected draft tokens.
 		if len(wrappedBackups) > 0 {
-			if numCommitted < blockSize {
-				if err := restoreWrappedKVSlots(kvCacheTensors, wrappedBackups, gen.KVCache.Layout, gen.KVCache.SinkPositions, anchorPos+numCommitted, anchorPos+blockSize); err != nil {
+			if numCommitted < verifyLen {
+				if err := restoreWrappedKVSlots(kvCacheTensors, wrappedBackups, gen.KVCache.Layout, gen.KVCache.SinkPositions, anchorPos+numCommitted, anchorPos+verifyLen); err != nil {
 					if verifyHidden != nil {
 						verifyHidden.FinalizeAll()
 					}

@@ -372,7 +372,7 @@ func (b *Builder) DoneWithState() (output, newConvState, newRecurrentState *Node
 		if convSeqLen == nil && validMask != nil {
 			convSeqLen = ReduceSum(ConvertDType(validMask, dtypes.Int32), 1)
 		}
-		mixedQKV, newConvState = causalDepthwiseConv1D(mixedQKV, b.convState, convWeightKC, convSeqLen, b.convKernelSize, b.returnState)
+		mixedQKV, newConvState = causalDepthwiseConv1D(mixedQKV, b.convState, convWeightKC, convSeqLen, b.convKernelSize, b.returnState, !b.scope.IsTraining(g))
 		if b.act != activation.TypeNone {
 			mixedQKV = activation.Apply(b.act, mixedQKV)
 		}
