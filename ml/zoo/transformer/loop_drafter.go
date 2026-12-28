@@ -3,6 +3,8 @@
 package transformer
 
 import (
+	"math"
+
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
@@ -400,10 +402,15 @@ func (d *LoopDrafter) updateHistoryCacheSlot(
 
 // argMaxAndConfidence computes greedy ArgMax token ID (scalar Int32) and exact top-1 softmax
 // probability (scalar Float32) on-device from logits shaped [1, 1, vocabSize].
+// Runs ArgMax directly on raw logits (avoiding a full-vocab FP32 cast before ArgMax), reads
+// maxLogit via a single-element Gather(logits, pred) instead of a second ReduceMax pass, and
+// lets backends fuse ConvertDType(BF16/F16->F32) + Sub + Exp + ReduceSum without materializing
+// a full-vocab FP32 buffer.
 func argMaxAndConfidence(logits *Node) (pred *Node, conf *Node) {
-	logitsF32 := ConvertDType(Squeeze(logits, 0, 1), dtypes.Float32)
-	pred = ArgMax(logitsF32, -1, dtypes.Int32)
-	maxLogit := ReduceMax(logitsF32)
+	logits1D := Squeeze(logits, 0, 1) // [vocabSize]
+	pred = ArgMax(logits1D, -1, dtypes.Int32)
+	maxLogit := ConvertDType(Gather(logits1D, pred), dtypes.Float32)
+	logitsF32 := ConvertDType(logits1D, dtypes.Float32)
 	sumExp := ReduceSum(Exp(Sub(logitsF32, maxLogit)))
 	conf = Reciprocal(sumExp)
 	return pred, conf
@@ -433,15 +440,17 @@ func (d *LoopDrafter) buildDynamicStepGraph(scope *model.Scope, inputs []*Node, 
 		OnlyLastTokenLogits: true,
 	})
 	pred, conf := argMaxAndConfidence(logits)
+	// Pack (pred, float32bits(conf)) into a single [2]Int32 output so host-side dynamic
+	// drafting needs only one 8-byte D2H sync per step instead of two.
+	predConf := Stack([]*Node{pred, Bitcast(conf, dtypes.Int32)}, 0)
 	packedCache := d.updateHistoryCacheSlot(g, historyCache, updatedCache, writeSlot, isStep0)
 	ser, err := d.kvCache.SerializeNodes(packedCache)
 	if err != nil {
 		panic(err)
 	}
-	out := make([]*Node, 2+len(ser))
-	out[0] = pred
-	out[1] = conf
-	copy(out[2:], ser)
+	out := make([]*Node, 1+len(ser))
+	out[0] = predConf
+	copy(out[1:], ser)
 	return out
 }
 
@@ -752,7 +761,7 @@ func (d *LoopDrafter) runDynamicStep(
 		return 0, 0, errors.WithMessagef(err, "LoopDrafter dynamic step failed at position %d", position)
 	}
 
-	predVal, err := tensors.CopyFlatData[int32](outputs[0])
+	predConfVals, err := tensors.CopyFlatData[int32](outputs[0])
 	outputs[0].FinalizeAll()
 	if err != nil {
 		for _, ct := range outputs[1:] {
@@ -760,16 +769,8 @@ func (d *LoopDrafter) runDynamicStep(
 		}
 		return 0, 0, err
 	}
-	confVal, err := tensors.CopyFlatData[float32](outputs[1])
-	outputs[1].FinalizeAll()
-	if err != nil {
-		for _, ct := range outputs[2:] {
-			ct.FinalizeAll()
-		}
-		return 0, 0, err
-	}
-	d.cache = d.kvCache.DeserializeTensors(outputs[2:])
-	return predVal[0], confVal[0], nil
+	d.cache = d.kvCache.DeserializeTensors(outputs[1:])
+	return predConfVals[0], math.Float32frombits(uint32(predConfVals[1])), nil
 }
 
 func (d *LoopDrafter) proposeDynamic(
