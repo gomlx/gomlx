@@ -8,7 +8,7 @@ require (
 	github.com/erkkah/margaid v0.3.0
 	github.com/gomlx/bsplines v0.2.0
 	github.com/gomlx/compute v0.1.47-0.20261228102112-4a1b7d23c6af
-	github.com/gomlx/compute-cuda v0.1.11
+	github.com/gomlx/compute-cuda v0.1.12-0.20261228102400-823cf4fce0a6
 	github.com/gomlx/compute-onnx v0.1.47
 	github.com/gomlx/go-darwinml v0.1.24
 	github.com/gomlx/go-xla v0.4.46
