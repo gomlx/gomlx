@@ -388,3 +388,145 @@ func TestGatedDeltaProductSpeculativeRollback(t *testing.T) {
 		}
 	})
 }
+
+func TestGatedDeltaProductBucketedSpeculativeRollback(t *testing.T) {
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		const (
+			batch          = 1
+			promptLen      = 4
+			historySlots   = 8
+			embedDim       = 16
+			numKHeads      = 2
+			numVHeads      = 6
+			headKDim       = 8
+			headVDim       = 4
+			convK          = 4
+			numHouseholder = 3
+		)
+		store := model.NewStore()
+		store.SetRNGStateFromSeed(777)
+
+		// Round 1 verifies 8 tokens (commits 7 -> commitIdx=6 >= next bucket len 4!),
+		// Round 2 verifies 4 tokens (commits 3 -> commitIdx=2),
+		// Round 3 verifies 2 tokens (commits 2).
+		const (
+			r1Len, r1Commit = 8, 7
+			r2Len, r2Commit = 4, 3
+			r3Len           = 2
+		)
+		totalLen := promptLen + r1Commit + r2Commit + r3Len
+		trueSeq := make([]float32, totalLen*embedDim)
+		for i := range trueSeq {
+			trueSeq[i] = float32(math.Sin(float64(i)*0.27+0.3)) * 0.4
+		}
+
+		fullExec, err := model.NewExec(backend, store, func(scope *model.Scope, x *Node) *Node {
+			return linear.GatedDeltaProduct(scope.In("gdp"), x, numVHeads, headVDim, numHouseholder).
+				WithNumKeyHeads(numKHeads).
+				WithKeyHeadDim(headKDim).
+				WithOutputDim(embedDim).
+				WithShortConv(convK).
+				UseTransposedWeights(true).
+				Done()
+		})
+		require.NoError(t, err)
+
+		prefillExec, err := model.NewExec(backend, store, func(scope *model.Scope, x, cs, rs *Node) (*Node, *Node, *Node) {
+			return linear.GatedDeltaProduct(scope.In("gdp"), x, numVHeads, headVDim, numHouseholder).
+				WithNumKeyHeads(numKHeads).
+				WithKeyHeadDim(headKDim).
+				WithOutputDim(embedDim).
+				WithShortConv(convK).
+				UseTransposedWeights(true).
+				WithState(cs, rs).
+				DoneWithState()
+		})
+		require.NoError(t, err)
+
+		verifyExec, err := model.NewExec(backend, store, func(scope *model.Scope, x, commitIdx, cs, rs *Node) (*Node, *Node, *Node) {
+			return linear.GatedDeltaProduct(scope.In("gdp"), x, numVHeads, headVDim, numHouseholder).
+				WithNumKeyHeads(numKHeads).
+				WithKeyHeadDim(headKDim).
+				WithOutputDim(embedDim).
+				WithShortConv(convK).
+				UseTransposedWeights(true).
+				WithState(cs, rs).
+				WithStateCommitIdx(commitIdx).
+				DoneWithState()
+		})
+		require.NoError(t, err)
+
+		gtT := tensors.FromFlatDataAndDimensions(trueSeq, 1, totalLen, embedDim)
+		gtOutT := fullExec.MustExec(gtT)[0]
+		gtOut := tensors.MustCopyFlatData[float32](gtOutT)
+		gtOutT.FinalizeAll()
+		gtT.FinalizeAll()
+
+		convDim := numHouseholder*(numVHeads*headVDim) + (numHouseholder+1)*(numKHeads*headKDim)
+		cs := tensors.FromShape(shapes.Make(dtypes.Float32, batch, convK-1+historySlots-1, convDim))
+		rs := tensors.FromShape(shapes.Make(dtypes.Float32, historySlots, batch, numVHeads, headKDim, headVDim))
+		pT := tensors.FromFlatDataAndDimensions(trueSeq[:promptLen*embedDim], 1, promptLen, embedDim)
+		pOuts := prefillExec.MustExec(pT, cs, rs)
+		pT.FinalizeAll()
+		cs.FinalizeAll()
+		rs.FinalizeAll()
+		pOuts[0].FinalizeAll()
+		cs, rs = pOuts[1], pOuts[2]
+
+		makeRound := func(start, seqLen, commit int) []float32 {
+			buf := make([]float32, seqLen*embedDim)
+			for s := range seqLen {
+				for d := range embedDim {
+					if s < commit {
+						buf[s*embedDim+d] = trueSeq[(start+s)*embedDim+d]
+					} else {
+						buf[s*embedDim+d] = float32(9.0 + float64(s) + 0.1*float64(d))
+					}
+				}
+			}
+			return buf
+		}
+
+		// Round 1 (seqLen=8, commit=7, commitIdx=0 -> next commitIdx=6).
+		r1T := tensors.FromFlatDataAndDimensions(makeRound(promptLen, r1Len, r1Commit), 1, r1Len, embedDim)
+		c0 := tensors.FromScalar(int32(0))
+		r1Outs := verifyExec.MustExec(r1T, c0, cs, rs)
+		r1T.FinalizeAll()
+		c0.FinalizeAll()
+		cs.FinalizeAll()
+		rs.FinalizeAll()
+		r1Out := tensors.MustCopyFlatData[float32](r1Outs[0])
+		r1Outs[0].FinalizeAll()
+		cs, rs = r1Outs[1], r1Outs[2]
+		assert.InDeltaSlice(t, gtOut[promptLen*embedDim:(promptLen+r1Commit)*embedDim], r1Out[:r1Commit*embedDim], 5e-4, "round1 mismatch")
+
+		// Round 2 (bucket seqLen=4 < historySlots=8, commitIdx=6 >= seqLen!).
+		r2Start := promptLen + r1Commit
+		r2T := tensors.FromFlatDataAndDimensions(makeRound(r2Start, r2Len, r2Commit), 1, r2Len, embedDim)
+		c1 := tensors.FromScalar(int32(r1Commit - 1))
+		r2Outs := verifyExec.MustExec(r2T, c1, cs, rs)
+		r2T.FinalizeAll()
+		c1.FinalizeAll()
+		cs.FinalizeAll()
+		rs.FinalizeAll()
+		r2Out := tensors.MustCopyFlatData[float32](r2Outs[0])
+		r2Outs[0].FinalizeAll()
+		cs, rs = r2Outs[1], r2Outs[2]
+		assert.InDeltaSlice(t, gtOut[r2Start*embedDim:(r2Start+r2Commit)*embedDim], r2Out[:r2Commit*embedDim], 5e-4, "round2 (bucket=4, commitIdx=6) mismatch")
+
+		// Round 3 (bucket seqLen=2 < historySlots=8, commitIdx=2).
+		r3Start := r2Start + r2Commit
+		r3T := tensors.FromFlatDataAndDimensions(makeRound(r3Start, r3Len, r3Len), 1, r3Len, embedDim)
+		c2 := tensors.FromScalar(int32(r2Commit - 1))
+		r3Outs := verifyExec.MustExec(r3T, c2, cs, rs)
+		r3T.FinalizeAll()
+		c2.FinalizeAll()
+		cs.FinalizeAll()
+		rs.FinalizeAll()
+		r3Out := tensors.MustCopyFlatData[float32](r3Outs[0])
+		r3Outs[0].FinalizeAll()
+		r3Outs[1].FinalizeAll()
+		r3Outs[2].FinalizeAll()
+		assert.InDeltaSlice(t, gtOut[r3Start*embedDim:(r3Start+r3Len)*embedDim], r3Out, 5e-4, "round3 (bucket=2, commitIdx=2) mismatch")
+	})
+}

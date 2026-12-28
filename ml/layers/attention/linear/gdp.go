@@ -248,8 +248,8 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 		if historySlots <= 1 {
 			exceptions.Panicf("linear.GatedDeltaProduct: WithStateCommitIdx requires rank-5 recurrentState history [H, B, HV, Dk, Dv] with H > 1, got %v", b.recurrentState)
 		}
-		if seqDim == shapes.DynamicDim || seqDim != historySlots {
-			exceptions.Panicf("linear.GatedDeltaProduct: WithStateCommitIdx requires static seqLen == historySlots (%d), got %d", historySlots, seqDim)
+		if seqDim == shapes.DynamicDim || seqDim < 2 || seqDim > historySlots {
+			exceptions.Panicf("linear.GatedDeltaProduct: WithStateCommitIdx requires static seqLen in [2, historySlots(%d)], got %d", historySlots, seqDim)
 		}
 		if b.convKernelSize > 0 && (b.convState == nil || b.convState.Rank() != 3 || b.convState.Shape().Dimensions[1] != padLen+historySlots-1) {
 			exceptions.Panicf("linear.GatedDeltaProduct: WithStateCommitIdx requires convState [B, %d, %d], got %v", padLen+historySlots-1, convDim, b.convState)
@@ -297,9 +297,9 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 
 	var vConv, kConv, qReal *Node
 	if specVerify {
-		// Speculative verify path (small static S == historySlots): single depthwise Conv1d
-		// preserving all H per-token conv states in padded[:, 1:padLen+H, :].
-		mixed := Concatenate([]*Node{vProj, kProj, qProj}, -1) // [B, H, convDim]
+		// Speculative verify path (small static S in [2, historySlots]): single depthwise Conv1d
+		// preserving all S per-token conv states in padded[:, 1:padLen+S, :].
+		mixed := Concatenate([]*Node{vProj, kProj, qProj}, -1) // [B, S, convDim]
 		if validMask != nil && b.useBias {
 			mixed = Where(BroadcastLike(ExpandDims(validMask, -1), mixed), mixed, ZerosLike(mixed))
 		}
@@ -316,7 +316,13 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 				padded = mixed
 			}
 			if padLen > 0 {
-				newConvState = Slice(padded, AxisRange(), AxisRange(1, padLen+historySlots), AxisRange())
+				convUpd := Slice(padded, AxisRange(), AxisRange(1, padLen+seqDim), AxisRange())
+				if seqDim < historySlots {
+					zero := ScalarZero(g, dtypes.Int32)
+					newConvState = DynamicUpdateSlice(b.convState, convUpd, []*Node{zero, zero, zero})
+				} else {
+					newConvState = convUpd
+				}
 			}
 			workDType := origDType
 			if workDType.IsHalfPrecision() {
@@ -496,12 +502,14 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 
 	var coreOut *Node
 	if specVerify {
-		// Step through each of the H real tokens (each m virtual steps) so every token's
-		// post-update recurrent state is captured in newRecurrentState [H, B, HV, Dk, Dv].
-		outs := make([]*Node, historySlots)
-		recStates := make([]*Node, historySlots)
+		// Step through each of the seqDim real tokens (each m virtual steps) so every token's
+		// post-update recurrent state is captured in newRecurrentState [historySlots, B, HV, Dk, Dv].
+		// When seqDim < historySlots (bucketed dynamic-confidence verify), update slots [0..seqDim-1]
+		// via DynamicUpdateSlice so the history buffer shape stays invariant across verify buckets.
+		outs := make([]*Node, seqDim)
+		recStates := make([]*Node, seqDim)
 		curState := activeRecState
-		for tokIdx := range historySlots {
+		for tokIdx := range seqDim {
 			vStart := tokIdx * m
 			vEnd := (tokIdx + 1) * m
 			qTok := Slice(qVirtual, AxisRange(), AxisRange(vStart, vEnd), AxisRange(), AxisRange())
@@ -530,8 +538,14 @@ func (b *GatedDeltaProductBuilder) DoneWithState() (output, newConvState, newRec
 			}
 			outs[tokIdx] = tokOut // [B, 1, HV, V]
 		}
-		coreOut = Concatenate(outs, 1)          // [B, H, HV, V]
-		newRecurrentState = Stack(recStates, 0) // [H, B, HV, Dk, Dv]
+		coreOut = Concatenate(outs, 1) // [B, seqDim, HV, V]
+		stacked := Stack(recStates, 0) // [seqDim, B, HV, Dk, Dv]
+		if seqDim < historySlots {
+			zero := ScalarZero(g, dtypes.Int32)
+			newRecurrentState = DynamicUpdateSlice(b.recurrentState, stacked, []*Node{zero, zero, zero, zero, zero})
+		} else {
+			newRecurrentState = stacked
+		}
 	} else {
 		var finalState *Node
 		coreOut, finalState = Core(qVirtual, kVirtual, vVirtual, CoreOptions{

@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- 2026-12-28:
+  - `ml/layers/attention/linear`, `ml/zoo/transformer`:
+    - Relaxed `GatedDeltaProductBuilder.WithStateCommitIdx` (`gdp.go`, `gdp_test.go`) from `seqDim == historySlots` to `2 <= seqDim <= historySlots`, updating the leading prefix of fixed-size conv/recurrent history buffers via zero-offset `DynamicUpdateSlice` when `seqDim < historySlots` to enable bucketed speculative verification (`M = 2, 4, 6, 8`) with invariant history buffer shapes.
+    - Optimized `LoopDrafter.argMaxAndConfidence` (`loop_drafter.go`) to run `ArgMax` directly on raw logits, replace `ReduceMax` with a single-element `Gather`, and pack `(pred, Bitcast(conf, Int32))` into a single `[2]Int32` output tensor for 1 D2H host sync per dynamic draft step instead of 2.
+
 - 2026-12-27:
   - `ml/layers/activation`, `ml/nn`, `core/autodiff`:
     - Added `TypeRelu2` (`Relu2(x) = max(x, 0)^2`, aliased as `"squared_relu"`), dispatching to `compute.ActivationRelu2` (`FusedActivation` / `FusedDense` / `FusedQuantizedDense`) with automatic decomposed `Square(Relu(x))` fallback, plus forward and autodiff VJP tests (`activation_test.go`, `rev_autodiff_test.go`).
