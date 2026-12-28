@@ -328,7 +328,7 @@ func (gen *Generator) Generate(
 		RNG:           rng,
 	}
 
-	if gen.Drafter != nil && !gen.KVCache.HasLinearLayers() {
+	if gen.Drafter != nil && (!gen.KVCache.HasLinearLayers() || gen.cacheLinearVerifyModelFn != nil) {
 		return gen.generateOptionsWithDraft(ctx, backend, scope, promptIDs, initPos, maxLen, hostOpts, stopSet, opts)
 	}
 	if opts.InitialDraftKVCache != nil {
@@ -1156,21 +1156,25 @@ func (gen *Generator) generateOptionsWithDraft(
 	outputTokens = append(outputTokens, firstToken)
 	committedTokens = outputTokens
 
-	decodeStart := time.Now()
-	var decodeCheckpointDur time.Duration
 	stoppedOnEOS := stopSet[int(firstToken)]
 	cancelled := false
 	if !stoppedOnEOS && opts.OnToken != nil && !opts.OnToken(int(firstToken)) {
 		cancelled = true
 	}
 
-	if !stoppedOnEOS && !cancelled && len(outputTokens) < maxLen {
-		tokenDrafter, isTokenDrafter := gen.Drafter.(draft.TokenDrafter)
-		if isTokenDrafter {
-			if pErr := tokenDrafter.Prefill(backend, promptIDs); pErr != nil {
-				return nil, errors.WithMessagef(pErr, "drafter Prefill failed")
-			}
+	tokenDrafter, isTokenDrafter := gen.Drafter.(draft.TokenDrafter)
+	if !stoppedOnEOS && !cancelled && len(outputTokens) < maxLen && isTokenDrafter {
+		draftPrefillStart := time.Now()
+		if pErr := tokenDrafter.Prefill(backend, promptIDs); pErr != nil {
+			return nil, errors.WithMessagef(pErr, "drafter Prefill failed")
 		}
+		prefillDur += time.Since(draftPrefillStart)
+	}
+
+	decodeStart := time.Now()
+	var decodeCheckpointDur time.Duration
+
+	if !stoppedOnEOS && !cancelled && len(outputTokens) < maxLen {
 
 		useGreedyVerify := hostOpts.Strategy == sample.StrategyGreedy
 		var verifyExec *model.Exec

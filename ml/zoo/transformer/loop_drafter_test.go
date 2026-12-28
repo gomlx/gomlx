@@ -76,6 +76,7 @@ func TestDory2LoopDrafterGreedyParity(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, wantTokens, res.Tokens, "LoopDrafter Generate() must match standard greedy K=4 decoding token-for-token")
+		assert.Greater(t, res.DraftStats.DraftSteps, 0, "LoopDrafter Generate() must actually run speculative draft steps")
 
 		// 4. Verify RecurrentKVCacheLastLoop + DonateStore(true) (ensures target-only loop seam weights
 		// are preserved across draft compilations when Store donation is enabled).
@@ -122,7 +123,7 @@ func TestDory2LoopDrafterGreedyParity(t *testing.T) {
 			targetDyn.KVCache.WithSinkPositions(0)
 			targetDyn.PopulateKVCacheConfigs()
 
-			drafterDyn := NewLoopDrafter(targetDyn, 1, 6).WithConfidenceThreshold(thresh).WithDonateStore(true)
+			drafterDyn := NewLoopDrafter(targetDyn, 1, 6).WithConfidenceThreshold(thresh)
 			defer drafterDyn.Finalize()
 
 			genDyn := generate.New(MakeKVCacheLinearVerifyModelFn(targetDyn)).
@@ -137,6 +138,7 @@ func TestDory2LoopDrafterGreedyParity(t *testing.T) {
 			})
 			require.NoError(t, err)
 			assert.Equal(t, wantTokens, dynRes.Tokens, "LoopDrafter dynamic confidence Generate() (thresh=%.2f) must match standard greedy K=4 decoding", thresh)
+			assert.Greater(t, dynRes.DraftStats.DraftSteps, 0, "LoopDrafter dynamic confidence Generate() must run speculative draft steps")
 
 			promptDynT := tensors.FromFlatDataAndDimensions(promptIDs, 1, len(promptIDs))
 			dynDecodeOut, err := genDyn.Decode(backend, store.RootScope(), promptDynT)
