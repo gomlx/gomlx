@@ -7,11 +7,11 @@ require (
 	github.com/charmbracelet/lipgloss v1.1.0
 	github.com/erkkah/margaid v0.3.0
 	github.com/gomlx/bsplines v0.2.0
-	github.com/gomlx/compute v0.1.47
-	github.com/gomlx/compute-cuda v0.1.12
-	github.com/gomlx/compute-onnx v0.1.48
-	github.com/gomlx/go-darwinml v0.1.25
-	github.com/gomlx/go-xla v0.4.47
+	github.com/gomlx/compute v0.1.48
+	github.com/gomlx/compute-cuda v0.1.13
+	github.com/gomlx/compute-onnx v0.1.49
+	github.com/gomlx/go-darwinml v0.1.26
+	github.com/gomlx/go-xla v0.4.48
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
 	github.com/janpfeifer/gonb v0.11.5
