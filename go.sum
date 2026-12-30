@@ -72,8 +72,8 @@ github.com/gomlx/exceptions v0.0.3 h1:HKnTgEjj4jlmhr8zVFkTP9qmV1ey7ypYYosQ8GzXWu
 github.com/gomlx/exceptions v0.0.3/go.mod h1:uHL0TQwJ0xaV2/snJOJV6hSE4yRmhhfymuYgNredGxU=
 github.com/gomlx/go-darwinml v0.1.26 h1:UyjQRmcjMM286I0NxEvOw9ahyMeFZlaPUDixr4LxcIA=
 github.com/gomlx/go-darwinml v0.1.26/go.mod h1:HewV5rhSZPIN4LzIlCD2eUHPB9wxbgCYz9Xb0449rxw=
-github.com/gomlx/go-xla v0.4.48 h1:SmBgqATwaMbWljpNkPWDwhH9ijHG9Pj0XhfUFx6b0ng=
-github.com/gomlx/go-xla v0.4.48/go.mod h1:om+1iR4dzJyHle+Htlww3elbG5JGKlIqUEw23CxFRAY=
+github.com/gomlx/go-xla v0.4.49 h1:/p/wArb4d01HDcwZweRaa3Y6dqYloUeSpeWOglP8d9o=
+github.com/gomlx/go-xla v0.4.49/go.mod h1:om+1iR4dzJyHle+Htlww3elbG5JGKlIqUEw23CxFRAY=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
