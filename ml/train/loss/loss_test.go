@@ -4,11 +4,14 @@ package loss
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
+	"github.com/gomlx/compute"
 	"github.com/gomlx/gomlx/core/autodiff"
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/core/graph/graphtest"
+	"github.com/gomlx/gomlx/core/tensors"
 	"github.com/gomlx/gomlx/support/testutil"
 	"github.com/stretchr/testify/require"
 
@@ -312,4 +315,308 @@ func TestAdaptivePowerLoss(t *testing.T) {
 			2.0 * 10 / numElements, // L2 region: gradient
 			-1.0 / numElements,     // L1 region: gradient is constant +/- 1 (while absolute error is +/- 2).
 		}}, 1e-2)
+}
+
+// TestMaskedLossesNoInvalidValues verifies that all loss functions produce finite
+// forward losses and exact zero (finite, non-NaN, non-Inf) gradients for masked-out
+// entries, even when those masked-out entries contain zero-padding, boundary values,
+// NaN, or +/-Inf in labels, predictions, or weights.
+func TestMaskedLossesNoInvalidValues(t *testing.T) {
+	nan32 := float32(math.NaN())
+	posInf32 := float32(math.Inf(1))
+	negInf32 := float32(math.Inf(-1))
+
+	type maskedCase struct {
+		name           string
+		lossFn         LossFn
+		refLabels      any // unmasked subset labels[0]
+		refPreds       any // unmasked subset predictions[0]
+		refWeights     any // optional weights for unmasked subset
+		maskedLabels   any // full batch labels[0] (unmasked prefix + adversarial masked suffix)
+		maskedPreds    any // full batch predictions[0]
+		mask           any // bool mask matching unmasked prefix = true, suffix = false
+		allFalseMask   any // all-false bool mask of the same shape as mask
+		maskedWeights  any // optional weights with NaN/Inf in masked suffix
+		unmaskedElems  int // number of leading flattened prediction elements belonging to unmasked examples
+	}
+
+	cases := []maskedCase{
+		{
+			name:          "MeanSquaredError_1D",
+			lossFn:        MeanSquaredError,
+			refLabels:     []float32{1.0, 2.0},
+			refPreds:      []float32{2.0, 4.0},
+			refWeights:    []float32{3.0, 1.0},
+			maskedLabels:  []float32{1.0, 2.0, 0.0, nan32, posInf32},
+			maskedPreds:   []float32{2.0, 4.0, 0.0, posInf32, negInf32},
+			mask:          []bool{true, true, false, false, false},
+			allFalseMask:  []bool{false, false, false, false, false},
+			maskedWeights: []float32{3.0, 1.0, 0.0, nan32, posInf32},
+			unmaskedElems: 2,
+		},
+		{
+			name:          "MeanSquaredError_2D",
+			lossFn:        MeanSquaredError,
+			refLabels:     [][]float32{{1.0, 2.0}, {3.0, 4.0}},
+			refPreds:      [][]float32{{1.5, 1.0}, {2.0, 5.0}},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  [][]float32{{1.0, 2.0}, {3.0, 4.0}, {0.0, 0.0}, {nan32, posInf32}},
+			maskedPreds:   [][]float32{{1.5, 1.0}, {2.0, 5.0}, {0.0, 0.0}, {negInf32, nan32}},
+			mask:          []bool{true, true, false, false},
+			allFalseMask:  []bool{false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, nan32, posInf32},
+			unmaskedElems: 4,
+		},
+		{
+			name:          "MeanAbsoluteError",
+			lossFn:        MeanAbsoluteError,
+			refLabels:     []float32{1.0, 2.0},
+			refPreds:      []float32{2.5, 0.5},
+			refWeights:    []float32{3.0, 1.0},
+			maskedLabels:  []float32{1.0, 2.0, 0.0, nan32, posInf32},
+			maskedPreds:   []float32{2.5, 0.5, 0.0, posInf32, negInf32},
+			mask:          []bool{true, true, false, false, false},
+			allFalseMask:  []bool{false, false, false, false, false},
+			maskedWeights: []float32{3.0, 1.0, 0.0, nan32, posInf32},
+			unmaskedElems: 2,
+		},
+		{
+			name:          "BinaryCrossentropy",
+			lossFn:        BinaryCrossentropy,
+			refLabels:     []float32{1.0, 0.0},
+			refPreds:      []float32{0.8, 0.25},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  []float32{1.0, 0.0, 0.0, 1.0, nan32},
+			maskedPreds:   []float32{0.8, 0.25, 0.0, 1.0, nan32},
+			mask:          []bool{true, true, false, false, false},
+			allFalseMask:  []bool{false, false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, 0.0, posInf32, nan32},
+			unmaskedElems: 2,
+		},
+		{
+			name:          "BinaryCrossentropyLogits",
+			lossFn:        BinaryCrossentropyLogits,
+			refLabels:     []float32{1.0, 0.0},
+			refPreds:      []float32{1.5, -0.5},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  []float32{1.0, 0.0, 0.0, nan32, posInf32},
+			maskedPreds:   []float32{1.5, -0.5, 0.0, posInf32, negInf32},
+			mask:          []bool{true, true, false, false, false},
+			allFalseMask:  []bool{false, false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, 0.0, nan32, posInf32},
+			unmaskedElems: 2,
+		},
+		{
+			name:          "CategoricalCrossEntropy",
+			lossFn:        CategoricalCrossEntropy,
+			refLabels:     [][]float32{{0, 1, 0}, {0, 0, 1}},
+			refPreds:      [][]float32{{0.1, 0.8, 0.1}, {0.2, 0.3, 0.5}},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  [][]float32{{0, 1, 0}, {0, 0, 1}, {0, 0, 0}, {nan32, posInf32, 0}},
+			maskedPreds:   [][]float32{{0.1, 0.8, 0.1}, {0.2, 0.3, 0.5}, {0, 0, 0}, {nan32, negInf32, 1.0}},
+			mask:          []bool{true, true, false, false},
+			allFalseMask:  []bool{false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, nan32, posInf32},
+			unmaskedElems: 6,
+		},
+		{
+			name:          "CategoricalCrossEntropyLogits",
+			lossFn:        CategoricalCrossEntropyLogits,
+			refLabels:     [][]float32{{0, 1, 0}, {0, 0, 1}},
+			refPreds:      [][]float32{{0.2, 1.5, -0.3}, {-1.0, 0.4, 2.0}},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  [][]float32{{0, 1, 0}, {0, 0, 1}, {0, 0, 0}, {nan32, posInf32, 0}},
+			maskedPreds:   [][]float32{{0.2, 1.5, -0.3}, {-1.0, 0.4, 2.0}, {0, 0, 0}, {posInf32, negInf32, nan32}},
+			mask:          []bool{true, true, false, false},
+			allFalseMask:  []bool{false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, nan32, posInf32},
+			unmaskedElems: 6,
+		},
+		{
+			name:          "SparseCategoricalCrossEntropyLogits",
+			lossFn:        SparseCategoricalCrossEntropyLogits,
+			refLabels:     [][]int32{{1}, {2}},
+			refPreds:      [][]float32{{0.2, 1.5, -0.3}, {-1.0, 0.4, 2.0}},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  [][]int32{{1}, {2}, {0}, {-1}},
+			maskedPreds:   [][]float32{{0.2, 1.5, -0.3}, {-1.0, 0.4, 2.0}, {0, 0, 0}, {posInf32, negInf32, nan32}},
+			mask:          []bool{true, true, false, false},
+			allFalseMask:  []bool{false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, nan32, posInf32},
+			unmaskedElems: 6,
+		},
+		{
+			name:          "HuberLoss",
+			lossFn:        MakeHuberLoss(1.0),
+			refLabels:     []float32{1.0, 1.0},
+			refPreds:      []float32{1.5, 3.0},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  []float32{1.0, 1.0, 0.0, nan32, posInf32},
+			maskedPreds:   []float32{1.5, 3.0, 0.0, posInf32, negInf32},
+			mask:          []bool{true, true, false, false, false},
+			allFalseMask:  []bool{false, false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, 0.0, nan32, posInf32},
+			unmaskedElems: 2,
+		},
+		{
+			name:          "AdaptivePowerLoss_SubLinear",
+			lossFn:        MakeAdaptivePowerLoss(0.5, 2.0, 1.0, 1.0),
+			refLabels:     []float32{1.0, 1.0},
+			refPreds:      []float32{1.5, 3.0},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  []float32{1.0, 1.0, 0.0, nan32, posInf32},
+			maskedPreds:   []float32{1.5, 3.0, 0.0, posInf32, negInf32},
+			mask:          []bool{true, true, false, false, false},
+			allFalseMask:  []bool{false, false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, 0.0, nan32, posInf32},
+			unmaskedElems: 2,
+		},
+		{
+			name:          "AdaptivePowerLoss_EqualSubLinear",
+			lossFn:        MakeAdaptivePowerLoss(0.5, 0.5, 1.0, 1.0),
+			refLabels:     []float32{1.0, 1.0},
+			refPreds:      []float32{1.5, 3.0},
+			refWeights:    []float32{2.0, 1.0},
+			maskedLabels:  []float32{1.0, 1.0, 0.0, nan32, posInf32},
+			maskedPreds:   []float32{1.5, 3.0, 0.0, posInf32, negInf32},
+			mask:          []bool{true, true, false, false, false},
+			allFalseMask:  []bool{false, false, false, false, false},
+			maskedWeights: []float32{2.0, 1.0, 0.0, nan32, posInf32},
+			unmaskedElems: 2,
+		},
+		{
+			name:          "EuclideanDistanceSquare",
+			lossFn:        EuclideanDistanceSquare,
+			refLabels:     [][]float32{{1, 1}, {1, 1}},
+			refPreds:      [][]float32{{4, 5}, {7, 9}},
+			refWeights:    []float32{4.0, 1.0},
+			maskedLabels:  [][]float32{{1, 1}, {1, 1}, {0, 0}, {nan32, posInf32}},
+			maskedPreds:   [][]float32{{4, 5}, {7, 9}, {0, 0}, {negInf32, nan32}},
+			mask:          []bool{true, true, false, false},
+			allFalseMask:  []bool{false, false, false, false},
+			maskedWeights: []float32{4.0, 1.0, nan32, posInf32},
+			unmaskedElems: 4,
+		},
+		{
+			name:          "EuclideanDistance",
+			lossFn:        EuclideanDistance,
+			refLabels:     [][]float32{{1, 1}, {1, 1}},
+			refPreds:      [][]float32{{4, 5}, {7, 9}},
+			refWeights:    []float32{4.0, 1.0},
+			maskedLabels:  [][]float32{{1, 1}, {1, 1}, {0, 0}, {nan32, posInf32}},
+			maskedPreds:   [][]float32{{4, 5}, {7, 9}, {0, 0}, {negInf32, nan32}},
+			mask:          []bool{true, true, false, false},
+			allFalseMask:  []bool{false, false, false, false},
+			maskedWeights: []float32{4.0, 1.0, nan32, posInf32},
+			unmaskedElems: 4,
+		},
+	}
+
+	// Add TripletLoss cases across mining strategies and distance metrics.
+	for _, strategy := range []TripletMiningStrategy{
+		TripletMiningStrategyAll,
+		TripletMiningStrategyHard,
+		TripletMiningStrategySemiHard,
+	} {
+		for _, metric := range []PairwiseDistanceMetric{
+			PairwiseDistanceMetricL2,
+			PairwiseDistanceMetricSquaredL2,
+			PairwiseDistanceMetricCosine,
+		} {
+			s, m := strategy, metric
+			cases = append(cases, maskedCase{
+				name: fmt.Sprintf("TripletLoss_%s_%s", s, m),
+				lossFn: func(labels, predictions []*Node) *Node {
+					return TripletLoss(labels, predictions, s, 1.0, m)
+				},
+				refLabels:  [][]float32{{0}, {1}, {0}, {1}},
+				refPreds:   [][]float32{{0.23, 0.75}, {0.89, 0.41}, {0.37, 0.62}, {0.78, 0.24}},
+				refWeights: [][]float32{{1.0}, {2.0}, {1.5}, {0.5}},
+				maskedLabels: [][]float32{
+					{0}, {1}, {0}, {1},
+					{0}, {nan32},
+				},
+				maskedPreds: [][]float32{
+					{0.23, 0.75}, {0.89, 0.41}, {0.37, 0.62}, {0.78, 0.24},
+					{0.0, 0.0}, {nan32, posInf32},
+				},
+				mask:          [][]bool{{true}, {true}, {true}, {true}, {false}, {false}},
+				allFalseMask:  [][]bool{{false}, {false}, {false}, {false}, {false}, {false}},
+				maskedWeights: [][]float32{{1.0}, {2.0}, {1.5}, {0.5}, {nan32}, {posInf32}},
+				unmaskedElems: 8,
+			})
+		}
+	}
+
+	runLossAndGrad := func(t *testing.T, backend compute.Backend, lossFn LossFn, predsVal, labelsVal any, extraLabels ...any) (float32, []float32) {
+		t.Helper()
+		exec := MustNewExec(backend, func(args []*Node) []*Node {
+			preds := args[0]
+			labels := args[1:]
+			lossVal := lossFn(labels, []*Node{preds})
+			grad := autodiff.Gradient(lossVal, preds)[0]
+			return []*Node{lossVal, grad}
+		})
+		callArgs := make([]any, 0, 2+len(extraLabels))
+		callArgs = append(callArgs, predsVal, labelsVal)
+		callArgs = append(callArgs, extraLabels...)
+		results, err := exec.Call(callArgs...)
+		require.NoError(t, err)
+		lossFlat, err := tensors.CopyFlatData[float32](results[0])
+		require.NoError(t, err)
+		require.Len(t, lossFlat, 1)
+		gradFlat, err := tensors.CopyFlatData[float32](results[1])
+		require.NoError(t, err)
+		return lossFlat[0], gradFlat
+	}
+
+	assertFinite := func(t *testing.T, label string, vals ...float32) {
+		t.Helper()
+		for i, v := range vals {
+			require.Falsef(t, math.IsNaN(float64(v)), "%s[%d] is NaN", label, i)
+			require.Falsef(t, math.IsInf(float64(v), 0), "%s[%d] is Inf (%v)", label, i, v)
+		}
+	}
+
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Run("MaskOnly", func(t *testing.T) {
+					refLoss, refGrad := runLossAndGrad(t, backend, tc.lossFn, tc.refPreds, tc.refLabels)
+					gotLoss, gotGrad := runLossAndGrad(t, backend, tc.lossFn, tc.maskedPreds, tc.maskedLabels, tc.mask)
+
+					assertFinite(t, "loss", gotLoss)
+					assertFinite(t, "grad", gotGrad...)
+					require.InDeltaf(t, refLoss, gotLoss, 1e-4, "masked loss mismatch")
+					require.InDeltaSlicef(t, refGrad, gotGrad[:tc.unmaskedElems], 1e-4, "unmasked grad mismatch")
+					for i := tc.unmaskedElems; i < len(gotGrad); i++ {
+						require.Equalf(t, float32(0), gotGrad[i], "masked grad[%d] should be 0", i)
+					}
+				})
+
+				t.Run("MaskAndWeights", func(t *testing.T) {
+					refLoss, refGrad := runLossAndGrad(t, backend, tc.lossFn, tc.refPreds, tc.refLabels, tc.refWeights)
+					gotLoss, gotGrad := runLossAndGrad(t, backend, tc.lossFn, tc.maskedPreds, tc.maskedLabels, tc.mask, tc.maskedWeights)
+
+					assertFinite(t, "loss", gotLoss)
+					assertFinite(t, "grad", gotGrad...)
+					require.InDeltaf(t, refLoss, gotLoss, 1e-4, "masked+weighted loss mismatch")
+					require.InDeltaSlicef(t, refGrad, gotGrad[:tc.unmaskedElems], 1e-4, "unmasked+weighted grad mismatch")
+					for i := tc.unmaskedElems; i < len(gotGrad); i++ {
+						require.Equalf(t, float32(0), gotGrad[i], "masked+weighted grad[%d] should be 0", i)
+					}
+				})
+
+				t.Run("AllMasked", func(t *testing.T) {
+					gotLoss, gotGrad := runLossAndGrad(t, backend, tc.lossFn, tc.maskedPreds, tc.maskedLabels, tc.allFalseMask)
+					assertFinite(t, "all-masked loss", gotLoss)
+					assertFinite(t, "all-masked grad", gotGrad...)
+					require.Equal(t, float32(0), gotLoss, "all-masked loss should be 0")
+					for i, g := range gotGrad {
+						require.Equalf(t, float32(0), g, "all-masked grad[%d] should be 0", i)
+					}
+				})
+			})
+		}
+	})
 }

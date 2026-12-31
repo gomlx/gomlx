@@ -164,12 +164,21 @@ func TripletLoss(labels, predictions []*Node,
 
 	predictions0 := predictions[0]
 	labels0 := labels[0]
-	weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
+	weightsShape := MakeShapeLike(predictions0.DType(), labels0.Shape(), labels0.Shape().Dimensions...)
+	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
 
 	g := predictions0.Graph()
 	batchSize := predictions0.Shape().Dim(0)
 	dtype := predictions0.DType()
 	zero := ScalarZero(g, dtype)
+
+	var mask1D *Node
+	if mask != nil {
+		mask1D = Reshape(mask, batchSize)
+		labels0 = Where(mask, labels0, ZerosLike(labels0))
+		// Replace masked-out embeddings with ones so L2 norms stay non-zero (avoids 0/0 in Cosine distance).
+		predictions0 = Where(broadcastPrefixLike(mask1D, predictions0), predictions0, OnesLike(predictions0))
+	}
 
 	distances := pairwiseDistances(predictions0, metric)
 	distances.AssertDims(batchSize, batchSize)
@@ -181,6 +190,12 @@ func TripletLoss(labels, predictions []*Node,
 	labelsEqual := Squeeze(Equal(InsertAxes(labels0, 0), InsertAxes(labels0, 1)))
 	negativeMask := LogicalNot(labelsEqual)
 	positiveMask := LogicalAnd(indicesNotEqual, labelsEqual)
+	if mask1D != nil {
+		// Exclude masked-out examples from serving as anchor, positive, or negative.
+		pairMask := LogicalAnd(InsertAxes(mask1D, 1), InsertAxes(mask1D, 0))
+		positiveMask = LogicalAnd(positiveMask, pairMask)
+		negativeMask = LogicalAnd(negativeMask, pairMask)
+	}
 
 	positiveMask.AssertDims(batchSize, batchSize)
 	negativeMask.AssertDims(batchSize, batchSize)
@@ -221,6 +236,12 @@ func TripletLoss(labels, predictions []*Node,
 		negativeDistances.AssertDims(batchSize, 1)
 		validTriplets.AssertDims(batchSize)
 
+		// Zero out distances for anchors without valid triplets (including masked-out anchors)
+		// to prevent +/-MaxFloat subtraction from overflowing to +/-Inf.
+		validMask := broadcastPrefixLike(validTriplets, positiveDistances)
+		positiveDistances = Where(validMask, positiveDistances, zero)
+		negativeDistances = Where(validMask, negativeDistances, zero)
+
 	case TripletMiningStrategySemiHard:
 		// For each anchor, find the negative label with the minimal distance that is greater
 		// than the maximal positive distance. If no such negative exists,
@@ -250,6 +271,12 @@ func TripletLoss(labels, predictions []*Node,
 		positiveDistances.AssertDims(batchSize, 1)
 		negativeDistances.AssertDims(batchSize, 1)
 		validTriplets.AssertDims(batchSize)
+
+		// Zero out distances for anchors without valid triplets (including masked-out anchors)
+		// to prevent +/-MaxFloat subtraction from overflowing to +/-Inf.
+		validMask := broadcastPrefixLike(validTriplets, positiveDistances)
+		positiveDistances = Where(validMask, positiveDistances, zero)
+		negativeDistances = Where(validMask, negativeDistances, zero)
 	}
 
 	loss := Sub(positiveDistances, negativeDistances)
@@ -263,10 +290,10 @@ func TripletLoss(labels, predictions []*Node,
 
 	// Apply weights and mask.
 	if weights != nil {
-		loss = Mul(loss, weights)
+		loss = Mul(loss, broadcastPrefixLike(Reshape(weights, batchSize), loss))
 	}
-	if mask != nil {
-		loss = Where(mask, loss, zero)
+	if mask1D != nil {
+		loss = Where(broadcastPrefixLike(mask1D, loss), loss, zero)
 	}
 
 	return MaskedReduceAllMean(loss, validTriplets)
