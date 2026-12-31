@@ -588,6 +588,7 @@ var VJPRegistration = map[graphimpl.NodeType]VJP{
 
 	graphimpl.NodeTypeMax:                   vjpForSingleOutput(minMaxVJP),
 	graphimpl.NodeTypeMin:                   vjpForSingleOutput(minMaxVJP),
+	graphimpl.NodeTypeClamp:                 vjpForSingleOutput(clampVJP),
 	graphimpl.NodeTypeReshape:               vjpForSingleOutput(reshapeVJP),
 	graphimpl.NodeTypeReduceSum:             vjpForSingleOutput(reduceSumVJP),
 	graphimpl.NodeTypeReduceMax:             vjpForSingleOutput(reduceMaxVJP),
@@ -900,6 +901,21 @@ func minMaxVJP(node, v *graph.Node, _ shapes.Shape) []*graph.Node {
 	return []*graph.Node{
 		vjpForDefaultBroadcast(node, node.Inputs()[0], graph.Mul(v, side0Indicator)),
 		vjpForDefaultBroadcast(node, node.Inputs()[1], graph.Mul(v, side1Indicator)),
+	}
+}
+
+func clampVJP(node, v *graph.Node, _ shapes.Shape) []*graph.Node {
+	minNode, x, maxNode := node.Inputs()[0], node.Inputs()[1], node.Inputs()[2]
+	zeros := graph.ZerosLike(v)
+	// Clamp(min, x, max) = Min(max, Max(min, x)).
+	// Exactly one of {clampedToMax, clampedToMin, inRange} is true for each element.
+	clampedToMax := graph.GreaterThan(graph.Max(minNode, x), maxNode)
+	clampedToMin := graph.LogicalAnd(graph.LogicalNot(clampedToMax), graph.LessThan(x, minNode))
+	inRange := graph.LogicalAnd(graph.LogicalNot(clampedToMax), graph.LogicalNot(clampedToMin))
+	return []*graph.Node{
+		vjpForDefaultBroadcast(node, minNode, graph.Where(clampedToMin, v, zeros)),
+		vjpForDefaultBroadcast(node, x, graph.Where(inRange, v, zeros)),
+		vjpForDefaultBroadcast(node, maxNode, graph.Where(clampedToMax, v, zeros)),
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
+	"github.com/gomlx/compute/support/xslices"
 	. "github.com/gomlx/gomlx/core/graph"
 	"github.com/gomlx/gomlx/ml/model"
 	. "github.com/gomlx/gomlx/support/exceptions"
@@ -208,6 +209,34 @@ func CheckExtraLabelsForWeightsAndMask(weightsShape shapes.Shape, labels []*Node
 	return
 }
 
+// broadcastPrefixLike broadcasts operand (whose shape matches the leading axes of reference)
+// to match the dimensions of reference, preserving operand's dtype.
+func broadcastPrefixLike(operand, reference *Node) *Node {
+	if operand.Rank() == reference.Rank() {
+		return operand
+	}
+	return BroadcastLike(operand, reference, xslices.Iota(0, operand.Rank())...)
+}
+
+// applyWeightsAndMask multiplies loss by weights (if non-nil), zeroes masked-out entries
+// (if mask is non-nil), and reduces non-scalar losses to a scalar mean.
+func applyWeightsAndMask(loss, weights, mask *Node) *Node {
+	if weights != nil {
+		weights = broadcastPrefixLike(weights, loss)
+		loss = Mul(loss, weights)
+	}
+	if mask != nil {
+		mask = broadcastPrefixLike(mask, loss)
+		loss = Where(mask, loss, ZerosLike(loss))
+		if !loss.IsScalar() {
+			loss = MaskedReduceAllMean(loss, mask)
+		}
+	} else if !loss.IsScalar() {
+		loss = ReduceAllMean(loss)
+	}
+	return loss
+}
+
 // MeanSquaredError returns the mean squared error between labels and predictions.
 //
 // labels and predictions must have the same shape.
@@ -223,24 +252,22 @@ func MeanSquaredError(labels, predictions []*Node) (loss *Node) {
 	if !labels0.Shape().Equal(predictions0.Shape()) {
 		Panicf("labels[0] (%s) and predictions[0] (%s) must have same shape", labels0.Shape(), predictions0.Shape())
 	}
+
+	// Select weights and mask before computing the loss.
+	weightsShape := labels0.Shape()
+	if !labels0.IsScalar() {
+		weightsShape = MakeShapeLike(labels0.DType(), labels0.Shape(), labels0.Shape().Dimensions[:1]...)
+	}
+	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
+	if mask != nil {
+		expandedMask := broadcastPrefixLike(mask, labels0)
+		labels0 = Where(expandedMask, labels0, ZerosLike(labels0))
+		predictions0 = Where(expandedMask, predictions0, ZerosLike(predictions0))
+	}
+
 	loss = Sub(labels0, predictions0)
 	loss = Mul(loss, loss)
-
-	// Factor in weights and mask.
-	weightsShape := MakeShapeLike(labels0.DType(), labels0.Shape(), labels0.Shape().Dimensions[:1]...)
-	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
-	if weights != nil {
-		loss = Mul(loss, weights)
-	}
-	if mask != nil {
-		loss = Where(mask, loss, ZerosLike(loss))
-		if !loss.IsScalar() {
-			loss = MaskedReduceAllMean(loss, mask)
-		}
-	} else if !loss.IsScalar() {
-		loss = ReduceAllMean(loss)
-	}
-	return loss
+	return applyWeightsAndMask(loss, weights, mask)
 }
 
 // MeanAbsoluteError returns the mean absolute error between labels and predictions.
@@ -257,22 +284,16 @@ func MeanAbsoluteError(labels, predictions []*Node) (loss *Node) {
 	if !labels0.Shape().Equal(predictions0.Shape()) {
 		Panicf("labels[0] (%s) and predictions[0] (%s) must have same shape", labels0.Shape(), predictions0.Shape())
 	}
-	loss = Abs(Sub(labels0, predictions0))
 
-	// Factor in weights and mask.
+	// Select weights and mask before computing the loss.
 	weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
-	if weights != nil {
-		loss = Mul(loss, weights)
-	}
 	if mask != nil {
-		loss = Where(mask, loss, ZerosLike(loss))
-		if !loss.IsScalar() {
-			loss = MaskedReduceAllMean(loss, mask)
-		}
-	} else if !loss.IsScalar() {
-		loss = ReduceAllMean(loss)
+		labels0 = Where(mask, labels0, ZerosLike(labels0))
+		predictions0 = Where(mask, predictions0, ZerosLike(predictions0))
 	}
-	return loss
+
+	loss = Abs(Sub(labels0, predictions0))
+	return applyWeightsAndMask(loss, weights, mask)
 }
 
 // BinaryCrossentropy returns the cross-entropy loss between labels and predictions,
@@ -294,24 +315,20 @@ func BinaryCrossentropy(labels, predictions []*Node) *Node {
 	if !labels0.Shape().Equal(predictions0.Shape()) {
 		Panicf("labels[0] (%s) and predictions[0] (%s) must have same shape", labels0.Shape(), predictions0.Shape())
 	}
+
+	// Select weights and mask before computing the loss.
+	weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
+	if mask != nil {
+		labels0 = Where(mask, labels0, ZerosLike(labels0))
+		// Use 0.5 for masked-out predictions so neither Log(p) nor Log(1-p) hits 0 (which produces Inf/NaN).
+		half := Scalar(predictions0.Graph(), predictions0.DType(), 0.5)
+		predictions0 = Where(mask, predictions0, half)
+	}
+
 	loss := Neg(Add(
 		Mul(labels0, Log(predictions0)),
 		Mul(OneMinus(labels0), Log(OneMinus(predictions0)))))
-
-	// Factor in weights and mask.
-	weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
-	if weights != nil {
-		loss = Mul(loss, weights)
-	}
-	if mask != nil {
-		loss = Where(mask, loss, ZerosLike(loss))
-		if !loss.IsScalar() {
-			loss = MaskedReduceAllMean(loss, mask)
-		}
-	} else if !loss.IsScalar() {
-		loss = ReduceAllMean(loss)
-	}
-	return loss
+	return applyWeightsAndMask(loss, weights, mask)
 }
 
 // BinaryCrossentropyLogits returns the cross-entropy loss between labels and `sigmoid(logits)`,
@@ -340,25 +357,19 @@ func BinaryCrossentropyLogits(labels, logits []*Node) *Node {
 	if logits0.Rank() != labels0.Rank() {
 		labels0 = Reshape(labels0, logits0.Shape().Dimensions...)
 	}
+
+	// Select weights and mask before computing the loss.
+	weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
+	if mask != nil {
+		labels0 = Where(mask, labels0, ZerosLike(labels0))
+		logits0 = Where(mask, logits0, ZerosLike(logits0))
+	}
+
 	logPart := Log1P(Exp(Neg(Abs(logits0))))
 	prodPart := Mul(logits0, labels0)
 	maxPart := Max(logits0, ZerosLike(logits0))
 	loss := Add(Sub(maxPart, prodPart), logPart)
-
-	// Factor in weights and mask.
-	weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
-	if weights != nil {
-		loss = Mul(loss, weights)
-	}
-	if mask != nil {
-		loss = Where(mask, loss, ZerosLike(loss))
-		if !loss.IsScalar() {
-			loss = MaskedReduceAllMean(loss, mask)
-		}
-	} else if !loss.IsScalar() {
-		loss = ReduceAllMean(loss)
-	}
-	return loss
+	return applyWeightsAndMask(loss, weights, mask)
 }
 
 // SparseCategoricalCrossEntropyLogits returns the cross-entropy loss of the logits, given the labels.
@@ -419,30 +430,23 @@ func categoricalCrossEntropyLogitsImpl(labels, logits *Node, extras []*Node) *No
 	if !shape.Equal(logits.Shape()) {
 		Panicf("labels(%s) and logits(%s) must have the same shapes", shape, logits.Shape())
 	}
+	if labels.IsScalar() {
+		Panicf("labels(%s) must have rank >= 1", shape)
+	}
 
+	// Select weights and mask before computing the loss.
 	weightsShape := MakeShapeLike(logits.DType(), labels.Shape(), labels.Shape().Dimensions[:labels.Rank()-1]...)
 	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, extras)
-
-	var expandedMask *Node
 	if mask != nil {
-		expandedMask = BroadcastToShape(InsertAxes(mask, -1), logits.Shape())
+		expandedMask := broadcastPrefixLike(mask, logits)
 		logits = Where(expandedMask, logits, ZerosLike(logits))
+		labels = Where(expandedMask, labels, ZerosLike(labels))
 	}
+
 	logPredictions := LogSoftmax(logits)
 	loss := ReduceSum(Neg(Mul(labels, logPredictions)), -1)
 	// loss will usually be shaped `[batchSize]` now.
-	if weights != nil {
-		loss = Mul(loss, weights)
-	}
-	if mask != nil {
-		loss = Where(mask, loss, ZerosLike(loss))
-		if !loss.IsScalar() {
-			loss = MaskedReduceAllMean(loss, mask)
-		}
-	} else if !loss.IsScalar() {
-		loss = ReduceAllMean(loss)
-	}
-	return loss
+	return applyWeightsAndMask(loss, weights, mask)
 }
 
 // CategoricalCrossEntropy returns the cross-entropy loss of the predictions (as probabilities), given the labels.
@@ -462,29 +466,27 @@ func CategoricalCrossEntropy(labels, predictions []*Node) *Node {
 	predictions0 := predictions[0]
 	g := predictions0.Graph()
 	shape := labels0.Shape()
-	dtype := labels0.DType()
+	dtype := predictions0.DType()
 	if !shape.Equal(predictions0.Shape()) {
-		Panicf("labels(%s) and predictions(%s) must different shapes", shape, predictions0.Shape())
+		Panicf("labels(%s) and predictions(%s) must have the same shapes", shape, predictions0.Shape())
 	}
+	if labels0.IsScalar() {
+		Panicf("labels(%s) must have rank >= 1", shape)
+	}
+
+	// Select weights and mask before computing the loss.
+	weightsShape := MakeShapeLike(dtype, labels0.Shape(), labels0.Shape().Dimensions[:labels0.Rank()-1]...)
+	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
+	if mask != nil {
+		expandedMask := broadcastPrefixLike(mask, predictions0)
+		labels0 = Where(expandedMask, labels0, ZerosLike(labels0))
+		predictions0 = Where(expandedMask, predictions0, Scalar(g, dtype, 0.5))
+	}
+
 	epsilon := epsilonForDType(g, dtype)
 	predictions0 = Clip(predictions0, epsilon, OneMinus(epsilon))
 	loss := ReduceSum(Neg(Mul(labels0, Log(predictions0))), -1)
-
-	// Factor in weights and mask.
-	weightsShape := MakeShapeLike(predictions[0].DType(), labels[0].Shape(), labels[0].Shape().Dimensions[:labels[0].Rank()-1]...)
-	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
-	if weights != nil {
-		loss = Mul(loss, weights)
-	}
-	if mask != nil {
-		loss = Where(mask, loss, ZerosLike(loss))
-		if !loss.IsScalar() {
-			loss = MaskedReduceAllMean(loss, mask)
-		}
-	} else if !loss.IsScalar() {
-		loss = ReduceAllMean(loss)
-	}
-	return loss
+	return applyWeightsAndMask(loss, weights, mask)
 }
 
 // MakeHuberLoss returns a Huber loss function: it's similar to an L2 (MeanSquaredLoss) close to the target,
@@ -514,6 +516,13 @@ func MakeHuberLoss(delta float64) LossFn {
 			Panicf("labels[0] (%s) and predictions[0] (%s) must have same shape", labels0.Shape(), predictions0.Shape())
 		}
 
+		// Select weights and mask before computing the loss.
+		weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
+		if mask != nil {
+			labels0 = Where(mask, labels0, ZerosLike(labels0))
+			predictions0 = Where(mask, predictions0, ZerosLike(predictions0))
+		}
+
 		// Calculate Huber loss.
 		deltaConst := Scalar(g, dtype, delta)
 		absErrors := Abs(Sub(labels0, predictions0))
@@ -524,21 +533,7 @@ func MakeHuberLoss(delta float64) LossFn {
 			MulScalar(Square(quadratic), 0.5),
 			Mul(deltaConst, linear),
 		)
-
-		// Factor in weights and mask.
-		weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
-		if weights != nil {
-			loss = Mul(loss, weights)
-		}
-		if mask != nil {
-			loss = Where(mask, loss, ZerosLike(loss))
-			if !loss.IsScalar() {
-				loss = MaskedReduceAllMean(loss, mask)
-			}
-		} else if !loss.IsScalar() {
-			loss = ReduceAllMean(loss)
-		}
-		return loss
+		return applyWeightsAndMask(loss, weights, mask)
 	}
 }
 
@@ -582,6 +577,15 @@ func MakeAdaptivePowerLoss(powerNear, powerFar, middleDelta, sharpness float64) 
 			Panicf("labels[0] (%s) and predictions[0] (%s) must have same shape", labels0.Shape(), predictions0.Shape())
 		}
 
+		// Select weights and mask before computing the loss.
+		weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
+		if mask != nil {
+			// Use delta = |0 - 1| = 1 for masked-out entries so Pow(delta, power-1) and Log(delta)
+			// in powVJP stay finite even when power < 1.
+			labels0 = Where(mask, labels0, ZerosLike(labels0))
+			predictions0 = Where(mask, predictions0, OnesLike(predictions0))
+		}
+
 		// Calculate AdaptivePowerLoss
 		delta := Abs(Sub(labels0, predictions0))
 		if powerNear == powerFar {
@@ -617,21 +621,7 @@ func MakeAdaptivePowerLoss(powerNear, powerFar, middleDelta, sharpness float64) 
 			// Now we know the power (exponent) to use:
 			loss = Pow(delta, power)
 		}
-
-		// Factor in weights and mask.
-		weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
-		if weights != nil {
-			loss = Mul(loss, weights)
-		}
-		if mask != nil {
-			loss = Where(mask, loss, ZerosLike(loss))
-			if !loss.IsScalar() {
-				loss = MaskedReduceAllMean(loss, mask)
-			}
-		} else if !loss.IsScalar() {
-			loss = ReduceAllMean(loss)
-		}
-		return loss
+		return applyWeightsAndMask(loss, weights, mask)
 	}
 }
 
@@ -689,24 +679,22 @@ func EuclideanDistanceSquare(labels, predictions []*Node) (loss *Node) {
 	if !labels0.Shape().Equal(predictions0.Shape()) {
 		Panicf("labels[0] (%s) and predictions[0] (%s) must have same shape", labels0.Shape(), predictions0.Shape())
 	}
-	loss = Square(Sub(labels0, predictions0))
-	loss = ReduceSum(loss, -1)
+	if labels0.IsScalar() {
+		Panicf("labels[0] (%s) must have rank >= 1", labels0.Shape())
+	}
 
-	// Factor in weights and mask.
+	// Select weights and mask before computing the loss.
 	weightsShape := MakeShapeLike(labels0.DType(), labels0.Shape(), labels0.Shape().Dimensions[:labels0.Rank()-1]...)
 	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
-	if weights != nil {
-		loss = Mul(loss, weights)
-	}
 	if mask != nil {
-		loss = Where(mask, loss, ZerosLike(loss))
-		if !loss.IsScalar() {
-			loss = MaskedReduceAllMean(loss, mask)
-		}
-	} else if !loss.IsScalar() {
-		loss = ReduceAllMean(loss)
+		expandedMask := broadcastPrefixLike(mask, labels0)
+		labels0 = Where(expandedMask, labels0, ZerosLike(labels0))
+		predictions0 = Where(expandedMask, predictions0, ZerosLike(predictions0))
 	}
-	return loss
+
+	loss = Square(Sub(labels0, predictions0))
+	loss = ReduceSum(loss, -1)
+	return applyWeightsAndMask(loss, weights, mask)
 }
 
 // EuclideanDistance returns the Euclidean distance between labels and predictions
@@ -725,23 +713,26 @@ func EuclideanDistance(labels, predictions []*Node) (loss *Node) {
 	if !labels0.Shape().Equal(predictions0.Shape()) {
 		Panicf("labels[0] (%s) and predictions[0] (%s) must have same shape", labels0.Shape(), predictions0.Shape())
 	}
-	loss = Square(Sub(labels0, predictions0))
-	loss = ReduceSum(loss, -1)
-	loss = Sqrt(loss)
+	if labels0.IsScalar() {
+		Panicf("labels[0] (%s) must have rank >= 1", labels0.Shape())
+	}
 
-	// Factor in weights and mask.
+	// Select weights and mask before computing the loss.
 	weightsShape := MakeShapeLike(labels0.DType(), labels0.Shape(), labels0.Shape().Dimensions[:labels0.Rank()-1]...)
 	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
-	if weights != nil {
-		loss = Mul(loss, weights)
-	}
 	if mask != nil {
-		loss = Where(mask, loss, ZerosLike(loss))
-		if !loss.IsScalar() {
-			loss = MaskedReduceAllMean(loss, mask)
-		}
-	} else if !loss.IsScalar() {
-		loss = ReduceAllMean(loss)
+		expandedMask := broadcastPrefixLike(mask, labels0)
+		labels0 = Where(expandedMask, labels0, ZerosLike(labels0))
+		predictions0 = Where(expandedMask, predictions0, ZerosLike(predictions0))
 	}
-	return loss
+
+	loss = Square(Sub(labels0, predictions0))
+	loss = ReduceSum(loss, -1)
+	if mask != nil {
+		// Replace masked-out entries with 1 before Sqrt so sqrtVJP (0.5/Sqrt(x)) stays finite
+		// instead of producing 0 * Inf = NaN gradients.
+		loss = Where(mask, loss, OnesLike(loss))
+	}
+	loss = Sqrt(loss)
+	return applyWeightsAndMask(loss, weights, mask)
 }

@@ -909,3 +909,41 @@ func TestGradientFusedDense(t *testing.T) {
 			}, xslices.Epsilon)
 	})
 }
+
+func TestGradientClamp(t *testing.T) {
+	testutil.TestOfficialBackends(t, func(t *testing.T, backend compute.Backend) {
+		graphtest.RunTestGraphFnWithBackend(t, "ScalarBounds", backend,
+			func(g *Graph) (inputs, outputs []*Node) {
+				minVal := Const(g, float32(0.0))
+				maxVal := Const(g, float32(1.0))
+				x := Const(g, []float32{-2.0, 0.0, 0.5, 1.0, 3.0})
+				weights := Const(g, []float32{10.0, 20.0, 30.0, 40.0, 50.0})
+				y := Clamp(minVal, x, maxVal)
+				loss := ReduceAllSum(Mul(y, weights))
+				grads := autodiff.Gradient(loss, minVal, x, maxVal)
+				return []*Node{minVal, x, maxVal}, append([]*Node{y}, grads...)
+			}, []any{
+				[]float32{0.0, 0.0, 0.5, 1.0, 1.0},
+				float32(10.0),                         // grad w.r.t. minVal (x < min at index 0)
+				[]float32{0.0, 20.0, 30.0, 40.0, 0.0}, // grad w.r.t. x (in [min, max] at indices 1, 2, 3)
+				float32(50.0),                         // grad w.r.t. maxVal (x > max at index 4)
+			}, xslices.Epsilon)
+
+		graphtest.RunTestGraphFnWithBackend(t, "TensorBounds", backend,
+			func(g *Graph) (inputs, outputs []*Node) {
+				minVal := Const(g, []float32{0.0, 2.0, 5.0})
+				x := Const(g, []float32{-1.0, 3.0, 4.0})
+				maxVal := Const(g, []float32{1.0, 4.0, 3.0}) // index 2 has min > max -> clamped to max
+				weights := Const(g, []float32{2.0, 3.0, 7.0})
+				y := Clamp(minVal, x, maxVal)
+				loss := ReduceAllSum(Mul(y, weights))
+				grads := autodiff.Gradient(loss, minVal, x, maxVal)
+				return []*Node{minVal, x, maxVal}, append([]*Node{y}, grads...)
+			}, []any{
+				[]float32{0.0, 3.0, 3.0},
+				[]float32{2.0, 0.0, 0.0},
+				[]float32{0.0, 3.0, 0.0},
+				[]float32{0.0, 0.0, 7.0},
+			}, xslices.Epsilon)
+	})
+}

@@ -10,6 +10,14 @@
 
 ## Unreleased
 
+- 2026-12-31:
+  - `ml/train/loss`:
+    - Consistently extract weights and masks before computing the loss across all loss functions (`loss.go`, `triplet.go`), and sanitize masked-out inputs (and singular-op inputs such as `Sqrt` in `EuclideanDistance`, `Log` in `BinaryCrossentropy`/`CategoricalCrossEntropy`, `Pow` in `MakeAdaptivePowerLoss`, and pairwise distances/embeddings in `TripletLoss`) so masked-out zero-padded or invalid (`NaN`/`Inf`) entries never leak `NaN`/`Inf` into forward losses or backward gradients.
+    - Fixed `MeanSquaredError` 1D `[batchSize]` mask/weight broadcasting for rank > 1 inputs (and scalar guard), and fixed `TripletLoss` masking/weighting across all mining strategies (`All`, `Hard`, `SemiHard`) and distance metrics.
+    - Added `TestMaskedLossesNoInvalidValues` covering forward values and gradients for all losses across all official backends (`loss_test.go`).
+  - `core/autodiff`:
+    - Added VJP registration `clampVJP` for `NodeTypeClamp` (`rev_autodiff.go`, `rev_autodiff_test.go`), enabling differentiation through `graph.Clamp` / `graph.Clip` (e.g., `loss.CategoricalCrossEntropy`).
+
 - 2026-12-28:
   - `ml/layers/attention/linear`, `ml/zoo/transformer`:
     - Relaxed `GatedDeltaProductBuilder.WithStateCommitIdx` (`gdp.go`, `gdp_test.go`) from `seqDim == historySlots` to `2 <= seqDim <= historySlots`, updating the leading prefix of fixed-size conv/recurrent history buffers via zero-offset `DynamicUpdateSlice` when `seqDim < historySlots` to enable bucketed speculative verification (`M = 2, 4, 6, 8`) with invariant history buffer shapes.
