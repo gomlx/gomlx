@@ -693,7 +693,8 @@ func EuclideanDistanceSquare(labels, predictions []*Node) (loss *Node) {
 	loss = ReduceSum(loss, -1)
 
 	// Factor in weights and mask.
-	weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
+	weightsShape := MakeShapeLike(labels0.DType(), labels0.Shape(), labels0.Shape().Dimensions[:labels0.Rank()-1]...)
+	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
 	if weights != nil {
 		loss = Mul(loss, weights)
 	}
@@ -729,7 +730,8 @@ func EuclideanDistance(labels, predictions []*Node) (loss *Node) {
 	loss = Sqrt(loss)
 
 	// Factor in weights and mask.
-	weights, mask := CheckExtraLabelsForWeightsAndMask(labels0.Shape(), labels[1:])
+	weightsShape := MakeShapeLike(labels0.DType(), labels0.Shape(), labels0.Shape().Dimensions[:labels0.Rank()-1]...)
+	weights, mask := CheckExtraLabelsForWeightsAndMask(weightsShape, labels[1:])
 	if weights != nil {
 		loss = Mul(loss, weights)
 	}
