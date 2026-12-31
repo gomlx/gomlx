@@ -127,6 +127,43 @@ func TestMeanAbsoluteError(t *testing.T) {
 		}, 1e-4)
 }
 
+func TestEuclideanLosses(t *testing.T) {
+	// The mask and weights are shaped [batchSize], while labels and predictions are shaped [batchSize, 2].
+	// The distances per example are {5, 10, 15}, and their squares {25, 100, 225}.
+	maskValues := []bool{true, true, false}
+	weightsValues := []float32{4, 1, 2}
+	for _, tc := range []struct {
+		name                string
+		lossFn              LossFn
+		useMask, useWeights bool
+		wantLoss            float32
+	}{
+		{"EuclideanDistance", EuclideanDistance, false, false, float32(5+10+15) / 3},
+		{"EuclideanDistanceWithMask", EuclideanDistance, true, false, float32(5+10) / 2},
+		{"EuclideanDistanceWithWeights", EuclideanDistance, false, true, float32(4*5+1*10+2*15) / 3},
+		{"EuclideanDistanceWithMaskAndWeights", EuclideanDistance, true, true, float32(4*5+1*10) / 2},
+		{"EuclideanDistanceSquare", EuclideanDistanceSquare, false, false, float32(25+100+225) / 3},
+		{"EuclideanDistanceSquareWithMask", EuclideanDistanceSquare, true, false, float32(25+100) / 2},
+		{"EuclideanDistanceSquareWithWeights", EuclideanDistanceSquare, false, true, float32(4*25+1*100+2*225) / 3},
+		{"EuclideanDistanceSquareWithMaskAndWeights", EuclideanDistanceSquare, true, true, float32(4*25+1*100) / 2},
+	} {
+		graphtest.RunTestGraphFn(t, tc.name,
+			func(g *Graph) (inputs, outputs []*Node) {
+				labels := []*Node{Const(g, [][]float32{{1, 1}, {1, 1}, {1, 1}})}
+				predictions := Const(g, [][]float32{{4, 5}, {7, 9}, {10, 13}})
+				if tc.useMask {
+					labels = append(labels, Const(g, maskValues))
+				}
+				if tc.useWeights {
+					labels = append(labels, Const(g, weightsValues))
+				}
+				inputs = []*Node{predictions}
+				outputs = []*Node{tc.lossFn(labels, []*Node{predictions})}
+				return
+			}, []any{tc.wantLoss}, 1e-3)
+	}
+}
+
 func TestGradientBinaryCrossentropy(t *testing.T) {
 	const count = 6
 	testGradients[float64](t, "Gradient BinaryCrossentropy",
